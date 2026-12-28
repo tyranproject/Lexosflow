@@ -263,17 +263,15 @@ export default function Settings() {
 
       <section className="panel">
         <h3>Update</h3>
-        <Field label="URL pemeriksaan update (kosong = release resmi GitHub; isi off = nonaktif)">
-          <div className="row">
-            <input className="grow" value={s.updateURL} onChange={(e) => set((d) => { d.settings.updateURL = e.target.value; })} placeholder="https://api.github.com/repos/tyranproject/Lexosflow/releases/latest" />
-            <button className="btn btn-small" onClick={async () => {
-              const r = await bridge.checkUpdate(s.updateURL);
-              setUpdateResult(`${r.ok ? '✓' : '✗'} ${r.message}${r.latest ? ` (terbaru: ${r.latest})` : ''}`);
-            }}>Check update</button>
-          </div>
-        </Field>
+        <div className="row">
+          <span className="hint">Versi terpasang: {appInfo?.version ?? '?'}</span>
+          <button className="btn btn-small" onClick={async () => {
+            setUpdateResult('Memeriksa…');
+            const r = await bridge.checkUpdate('');
+            setUpdateResult(`${r.ok ? '✓' : '✗'} ${r.message}`);
+          }}>Periksa update</button>
+        </div>
         {updateResult && <p className="hint">{updateResult}</p>}
-        <p className="hint">Pemeriksaan hanya membaca versi release terbaru; unduhan dan pemasangan tetap Anda yang memutuskan.</p>
       </section>
 
       <section className="panel">

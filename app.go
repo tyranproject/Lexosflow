@@ -30,7 +30,7 @@ import (
 )
 
 // Version adalah versi aplikasi Lexosflow.
-const Version = "2.0.3"
+const Version = "2.0.4"
 
 // App adalah binding Wails (window.go.main.App). Semua method bertukar JSON
 // string sesuai CONTRACT.md; kegagalan dikembalikan sebagai error.
@@ -706,7 +706,7 @@ func (a *App) CheckUpdate(updateURL string) (string, error) {
 	if compareVersion(latest, Version) > 0 {
 		return jsonString(map[string]any{
 			"ok": true, "latest": latest,
-			"message": fmt.Sprintf("Versi baru %s tersedia (sekarang %s). Unduh di %s", latest, Version, parsed.HTMLURL),
+			"message": fmt.Sprintf("Versi baru %s tersedia (sekarang %s). Unduh dari halaman release resmi Lexosflow.", latest, Version),
 		})
 	}
 	return jsonString(map[string]any{

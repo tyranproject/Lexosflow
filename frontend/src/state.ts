@@ -77,7 +77,7 @@ export function defaultSettings(): Settings {
     approvals: true, accent: '#7c9aff', density: 'nyaman',
     extensionsEnabled: { prd: false, vibe: false, uicraft: false, design: false, rewrite: false, notion: false, companion: false },
     mcp: { port: 8765, developerMode: false, allowedProjectIds: [], blocklist: [] },
-    updateURL: 'https://api.github.com/repos/tyranproject/Lexosflow/releases/latest', vibeLevel: 'Nudge',
+    updateURL: '', vibeLevel: 'Nudge',
   };
 }
 export function emptyState(): AppState {
