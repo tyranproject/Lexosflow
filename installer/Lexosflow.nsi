@@ -1,0 +1,199 @@
+; ============================================================================
+; Lexosflow — skrip installer NSIS (per-user, tanpa admin)
+;
+; Kompilasi (dari folder proyek):
+;   makensis installer\Lexosflow.nsi
+; Hasil bawaan: build\bin\Lexosflow-Setup-2.0.1.exe
+; Lokasi hasil dan exe sumber bisa ditimpa saat kompilasi, contoh:
+;   makensis /DOUTFILE=C:\hasil\Lexosflow-Setup-2.0.1.exe installer\Lexosflow.nsi
+;
+; Prinsip data: installer ini TIDAK PERNAH menyentuh %AppData%\Lexosflow
+; (data workspace, pengaturan, API key terenkripsi). Install, upgrade, dan
+; uninstall hanya mengurus file program, shortcut, dan registry per-user.
+; ============================================================================
+
+Unicode True
+!include "MUI2.nsh"
+!include "LogicLib.nsh"
+
+!define APPNAME "Lexosflow"
+!define APPVERSION "2.0.1"
+!define PUBLISHER "Lexosflow"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lexosflow"
+!define APP_KEY "Software\Lexosflow"
+
+; Exe sumber: binary portable yang sama persis dengan rilis portable.
+!ifndef EXE_SRC
+  !define EXE_SRC "..\build\bin\Lexosflow.exe"
+!endif
+!ifndef OUTFILE
+  !define OUTFILE "..\build\bin\Lexosflow-Setup-${APPVERSION}.exe"
+!endif
+
+Name "${APPNAME} ${APPVERSION}"
+OutFile "${OUTFILE}"
+InstallDir "$LOCALAPPDATA\Programs\Lexosflow"
+InstallDirRegKey HKCU "${APP_KEY}" "InstallDir"
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+ShowInstDetails show
+ShowUninstDetails show
+
+; --- Ikon -------------------------------------------------------------------
+!define MUI_ICON "..\build\windows\icon.ico"
+!define MUI_UNICON "..\build\windows\icon.ico"
+
+; --- Info versi file installer ----------------------------------------------
+VIProductVersion "2.0.1.0"
+VIAddVersionKey "ProductName" "Lexosflow"
+VIAddVersionKey "CompanyName" "Lexosflow"
+VIAddVersionKey "FileDescription" "Lexosflow Setup"
+VIAddVersionKey "FileVersion" "2.0.1.0"
+VIAddVersionKey "ProductVersion" "2.0.1.0"
+VIAddVersionKey "LegalCopyright" "Lexosflow"
+
+; --- Teks halaman (Bahasa Indonesia) -----------------------------------------
+!define MUI_WELCOMEPAGE_TITLE "Selamat datang di pemasangan Lexosflow"
+!define MUI_WELCOMEPAGE_TEXT "Program ini akan memasang Lexosflow ${APPVERSION} di akun Windows kamu (tanpa hak administrator).$\r$\n$\r$\nData workspace kamu tersimpan terpisah di %AppData%\Lexosflow dan tidak akan dihapus oleh pemasangan, pembaruan, maupun penghapusan aplikasi ini.$\r$\n$\r$\nKlik Lanjut untuk meneruskan."
+!define MUI_FINISHPAGE_RUN "$INSTDIR\Lexosflow.exe"
+!define MUI_FINISHPAGE_RUN_TEXT "Jalankan Lexosflow sekarang"
+!define MUI_FINISHPAGE_LINK "Lexosflow membutuhkan Microsoft Edge WebView2 Runtime (umumnya sudah ada di Windows 10/11)"
+!define MUI_FINISHPAGE_LINK_LOCATION "https://developer.microsoft.com/en-us/microsoft-edge/webview2/"
+!define MUI_ABORTWARNING
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_UNPAGE_FINISH
+
+!insertmacro MUI_LANGUAGE "Indonesian"
+
+; ============================================================================
+; Fungsi bantu
+; ============================================================================
+
+; Minta pengguna menutup Lexosflow bila sedang berjalan (jendela berjudul
+; persis "Lexosflow"). Tidak pernah membunuh proses secara diam-diam.
+Function EnsureAppClosed
+  ${Do}
+    FindWindow $0 "" "Lexosflow"
+    ${If} $0 == 0
+      ${ExitDo}
+    ${EndIf}
+    ${If} ${Silent}
+      Abort "Lexosflow sedang berjalan. Tutup dulu aplikasinya, lalu jalankan installer lagi."
+    ${EndIf}
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Lexosflow sedang berjalan.$\r$\n$\r$\nTutup dulu aplikasinya agar file program bisa diperbarui dengan aman, lalu klik Coba Lagi. Data kamu tidak akan hilang." IDRETRY +2
+    Abort "Pemasangan dibatalkan karena Lexosflow masih berjalan."
+  ${Loop}
+FunctionEnd
+
+Function un.EnsureAppClosed
+  ${Do}
+    FindWindow $0 "" "Lexosflow"
+    ${If} $0 == 0
+      ${ExitDo}
+    ${EndIf}
+    ${If} ${Silent}
+      Abort "Lexosflow sedang berjalan. Tutup dulu aplikasinya, lalu jalankan uninstall lagi."
+    ${EndIf}
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Lexosflow sedang berjalan.$\r$\n$\r$\nTutup dulu aplikasinya, lalu klik Coba Lagi." IDRETRY +2
+    Abort "Penghapusan dibatalkan karena Lexosflow masih berjalan."
+  ${Loop}
+FunctionEnd
+
+; Cek Microsoft Edge WebView2 Runtime dari registry. Bila tidak ditemukan,
+; beri tahu + tawarkan membuka halaman unduh resmi Microsoft. Installer
+; tidak mengunduh apa pun secara diam-diam dan pemasangan tetap selesai.
+Function CheckWebView2
+  StrCpy $1 ""
+  ReadRegStr $1 HKLM "SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  ${If} $1 == ""
+    ReadRegStr $1 HKLM "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  ${EndIf}
+  ${If} $1 == ""
+    ReadRegStr $1 HKCU "SOFTWARE\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
+  ${EndIf}
+  ${If} $1 == ""
+  ${OrIf} $1 == "0.0.0.0"
+    DetailPrint "Microsoft Edge WebView2 Runtime tidak terdeteksi."
+    ${IfNot} ${Silent}
+      MessageBox MB_YESNO|MB_ICONINFORMATION "Lexosflow membutuhkan Microsoft Edge WebView2 Runtime, yang tampaknya belum terpasang di komputer ini (umumnya sudah ada di Windows 10/11).$\r$\n$\r$\nPemasangan Lexosflow tetap selesai. Unduh WebView2 Runtime resmi dari Microsoft di:$\r$\nhttps://developer.microsoft.com/en-us/microsoft-edge/webview2/$\r$\n$\r$\nBuka halaman unduhnya sekarang?" IDNO +2
+      ExecShell "open" "https://developer.microsoft.com/en-us/microsoft-edge/webview2/"
+    ${EndIf}
+  ${Else}
+    DetailPrint "Microsoft Edge WebView2 Runtime terdeteksi (versi $1)."
+  ${EndIf}
+FunctionEnd
+
+Function .onInit
+  SetShellVarContext current
+  Call EnsureAppClosed
+FunctionEnd
+
+Function un.onInit
+  SetShellVarContext current
+  Call un.EnsureAppClosed
+FunctionEnd
+
+; ============================================================================
+; Pemasangan
+; ============================================================================
+
+Section "Lexosflow" SecMain
+  SetOutPath "$INSTDIR"
+  ; Menimpa exe lama saat upgrade; folder data %AppData%\Lexosflow tidak
+  ; disentuh sama sekali oleh installer ini.
+  File "${EXE_SRC}"
+
+  ; Shortcut Desktop + Start Menu (per-user).
+  CreateShortcut "$DESKTOP\Lexosflow.lnk" "$INSTDIR\Lexosflow.exe" "" "$INSTDIR\Lexosflow.exe" 0
+  CreateDirectory "$SMPROGRAMS\Lexosflow"
+  CreateShortcut "$SMPROGRAMS\Lexosflow\Lexosflow.lnk" "$INSTDIR\Lexosflow.exe" "" "$INSTDIR\Lexosflow.exe" 0
+  CreateShortcut "$SMPROGRAMS\Lexosflow\Hapus Lexosflow.lnk" "$INSTDIR\Uninstall.exe" "" "$INSTDIR\Uninstall.exe" 0
+
+  ; Uninstaller + entri Installed apps (HKCU, tanpa admin).
+  WriteUninstaller "$INSTDIR\Uninstall.exe"
+  WriteRegStr HKCU "${APP_KEY}" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "${APP_KEY}" "Version" "${APPVERSION}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "Lexosflow"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${APPVERSION}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "Publisher" "${PUBLISHER}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\Lexosflow.exe"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" 11400
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+
+  Call CheckWebView2
+SectionEnd
+
+; ============================================================================
+; Penghapusan — data di %AppData%\Lexosflow SENGAJA dipertahankan.
+; ============================================================================
+
+Section "Uninstall"
+  Delete "$DESKTOP\Lexosflow.lnk"
+  Delete "$SMPROGRAMS\Lexosflow\Lexosflow.lnk"
+  Delete "$SMPROGRAMS\Lexosflow\Hapus Lexosflow.lnk"
+  RMDir "$SMPROGRAMS\Lexosflow"
+
+  Delete "$INSTDIR\Lexosflow.exe"
+  Delete "$INSTDIR\Uninstall.exe"
+  ; RMDir tanpa /r: hanya menghapus folder instalasi bila sudah kosong,
+  ; supaya file lain milik pengguna di folder itu tidak ikut terhapus.
+  RMDir "$INSTDIR"
+
+  DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  DeleteRegKey HKCU "${APP_KEY}"
+
+  ${IfNot} ${Silent}
+    MessageBox MB_OK|MB_ICONINFORMATION "Lexosflow sudah dihapus.$\r$\n$\r$\nData kamu (proyek, chat, board, pengaturan, API key) SENGAJA tetap disimpan di:$\r$\n%AppData%\Lexosflow$\r$\n$\r$\nJadi bila nanti memasang Lexosflow lagi, datamu langsung kembali. Bila ingin bersih total, hapus folder itu secara manual."
+  ${EndIf}
+SectionEnd

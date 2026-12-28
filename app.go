@@ -1,0 +1,729 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
+
+	"lexosflow/internal/analyze"
+	"lexosflow/internal/chat"
+	"lexosflow/internal/files"
+	"lexosflow/internal/gitx"
+	"lexosflow/internal/mcp"
+	"lexosflow/internal/proc"
+	"lexosflow/internal/secret"
+	"lexosflow/internal/store"
+)
+
+// Version adalah versi aplikasi Lexosflow.
+const Version = "2.0.1"
+
+// App adalah binding Wails (window.go.main.App). Semua method bertukar JSON
+// string sesuai CONTRACT.md; kegagalan dikembalikan sebagai error.
+type App struct {
+	mu      sync.Mutex
+	ctx     context.Context
+	dataDir string
+	store   *store.JSONStore
+	secrets *secret.Store
+	procs   *proc.Manager
+	mcp     *mcp.Server
+	chat    *chat.Client
+	initErr error
+}
+
+// NewApp menyiapkan folder data, store, secret, proses, dan MCP.
+// Kegagalan inisialisasi disimpan dan dilaporkan method yang membutuhkannya,
+// supaya jendela tetap terbuka dan pengguna melihat pesan yang jelas.
+func NewApp() *App {
+	a := &App{chat: chat.NewClient()}
+	a.procs = proc.NewManager(a.emit)
+	a.mcp = mcp.NewServer()
+	a.mcp.OnApproval = func(payload string) { a.emit("mcp:approval", payload) }
+	a.mcp.LoadState = func() (string, error) {
+		if a.store == nil {
+			return "", a.initErr
+		}
+		return a.store.Load()
+	}
+	a.mcp.SaveState = func(s string) error {
+		if a.store == nil {
+			return a.initErr
+		}
+		return a.store.Save(s)
+	}
+	dir, err := store.DataDir()
+	if err != nil {
+		a.initErr = err
+		return a
+	}
+	a.dataDir = dir
+	st, err := store.New(dir)
+	if err != nil {
+		a.initErr = err
+		return a
+	}
+	a.store = st
+	sec, err := secret.New(dir)
+	if err != nil {
+		a.initErr = err
+		return a
+	}
+	a.secrets = sec
+	return a
+}
+
+// startup dipanggil Wails saat aplikasi mulai (OnStartup).
+func (a *App) startup(ctx context.Context) {
+	a.mu.Lock()
+	a.ctx = ctx
+	a.mu.Unlock()
+}
+
+// shutdown dipanggil Wails saat aplikasi ditutup (OnShutdown).
+func (a *App) shutdown(context.Context) {
+	_ = a.mcp.Stop()
+	a.procs.KillAll()
+}
+
+// emit meneruskan event ke frontend; aman dipanggil sebelum startup (dibuang).
+func (a *App) emit(eventName, payloadJSON string) {
+	a.mu.Lock()
+	ctx := a.ctx
+	a.mu.Unlock()
+	if ctx == nil {
+		return
+	}
+	wailsruntime.EventsEmit(ctx, eventName, payloadJSON)
+}
+
+func (a *App) ready() error {
+	if a.initErr != nil {
+		return fmt.Errorf("inisialisasi data aplikasi gagal: %w", a.initErr)
+	}
+	if a.store == nil || a.secrets == nil {
+		return errors.New("penyimpanan aplikasi belum siap")
+	}
+	return nil
+}
+
+func (a *App) dialogCtx() (context.Context, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.ctx == nil {
+		return nil, errors.New("dialog hanya tersedia di aplikasi desktop")
+	}
+	return a.ctx, nil
+}
+
+func jsonString(v any) (string, error) {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+func requireNonEmpty(name, value string) error {
+	if strings.TrimSpace(value) == "" {
+		return fmt.Errorf("%s kosong", name)
+	}
+	return nil
+}
+
+// --- Info & state ---
+
+// AppInfo mengembalikan JSON {version, os, arch, dataDir, secretBackend, shells}.
+func (a *App) AppInfo() (string, error) {
+	return jsonString(map[string]any{
+		"version":       Version,
+		"os":            runtime.GOOS,
+		"arch":          runtime.GOARCH,
+		"dataDir":       a.dataDir,
+		"secretBackend": secret.Backend,
+		"shells":        proc.Shells(),
+	})
+}
+
+// GetState mengembalikan state JSON tersimpan, atau "" bila belum ada.
+func (a *App) GetState() (string, error) {
+	if err := a.ready(); err != nil {
+		return "", err
+	}
+	return a.store.Load()
+}
+
+// SaveState menulis state atomik; JSON tidak valid / >20MB ditolak.
+func (a *App) SaveState(stateJSON string) error {
+	if err := a.ready(); err != nil {
+		return err
+	}
+	return a.store.Save(stateJSON)
+}
+
+// ExportState membuka dialog simpan dan menulis state tersimpan (tanpa secret).
+func (a *App) ExportState() (string, error) {
+	if err := a.ready(); err != nil {
+		return "", err
+	}
+	ctx, err := a.dialogCtx()
+	if err != nil {
+		return "", err
+	}
+	path, err := wailsruntime.SaveFileDialog(ctx, wailsruntime.SaveDialogOptions{
+		Title:           "Ekspor state Lexosflow",
+		DefaultFilename: "lexosflow-state.json",
+		Filters:         []wailsruntime.FileFilter{{DisplayName: "JSON (*.json)", Pattern: "*.json"}},
+	})
+	if err != nil || path == "" {
+		return path, err
+	}
+	state, err := a.store.Load()
+	if err != nil {
+		return "", err
+	}
+	if state == "" {
+		state = "{}"
+	}
+	if err := os.WriteFile(path, []byte(state), 0o600); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// ImportState membuka dialog buka dan mengembalikan isi file (maks 20MB);
+// frontend memvalidasi sebelum menerapkan.
+func (a *App) ImportState() (string, error) {
+	ctx, err := a.dialogCtx()
+	if err != nil {
+		return "", err
+	}
+	path, err := wailsruntime.OpenFileDialog(ctx, wailsruntime.OpenDialogOptions{
+		Title:   "Impor state Lexosflow",
+		Filters: []wailsruntime.FileFilter{{DisplayName: "JSON (*.json)", Pattern: "*.json"}},
+	})
+	if err != nil || path == "" {
+		return "", err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if info.Size() > store.MaxStateBytes {
+		return "", fmt.Errorf("file impor terlalu besar: %d byte (maks %d)", info.Size(), store.MaxStateBytes)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// SaveTextFile membuka dialog simpan untuk teks (mis. ekspor PRD/log).
+func (a *App) SaveTextFile(defaultName, content string) (string, error) {
+	ctx, err := a.dialogCtx()
+	if err != nil {
+		return "", err
+	}
+	if defaultName == "" {
+		defaultName = "lexosflow.txt"
+	}
+	// Nama default tidak boleh mengandung path.
+	defaultName = filepath.Base(defaultName)
+	path, err := wailsruntime.SaveFileDialog(ctx, wailsruntime.SaveDialogOptions{
+		Title:           "Simpan file",
+		DefaultFilename: defaultName,
+	})
+	if err != nil || path == "" {
+		return path, err
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return "", err
+	}
+	return path, nil
+}
+
+// --- Dialog & folder ---
+
+// PickFolder membuka dialog pilih folder; "" bila batal.
+func (a *App) PickFolder() (string, error) {
+	ctx, err := a.dialogCtx()
+	if err != nil {
+		return "", err
+	}
+	return wailsruntime.OpenDirectoryDialog(ctx, wailsruntime.OpenDialogOptions{
+		Title: "Pilih folder proyek",
+	})
+}
+
+// PickFile membuka dialog pilih file; "" bila batal.
+func (a *App) PickFile() (string, error) {
+	ctx, err := a.dialogCtx()
+	if err != nil {
+		return "", err
+	}
+	return wailsruntime.OpenFileDialog(ctx, wailsruntime.OpenDialogOptions{
+		Title: "Pilih file",
+	})
+}
+
+// CreateFolder membuat folder (termasuk induknya).
+func (a *App) CreateFolder(path string) error {
+	if err := requireNonEmpty("path folder", path); err != nil {
+		return err
+	}
+	return os.MkdirAll(path, 0o755)
+}
+
+// RevealInFolder membuka file manager pada path.
+func (a *App) RevealInFolder(path string) error {
+	if err := requireNonEmpty("path", path); err != nil {
+		return err
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("path tidak ditemukan: %s", path)
+	}
+	var cmd *exec.Cmd
+	switch runtime.GOOS {
+	case "windows":
+		if info.IsDir() {
+			cmd = exec.Command("explorer.exe", path)
+		} else {
+			cmd = exec.Command("explorer.exe", "/select,"+path)
+		}
+	case "darwin":
+		if info.IsDir() {
+			cmd = exec.Command("open", path)
+		} else {
+			cmd = exec.Command("open", "-R", path)
+		}
+	default:
+		dir := path
+		if !info.IsDir() {
+			dir = filepath.Dir(path)
+		}
+		cmd = exec.Command("xdg-open", dir)
+	}
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("membuka file manager: %w", err)
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
+}
+
+// EnsureSampleProject membuat proyek contoh nyata di folder data (idempotent,
+// tidak menimpa suntingan pengguna) + git init & commit awal bila git ada.
+func (a *App) EnsureSampleProject() (string, error) {
+	if err := a.ready(); err != nil {
+		return "", err
+	}
+	root := filepath.Join(a.dataDir, "sample-project")
+	filesToCreate := map[string]string{
+		"README.md": "# Proyek Contoh Lexosflow\n\n" +
+			"Folder ini dibuat Lexosflow untuk mencoba Files, Git, Board, dan Review.\n" +
+			"Berkas `src/main.js` sengaja berisi beberapa temuan review (console.log, var, ==)\n" +
+			"agar panel Review bisa dicoba. Aman dihapus; Lexosflow membuatnya lagi bila perlu.\n",
+		filepath.Join("src", "main.js"): "// Contoh kecil untuk mencoba panel Review Lexosflow.\n" +
+			"var nama = 'Lexosflow';\n" +
+			"console.log('Halo dari', nama);\n" +
+			"\n" +
+			"function sapa(pengguna) {\n" +
+			"  if (pengguna == null) {\n" +
+			"    return 'Halo, tamu';\n" +
+			"  }\n" +
+			"  return 'Halo, ' + pengguna;\n" +
+			"}\n" +
+			"\n" +
+			"// TODO: ganti contoh ini dengan fitur pertamamu.\n" +
+			"module.exports = { sapa };\n",
+		filepath.Join("src", "util.js"): "// Utilitas contoh.\n" +
+			"function tambah(a, b) {\n" +
+			"  return a + b;\n" +
+			"}\n" +
+			"\n" +
+			"module.exports = { tambah };\n",
+		"package.json": "{\n  \"name\": \"contoh-lexosflow\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"main\": \"src/main.js\"\n}\n",
+	}
+	created := false
+	for rel, content := range filesToCreate {
+		target := filepath.Join(root, rel)
+		if _, err := os.Stat(target); err == nil {
+			continue // jangan timpa suntingan pengguna
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return "", err
+		}
+		if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
+			return "", err
+		}
+		created = true
+	}
+	// Git init + commit awal hanya sekali, kegagalan diabaikan (git opsional).
+	if _, err := os.Stat(filepath.Join(root, ".git")); errors.Is(err, os.ErrNotExist) {
+		if gitPath, err := exec.LookPath("git"); err == nil {
+			run := func(args ...string) {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, gitPath, append([]string{"-C", root}, args...)...)
+				cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+				_ = cmd.Run()
+			}
+			run("init")
+			run("add", "-A")
+			run("-c", "user.name=Lexosflow", "-c", "user.email=lexosflow@localhost",
+				"commit", "-m", "Commit awal proyek contoh Lexosflow")
+		}
+	}
+	_ = created
+	return jsonString(map[string]any{"name": "[Contoh] Proyek Lexosflow", "path": root})
+}
+
+// --- Files ---
+
+// ListDir mendaftar folder di dalam proyek (node_modules/.git disembunyikan).
+func (a *App) ListDir(projectPath, rel string) (string, error) {
+	if err := requireNonEmpty("path proyek", projectPath); err != nil {
+		return "", err
+	}
+	entries, err := files.ListDir(projectPath, rel)
+	if err != nil {
+		return "", err
+	}
+	return jsonString(entries)
+}
+
+// ReadFile membaca file teks di dalam proyek (tolak biner/>1MB).
+func (a *App) ReadFile(projectPath, rel string) (string, error) {
+	if err := requireNonEmpty("path proyek", projectPath); err != nil {
+		return "", err
+	}
+	if err := requireNonEmpty("path file", rel); err != nil {
+		return "", err
+	}
+	content, err := files.ReadFile(projectPath, rel)
+	if err != nil {
+		return "", err
+	}
+	return jsonString(content)
+}
+
+// WriteFile menulis file teks di dalam proyek.
+func (a *App) WriteFile(projectPath, rel, content string) error {
+	if err := requireNonEmpty("path proyek", projectPath); err != nil {
+		return err
+	}
+	if err := requireNonEmpty("path file", rel); err != nil {
+		return err
+	}
+	return files.WriteFile(projectPath, rel, content)
+}
+
+// FileOp menjalankan mkdir/newfile/rename/delete/duplicate di dalam proyek.
+func (a *App) FileOp(op, projectPath, rel, rel2 string) error {
+	if err := requireNonEmpty("path proyek", projectPath); err != nil {
+		return err
+	}
+	if err := requireNonEmpty("path file", rel); err != nil {
+		return err
+	}
+	return files.FileOp(op, projectPath, rel, rel2)
+}
+
+// SearchFiles mencari nama/isi file di dalam proyek (maks 200 hasil).
+func (a *App) SearchFiles(projectPath, query, mode string) (string, error) {
+	if err := requireNonEmpty("path proyek", projectPath); err != nil {
+		return "", err
+	}
+	if mode == "" {
+		mode = "content"
+	}
+	hits, err := files.SearchFiles(projectPath, query, mode)
+	if err != nil {
+		return "", err
+	}
+	return jsonString(hits)
+}
+
+// AnalyzeCode menjalankan review aturan lokal atas content.
+func (a *App) AnalyzeCode(content string) (string, error) {
+	return jsonString(analyze.Analyze(content))
+}
+
+// --- Git ---
+
+// Git menjalankan git whitelist; yang mengubah repo wajib approved=true.
+func (a *App) Git(projectPath, argsJSON string, approved bool) (string, error) {
+	if err := requireNonEmpty("path proyek", projectPath); err != nil {
+		return "", err
+	}
+	var args []string
+	if err := json.Unmarshal([]byte(argsJSON), &args); err != nil {
+		return "", fmt.Errorf("argsJSON git tidak valid: %w", err)
+	}
+	res, err := gitx.Run(projectPath, args, approved)
+	if err != nil {
+		return "", err
+	}
+	return jsonString(res)
+}
+
+// --- Proses & harness ---
+
+// StartProcess menjalankan perintah shell; event "<eventPrefix>:<id>".
+func (a *App) StartProcess(id, cwd, shell, command, eventPrefix string) error {
+	if err := requireNonEmpty("id proses", id); err != nil {
+		return err
+	}
+	if err := requireNonEmpty("perintah", command); err != nil {
+		return err
+	}
+	if eventPrefix == "" {
+		eventPrefix = "proc"
+	}
+	return a.procs.Start(id, cwd, shell, command, eventPrefix)
+}
+
+// KillProcess menghentikan proses id.
+func (a *App) KillProcess(id string) error {
+	if err := requireNonEmpty("id proses", id); err != nil {
+		return err
+	}
+	return a.procs.Kill(id)
+}
+
+// DetectCLI mencari CLI harness (claude/opencode/pi/git/wsl) di PATH.
+func (a *App) DetectCLI(name string) (string, error) {
+	res, err := proc.DetectCLI(name)
+	if err != nil {
+		return "", err
+	}
+	return jsonString(res)
+}
+
+// RunHarness menjalankan template CLI harness; event "harness:<id>".
+// Persetujuan pengguna dilakukan frontend sebelum memanggil method ini.
+func (a *App) RunHarness(id, template, prompt, cwd string) error {
+	if err := requireNonEmpty("id proses", id); err != nil {
+		return err
+	}
+	if err := requireNonEmpty("template harness", template); err != nil {
+		return err
+	}
+	return a.procs.RunHarness(id, template, prompt, cwd)
+}
+
+// --- Chat AI & secret ---
+
+// ChatComplete memanggil provider OpenAI-compatible dengan streaming SSE.
+// API key diambil dari secret store nama "provider" di Go, tidak pernah dari
+// frontend. Event "chat:<id>" payload {type:"chunk"|"done"|"error", data?}.
+func (a *App) ChatComplete(reqJSON string) (string, error) {
+	if err := a.ready(); err != nil {
+		return "", err
+	}
+	var req chat.Request
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return "", fmt.Errorf("permintaan chat tidak valid: %w", err)
+	}
+	if err := requireNonEmpty("id chat", req.ID); err != nil {
+		return "", err
+	}
+	emitChat := func(typ, data string) {
+		payload, _ := json.Marshal(map[string]any{"type": typ, "data": data})
+		a.emit("chat:"+req.ID, string(payload))
+	}
+	apiKey, err := a.secrets.Get("provider")
+	if err != nil {
+		emitChat("error", err.Error())
+		return "", err
+	}
+	if strings.TrimSpace(apiKey) == "" {
+		err := errors.New("API key belum diatur; isi di Settings → Providers")
+		emitChat("error", err.Error())
+		return "", err
+	}
+	answer, err := a.chat.Complete(context.Background(), req, apiKey, func(chunk string) {
+		emitChat("chunk", chunk)
+	})
+	if err != nil {
+		emitChat("error", err.Error())
+		return "", err
+	}
+	emitChat("done", "")
+	return answer, nil
+}
+
+// TestConnection memeriksa provider lewat GET /models memakai key tersimpan.
+func (a *App) TestConnection(baseURL, model string) (string, error) {
+	if err := a.ready(); err != nil {
+		return "", err
+	}
+	apiKey, err := a.secrets.Get("provider")
+	if err != nil {
+		return jsonString(chat.TestResult{OK: false, Message: "Gagal membaca API key tersimpan: " + err.Error()})
+	}
+	res := a.chat.TestConnection(context.Background(), baseURL, model, apiKey)
+	return jsonString(res)
+}
+
+// SetSecret menyimpan secret terenkripsi; nilai tidak pernah dikembalikan.
+func (a *App) SetSecret(name, value string) error {
+	if err := a.ready(); err != nil {
+		return err
+	}
+	return a.secrets.Set(name, value)
+}
+
+// HasSecret melaporkan apakah secret tersimpan.
+func (a *App) HasSecret(name string) (bool, error) {
+	if err := a.ready(); err != nil {
+		return false, err
+	}
+	return a.secrets.Has(name)
+}
+
+// DeleteSecret menghapus secret.
+func (a *App) DeleteSecret(name string) error {
+	if err := a.ready(); err != nil {
+		return err
+	}
+	return a.secrets.Delete(name)
+}
+
+// --- MCP ---
+
+// MCPStart memulai server MCP di 127.0.0.1; token dikembalikan sekali.
+func (a *App) MCPStart(cfgJSON string) (string, error) {
+	var cfg mcp.Config
+	if err := json.Unmarshal([]byte(cfgJSON), &cfg); err != nil {
+		return "", fmt.Errorf("konfigurasi MCP tidak valid: %w", err)
+	}
+	res, err := a.mcp.Start(cfg)
+	if err != nil {
+		return "", err
+	}
+	return jsonString(res)
+}
+
+// MCPStop menghentikan server MCP.
+func (a *App) MCPStop() error { return a.mcp.Stop() }
+
+// MCPStatus melaporkan {running, port, developerMode}.
+func (a *App) MCPStatus() (string, error) { return jsonString(a.mcp.Status()) }
+
+// MCPAudit mengembalikan audit log panggilan tool MCP.
+func (a *App) MCPAudit() (string, error) { return jsonString(a.mcp.Audit()) }
+
+// MCPDecide menyampaikan keputusan pengguna atas pending approval MCP.
+func (a *App) MCPDecide(id string, approved bool) error {
+	if err := requireNonEmpty("id approval", id); err != nil {
+		return err
+	}
+	return a.mcp.Decide(id, approved)
+}
+
+// --- Update ---
+
+// CheckUpdate memeriksa URL JSON versi (field version/tag_name) dan
+// membandingkannya sederhana dengan versi aplikasi. URL kosong = nonaktif.
+// Tidak mengunduh apa pun; unduhan tetap keputusan pengguna.
+func (a *App) CheckUpdate(updateURL string) (string, error) {
+	updateURL = strings.TrimSpace(updateURL)
+	if updateURL == "" {
+		return jsonString(map[string]any{
+			"ok": false, "message": "Pemeriksaan update nonaktif (URL update kosong).",
+		})
+	}
+	u, err := url.Parse(updateURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return jsonString(map[string]any{
+			"ok": false, "message": "URL update tidak valid.",
+		})
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, updateURL, nil)
+	if err != nil {
+		return jsonString(map[string]any{"ok": false, "message": err.Error()})
+	}
+	req.Header.Set("Accept", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return jsonString(map[string]any{
+			"ok": false, "message": "Tidak bisa memeriksa update: " + err.Error(),
+		})
+	}
+	defer resp.Body.Close()
+	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if resp.StatusCode != http.StatusOK {
+		return jsonString(map[string]any{
+			"ok": false, "message": fmt.Sprintf("Server update menolak (HTTP %d).", resp.StatusCode),
+		})
+	}
+	var parsed struct {
+		Version string `json:"version"`
+		TagName string `json:"tag_name"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return jsonString(map[string]any{
+			"ok": false, "message": "Respons update bukan JSON versi yang dikenali.",
+		})
+	}
+	latest := strings.TrimSpace(parsed.Version)
+	if latest == "" {
+		latest = strings.TrimSpace(parsed.TagName)
+	}
+	latest = strings.TrimPrefix(latest, "v")
+	if latest == "" {
+		return jsonString(map[string]any{
+			"ok": false, "message": "Respons update tidak memuat field version/tag_name.",
+		})
+	}
+	if compareVersion(latest, Version) > 0 {
+		return jsonString(map[string]any{
+			"ok": true, "latest": latest,
+			"message": fmt.Sprintf("Versi baru %s tersedia (sekarang %s). Unduh manual dari sumber resmi.", latest, Version),
+		})
+	}
+	return jsonString(map[string]any{
+		"ok": true, "latest": latest,
+		"message": fmt.Sprintf("Sudah versi terbaru (%s).", Version),
+	})
+}
+
+// compareVersion membandingkan versi titik-numerik sederhana ("2.1.0" > "2.0.9").
+func compareVersion(a, b string) int {
+	pa := strings.Split(a, ".")
+	pb := strings.Split(b, ".")
+	for i := 0; i < len(pa) || i < len(pb); i++ {
+		var na, nb int
+		if i < len(pa) {
+			na, _ = strconv.Atoi(strings.TrimRight(pa[i], "-+abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+		}
+		if i < len(pb) {
+			nb, _ = strconv.Atoi(strings.TrimRight(pb[i], "-+abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+		}
+		if na != nb {
+			if na > nb {
+				return 1
+			}
+			return -1
+		}
+	}
+	return 0
+}

@@ -1,0 +1,330 @@
+// Abstraksi binding Wails (window.go.main.App) vs mode pratinjau browser.
+// Di browser biasa: data contoh in-memory, operasi OS disimulasikan dan dilabeli.
+import { DEMO_PROJECT_PATH, DEMO_PROJECT2_PATH } from './state';
+
+export interface AppInfo { version: string; os: string; arch: string; dataDir: string; secretBackend: string; shells: { id: string; label: string; available: boolean }[] }
+export interface DirEntry { name: string; rel: string; isDir: boolean; size: number }
+export interface SearchHit { rel: string; line?: number; preview?: string }
+export interface GitResult { stdout: string; stderr: string; exit: number }
+export interface ProcEvent { type: 'stdout' | 'stderr' | 'exit'; data?: string; exit?: number }
+export interface ChatEvent { type: 'chunk' | 'done' | 'error'; data?: string }
+export interface AnalyzeFinding { line: number; severity: string; rule: string; message: string; fix?: string }
+export interface McpAudit { time: string; tool: string; detail: string; ok: boolean }
+
+type WailsApp = Record<string, (...args: unknown[]) => Promise<unknown>>;
+declare global {
+  interface Window {
+    go?: { main?: { App?: WailsApp } };
+    runtime?: { EventsOn: (name: string, cb: (data: unknown) => void) => (() => void) | void };
+  }
+}
+
+export const isWails = (): boolean => typeof window !== 'undefined' && !!window.go?.main?.App;
+export const isPreview = (): boolean => !isWails();
+
+const app = (): WailsApp => {
+  const a = window.go?.main?.App;
+  if (!a) throw new Error('Binding Wails tidak tersedia');
+  return a;
+};
+const parse = <T,>(v: unknown, fallback: T): T => {
+  if (typeof v === 'string') { try { return JSON.parse(v) as T; } catch { return fallback; } }
+  return (v as T) ?? fallback;
+};
+
+/* ---------- Event bus (Wails EventsOn / lokal untuk pratinjau) ---------- */
+const localListeners = new Map<string, Set<(data: unknown) => void>>();
+export function onEvent(name: string, cb: (data: unknown) => void): () => void {
+  if (isWails() && window.runtime?.EventsOn) {
+    const off = window.runtime.EventsOn(name, (data) => {
+      // Payload backend berupa JSON string; terima juga objek.
+      if (typeof data === 'string') { try { cb(JSON.parse(data)); return; } catch { /* bukan JSON */ } }
+      cb(data);
+    });
+    return typeof off === 'function' ? off : () => undefined;
+  }
+  if (!localListeners.has(name)) localListeners.set(name, new Set());
+  localListeners.get(name)!.add(cb);
+  return () => { localListeners.get(name)?.delete(cb); };
+}
+function emitLocal(name: string, data: unknown) {
+  localListeners.get(name)?.forEach((cb) => cb(data));
+}
+
+/* ---------- Sistem file virtual mode pratinjau ---------- */
+const demoFS: Record<string, Record<string, string>> = {
+  [DEMO_PROJECT_PATH]: {
+    'README.md': '# lexosflow-demo\n\nProyek contoh Lexosflow.\n\n## Menjalankan\n\n```bash\nnpm install\nnpm run dev\n```\n',
+    'package.json': '{\n  "name": "lexosflow-demo",\n  "version": "0.1.0",\n  "scripts": { "dev": "vite", "test": "vitest run" }\n}\n',
+    'src/main.ts': "import { hitungOngkir } from './util';\n\n// TODO: baca konfigurasi zona dari file\nconsole.log('mulai', hitungOngkir(2, 'A'));\n",
+    'src/util.ts': "const apiKey = 'contoh-bukan-rahasia';\n\nexport function hitungOngkir(beratKg: number, zona: string): number {\n  const tarif: Record<string, number> = { A: 9000, B: 14000, C: 22000 };\n  return Math.ceil(beratKg) * (tarif[zona] ?? 9000);\n}\n\nexport { apiKey };\n",
+    'src/components/App.tsx': "export default function App() {\n  return <main><h1>Checkout</h1><p>Form alamat pengiriman</p></main>;\n}\n",
+    'docs/bantuan.md': '# Bantuan\n\nPengriman dilakukan 1-2 hari kerja.\nPembayarn bisa via transfer.\n',
+  },
+  [DEMO_PROJECT2_PATH]: {
+    'README.md': '# toko-online\n\nKatalog produk dan keranjang belanja.\n',
+    'src/katalog.ts': 'export const produk = [{ id: 1, nama: "Kopi arabika", harga: 85000 }];\n',
+  },
+};
+const demoDirs = new Set<string>();
+const demoSecrets = new Set<string>();
+let demoMcp = { running: false, port: 8765, developerMode: false };
+const demoAudit: McpAudit[] = [];
+const demoTimers = new Map<string, ReturnType<typeof setInterval>>();
+
+function fsOf(projectPath: string): Record<string, string> {
+  if (!demoFS[projectPath]) demoFS[projectPath] = { 'README.md': `# ${projectPath.split(/[\\/]/).pop()}\n\nFolder simulasi mode pratinjau.\n` };
+  return demoFS[projectPath];
+}
+const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+function simulateProcess(id: string, command: string, eventPrefix: string) {
+  const name = `${eventPrefix}:${id}`;
+  const cmd = command.trim();
+  let lines: string[];
+  if (/^echo\s+/.test(cmd)) lines = [cmd.replace(/^echo\s+/, '').replace(/^["']|["']$/g, '')];
+  else if (/^(ls|dir)\b/.test(cmd)) lines = Object.keys(fsOf(DEMO_PROJECT_PATH)).sort();
+  else if (/git\s+status/.test(cmd)) lines = ['On branch main', 'Changes not staged for commit:', '  modified:   src/util.ts', 'Untracked files:', '  docs/catatan.md'];
+  else if (/npm\s+(test|run)/.test(cmd) || /vitest/.test(cmd)) lines = ['> lexosflow-demo@0.1.0 test', '✓ util.test.ts (3 tes)', '✓ checkout.test.ts (5 tes)', 'Semua 8 tes lulus.'];
+  else if (/node\s+-v/.test(cmd)) lines = ['v24.0.0 (simulasi)'];
+  else if (/^(pwd|cd)$/.test(cmd)) lines = [DEMO_PROJECT_PATH];
+  else lines = [`[simulasi pratinjau] perintah dijalankan: ${cmd}`, 'Selesai tanpa error (disimulasikan).'];
+  let i = 0;
+  const timer = setInterval(() => {
+    if (i < lines.length) emitLocal(name, { type: 'stdout', data: lines[i++] } satisfies ProcEvent);
+    else { clearInterval(timer); demoTimers.delete(id); emitLocal(name, { type: 'exit', exit: 0 } satisfies ProcEvent); }
+  }, 160);
+  demoTimers.set(id, timer);
+}
+
+export function analyzeLocal(content: string): AnalyzeFinding[] {
+  const out: AnalyzeFinding[] = [];
+  content.split('\n').forEach((line, i) => {
+    const n = i + 1;
+    if (/(api[_-]?key|secret|password|token)\s*[:=]\s*['"][^'"]{4,}['"]/i.test(line))
+      out.push({ line: n, severity: 'tinggi', rule: 'secret-hardcoded', message: 'Kemungkinan secret tertulis di kode. Pindahkan ke secret store / environment.', fix: line.replace(/(['"])[^'"]*(['"])/, '$1$2') });
+    if (/\beval\s*\(/.test(line)) out.push({ line: n, severity: 'tinggi', rule: 'eval', message: 'eval() berbahaya; gunakan parser yang aman.' });
+    if (/console\.log/.test(line)) out.push({ line: n, severity: 'rendah', rule: 'console-log', message: 'console.log tertinggal; hapus sebelum rilis.', fix: '' });
+    if (/TODO|FIXME/.test(line)) out.push({ line: n, severity: 'sedang', rule: 'todo', message: 'Penanda TODO/FIXME belum diselesaikan.' });
+    if (/innerHTML\s*=/.test(line)) out.push({ line: n, severity: 'sedang', rule: 'innerhtml', message: 'innerHTML dengan data dinamis berisiko XSS; escape dulu.' });
+    if (line.length > 160) out.push({ line: n, severity: 'rendah', rule: 'baris-panjang', message: `Baris sangat panjang (${line.length} karakter).` });
+  });
+  return out;
+}
+
+/* ---------- API bridge ---------- */
+export const bridge = {
+  isWails, isPreview, onEvent,
+
+  async appInfo(): Promise<AppInfo> {
+    if (isWails()) return parse(await app().AppInfo(), {} as AppInfo);
+    return { version: '2.0.1-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
+      shells: [{ id: 'bash', label: 'bash (simulasi)', available: true }, { id: 'powershell', label: 'PowerShell (simulasi)', available: true }, { id: 'cmd', label: 'CMD (simulasi)', available: false }] };
+  },
+  async getState(): Promise<string> {
+    if (isWails()) return String((await app().GetState()) ?? '');
+    return localStorage.getItem('lexosflow-preview-state') ?? '';
+  },
+  async saveState(json: string): Promise<void> {
+    if (isWails()) { await app().SaveState(json); return; }
+    try { localStorage.setItem('lexosflow-preview-state', json); } catch { /* abaikan */ }
+  },
+  async pickFolder(): Promise<string> {
+    if (isWails()) return String((await app().PickFolder()) ?? '');
+    return '/home/contoh/proyek-baru';
+  },
+  async pickFile(): Promise<string> {
+    if (isWails()) return String((await app().PickFile()) ?? '');
+    return '/home/contoh/kunci-ssh.pub';
+  },
+  async createFolder(path: string): Promise<void> {
+    if (isWails()) { await app().CreateFolder(path); return; }
+    fsOf(path);
+  },
+  async ensureSampleProject(): Promise<{ name: string; path: string }> {
+    if (isWails()) return parse(await app().EnsureSampleProject(), { name: '', path: '' });
+    return { name: 'lexosflow-demo', path: DEMO_PROJECT_PATH };
+  },
+  async listDir(projectPath: string, rel: string): Promise<DirEntry[]> {
+    if (isWails()) return parse(await app().ListDir(projectPath, rel), [] as DirEntry[]);
+    const fs = fsOf(projectPath);
+    const prefix = rel ? rel.replace(/\/?$/, '/') : '';
+    const dirs = new Map<string, DirEntry>(); const files: DirEntry[] = [];
+    for (const key of Object.keys(fs)) {
+      if (!key.startsWith(prefix)) continue;
+      const rest = key.slice(prefix.length);
+      if (!rest) continue;
+      const slash = rest.indexOf('/');
+      if (slash >= 0) { const d = rest.slice(0, slash); dirs.set(d, { name: d, rel: prefix + d, isDir: true, size: 0 }); }
+      else files.push({ name: rest, rel: key, isDir: false, size: fs[key].length });
+    }
+    for (const d of demoDirs) {
+      if (d.startsWith(projectPath + '::' + prefix)) {
+        const rest = d.slice((projectPath + '::' + prefix).length);
+        if (rest && !rest.includes('/')) dirs.set(rest, { name: rest, rel: prefix + rest, isDir: true, size: 0 });
+      }
+    }
+    return [...[...dirs.values()].sort((a, b) => a.name.localeCompare(b.name)), ...files.sort((a, b) => a.name.localeCompare(b.name))];
+  },
+  async readFile(projectPath: string, rel: string): Promise<{ content: string; size: number }> {
+    if (isWails()) return parse(await app().ReadFile(projectPath, rel), { content: '', size: 0 });
+    const content = fsOf(projectPath)[rel];
+    if (content === undefined) throw new Error(`File tidak ditemukan (simulasi): ${rel}`);
+    return { content, size: content.length };
+  },
+  async writeFile(projectPath: string, rel: string, content: string): Promise<void> {
+    if (isWails()) { await app().WriteFile(projectPath, rel, content); return; }
+    fsOf(projectPath)[rel] = content;
+  },
+  async fileOp(op: string, projectPath: string, rel: string, rel2: string): Promise<void> {
+    if (isWails()) { await app().FileOp(op, projectPath, rel, rel2); return; }
+    const fs = fsOf(projectPath);
+    if (op === 'mkdir') demoDirs.add(`${projectPath}::${rel}`);
+    else if (op === 'newfile') { if (fs[rel] !== undefined) throw new Error('File sudah ada'); fs[rel] = ''; }
+    else if (op === 'rename') {
+      if (fs[rel] !== undefined) { fs[rel2] = fs[rel]; delete fs[rel]; }
+      else { for (const k of Object.keys(fs)) if (k.startsWith(rel + '/')) { fs[rel2 + k.slice(rel.length)] = fs[k]; delete fs[k]; } }
+    } else if (op === 'delete') {
+      delete fs[rel];
+      for (const k of Object.keys(fs)) if (k.startsWith(rel + '/')) delete fs[k];
+      demoDirs.delete(`${projectPath}::${rel}`);
+    } else if (op === 'duplicate') {
+      if (fs[rel] === undefined) throw new Error('File tidak ditemukan');
+      fs[rel2] = fs[rel];
+    }
+  },
+  async searchFiles(projectPath: string, query: string, mode: 'name' | 'content'): Promise<SearchHit[]> {
+    if (isWails()) return parse(await app().SearchFiles(projectPath, query, mode), [] as SearchHit[]);
+    const fs = fsOf(projectPath); const q = query.toLowerCase(); const hits: SearchHit[] = [];
+    for (const [rel, content] of Object.entries(fs)) {
+      if (mode === 'name') { if (!q || rel.toLowerCase().includes(q)) hits.push({ rel }); }
+      else content.split('\n').forEach((line, i) => { if (q && line.toLowerCase().includes(q)) hits.push({ rel, line: i + 1, preview: line.trim().slice(0, 140) }); });
+      if (hits.length >= 200) break;
+    }
+    return hits.slice(0, 200);
+  },
+  async git(projectPath: string, args: string[], approved: boolean): Promise<GitResult> {
+    if (isWails()) return parse(await app().Git(projectPath, JSON.stringify(args), approved), { stdout: '', stderr: '', exit: 1 });
+    const sub = args[0] ?? '';
+    const ok = (stdout: string): GitResult => ({ stdout, stderr: '', exit: 0 });
+    if (sub === 'status') return ok(' M src/util.ts\n?? docs/catatan.md\n');
+    if (sub === 'diff') return ok(`diff --git a/${args[args.length - 1]} b/${args[args.length - 1]}\n--- a/${args[args.length - 1]}\n+++ b/${args[args.length - 1]}\n@@ -1,3 +1,3 @@\n-const apiKey = 'contoh-bukan-rahasia';\n+const apiKey = '';\n (diff simulasi pratinjau)`);
+    if (sub === 'log') return ok('* a1b2c3d (HEAD -> main) feat: hitung ongkir per zona\n* e4f5a6b fix: validasi kode pos\n* 7890abc chore: setup proyek awal\n');
+    if (sub === 'show') return ok(`commit ${args[1] ?? 'HEAD'}\nAuthor: Contoh <contoh@lexosflow.local>\n\n    feat: hitung ongkir per zona\n\n src/util.ts | 12 ++++++++++++\n(simulasi pratinjau)`);
+    if (sub === 'branch') return ok('* main\n  fitur/checkout\n');
+    if (sub === 'stash' && args[1] === 'list') return ok('stash@{0}: WIP on main: a1b2c3d feat ongkir\n');
+    if (sub === 'blame') return ok('a1b2c3d (Contoh 2026-12-20) 1) import { hitungOngkir } from \'./util\';\ne4f5a6b (Contoh 2026-12-21) 2) // TODO: baca konfigurasi zona\n');
+    if (sub === 'rev-parse') return ok('true\n');
+    return ok(`[simulasi pratinjau] git ${args.join(' ')} selesai.`);
+  },
+  async startProcess(id: string, cwd: string, shell: string, command: string, eventPrefix: string): Promise<void> {
+    if (isWails()) { await app().StartProcess(id, cwd, shell, command, eventPrefix); return; }
+    simulateProcess(id, command, eventPrefix);
+  },
+  async killProcess(id: string): Promise<void> {
+    if (isWails()) { await app().KillProcess(id); return; }
+    const t = demoTimers.get(id);
+    if (t) { clearInterval(t); demoTimers.delete(id); }
+  },
+  async chatComplete(req: { id: string; baseURL: string; model: string; messages: { role: string; content: string }[] }): Promise<string> {
+    if (isWails()) return String((await app().ChatComplete(JSON.stringify(req))) ?? '');
+    const last = req.messages[req.messages.length - 1]?.content ?? '';
+    const answer = `[Simulasi pratinjau — model ${req.model}] Menjawab: "${last.slice(0, 100)}". Di aplikasi Wails, jawaban ini datang dari provider yang Anda atur di Settings dengan API key dari secret store.`;
+    const words = answer.split(' ');
+    for (let i = 0; i < words.length; i += 6) {
+      await delay(60);
+      emitLocal(`chat:${req.id}`, { type: 'chunk', data: words.slice(i, i + 6).join(' ') + ' ' } satisfies ChatEvent);
+    }
+    emitLocal(`chat:${req.id}`, { type: 'done' } satisfies ChatEvent);
+    return answer;
+  },
+  async testConnection(baseURL: string, model: string): Promise<{ ok: boolean; message: string; models?: string[] }> {
+    if (isWails()) return parse(await app().TestConnection(baseURL, model), { ok: false, message: 'Tidak ada respons' });
+    await delay(400);
+    return { ok: true, message: `[simulasi] Terhubung ke ${baseURL} (model ${model}).`, models: [model, 'gpt-4o', 'gpt-4o-mini'] };
+  },
+  async setSecret(name: string, value: string): Promise<void> {
+    if (isWails()) { await app().SetSecret(name, value); return; }
+    if (value) demoSecrets.add(name); else demoSecrets.delete(name);
+  },
+  async hasSecret(name: string): Promise<boolean> {
+    if (isWails()) return Boolean(await app().HasSecret(name));
+    return demoSecrets.has(name);
+  },
+  async deleteSecret(name: string): Promise<void> {
+    if (isWails()) { await app().DeleteSecret(name); return; }
+    demoSecrets.delete(name);
+  },
+  async detectCLI(name: string): Promise<{ found: boolean; path: string }> {
+    if (isWails()) return parse(await app().DetectCLI(name), { found: false, path: '' });
+    await delay(250);
+    if (name === 'git') return { found: true, path: '/usr/bin/git (simulasi)' };
+    if (name === 'claude') return { found: true, path: '/usr/local/bin/claude (simulasi)' };
+    return { found: false, path: '' };
+  },
+  async runHarness(id: string, template: string, prompt: string, cwd: string): Promise<void> {
+    if (isWails()) { await app().RunHarness(id, template, prompt, cwd); return; }
+    const name = `harness:${id}`;
+    const lines = [`[simulasi pratinjau] harness: ${template.replace('{prompt}', '…')}`, `cwd: ${cwd}`, `prompt: ${prompt.slice(0, 120)}`, 'Agen eksternal bekerja… (disimulasikan)', 'Selesai. Periksa perubahan di Files → Source Control.'];
+    let i = 0;
+    const timer = setInterval(() => {
+      if (i < lines.length) emitLocal(name, { type: 'stdout', data: lines[i++] } satisfies ProcEvent);
+      else { clearInterval(timer); demoTimers.delete(id); emitLocal(name, { type: 'exit', exit: 0 } satisfies ProcEvent); }
+    }, 300);
+    demoTimers.set(id, timer);
+  },
+  async analyzeCode(content: string): Promise<AnalyzeFinding[]> {
+    if (isWails()) return parse(await app().AnalyzeCode(content), [] as AnalyzeFinding[]);
+    return analyzeLocal(content);
+  },
+  async mcpStart(cfg: { port: number; allowedProjects: string[]; developerMode: boolean; blocklist: string[] }): Promise<{ port: number; token: string; url: string }> {
+    if (isWails()) return parse(await app().MCPStart(JSON.stringify(cfg)), { port: cfg.port, token: '', url: '' });
+    demoMcp = { running: true, port: cfg.port, developerMode: cfg.developerMode };
+    demoAudit.unshift({ time: new Date().toISOString(), tool: 'server/start', detail: `port ${cfg.port} (simulasi)`, ok: true });
+    return { port: cfg.port, token: 'token-simulasi-pratinjau', url: `http://127.0.0.1:${cfg.port}/mcp` };
+  },
+  async mcpStop(): Promise<void> {
+    if (isWails()) { await app().MCPStop(); return; }
+    demoMcp.running = false;
+  },
+  async mcpStatus(): Promise<{ running: boolean; port: number; developerMode: boolean }> {
+    if (isWails()) return parse(await app().MCPStatus(), { running: false, port: 0, developerMode: false });
+    return { ...demoMcp };
+  },
+  async mcpAudit(): Promise<McpAudit[]> {
+    if (isWails()) return parse(await app().MCPAudit(), [] as McpAudit[]);
+    return [...demoAudit];
+  },
+  async mcpDecide(id: string, approved: boolean): Promise<void> {
+    if (isWails()) { await app().MCPDecide(id, approved); return; }
+    demoAudit.unshift({ time: new Date().toISOString(), tool: 'approval', detail: `${id}: ${approved ? 'disetujui' : 'ditolak'} (simulasi)`, ok: approved });
+  },
+  async exportState(): Promise<string> {
+    if (isWails()) return String((await app().ExportState()) ?? '');
+    return '(pratinjau: gunakan unduh JSON)';
+  },
+  async importState(): Promise<string> {
+    if (isWails()) return String((await app().ImportState()) ?? '');
+    return '';
+  },
+  async saveTextFile(defaultName: string, content: string): Promise<string> {
+    if (isWails()) return String((await app().SaveTextFile(defaultName, content)) ?? '');
+    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = defaultName; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 2000);
+    return defaultName;
+  },
+  async checkUpdate(url: string): Promise<{ ok: boolean; latest?: string; message: string }> {
+    if (isWails()) return parse(await app().CheckUpdate(url), { ok: false, message: 'Tidak ada respons' });
+    if (!url) return { ok: false, message: 'URL update kosong — pemeriksaan nonaktif.' };
+    await delay(300);
+    return { ok: true, latest: '2.0.1', message: '[simulasi] Anda memakai versi terbaru.' };
+  },
+  async revealInFolder(path: string): Promise<void> {
+    if (isWails()) { await app().RevealInFolder(path); return; }
+    // pratinjau: tidak ada folder nyata
+  },
+};
+export type Bridge = typeof bridge;

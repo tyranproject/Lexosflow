@@ -1,0 +1,203 @@
+# Lexosflow — Workspace Agen AI Lokal (Go + Wails)
+
+Lexosflow adalah aplikasi desktop lokal untuk bekerja dengan agen AI pada proyek
+folder nyata: rencanakan di **Chat**, pecah jadi task di **Board**, jalankan
+antrean, review hasil di **Files/Git**, lalu setujui. Semua data tetap di
+komputermu, tanpa akun, dan API key memakai kunci milikmu sendiri (BYOK).
+
+Stack: **Go + Wails v2 + WebView2**, frontend **React + TypeScript + Vite**
+yang dibundel lokal penuh (tanpa CDN). Hasil build Windows berupa satu file
+`Lexosflow.exe` sekitar 12 MB.
+
+## Cara paling mudah (Windows)
+
+Kamu hanya butuh file `Lexosflow.exe` untuk menjalankan aplikasi (Windows
+10/11, WebView2 umumnya sudah terpasang). Klik dua kali — selesai. Karena
+exe ini belum ditandatangani digital, Windows SmartScreen mungkin menampilkan
+peringatan "Windows protected your PC": klik **More info → Run anyway** bila
+kamu percaya sumber file-nya.
+
+## Versi installer (Windows)
+
+Selain portable, ada `Lexosflow-Setup-2.0.1.exe` — installer per-user
+**tanpa hak administrator** yang memasang Lexosflow ke
+`%LOCALAPPDATA%\Programs\Lexosflow`, membuat shortcut Desktop dan Start
+Menu, dan mendaftarkan entri uninstall di *Settings → Installed apps*.
+Klik dua kali installer-nya dan ikuti halamannya; folder tujuan boleh
+diganti. Installer ini juga belum ditandatangani digital, jadi SmartScreen
+mungkin menampilkan peringatan yang sama: **More info → Run anyway** bila
+kamu percaya sumber file-nya.
+
+Soal data — ini yang terpenting:
+
+- Data workspace (proyek, chat, board, pengaturan, API key terenkripsi)
+  tersimpan terpisah di `%AppData%\Lexosflow`, **bukan** di folder
+  instalasi dan bukan di dalam exe.
+- **Update**: jalankan installer versi baru di atas yang lama (tutup dulu
+  Lexosflow bila sedang berjalan — installer akan mengingatkan). File
+  program ditimpa, data tidak disentuh, jadi tidak ada yang hilang.
+  Hal yang sama berlaku untuk versi portable: cukup ganti exe-nya.
+- **Uninstall**: lewat *Installed apps* atau shortcut "Hapus Lexosflow".
+  Program, shortcut, dan registry dihapus, tetapi folder
+  `%AppData%\Lexosflow` **sengaja dipertahankan** supaya datamu kembali
+  utuh bila nanti memasang lagi. Bila ingin bersih total, hapus folder itu
+  secara manual setelah uninstall.
+- Installer memeriksa keberadaan Microsoft Edge WebView2 Runtime; bila
+  belum ada, ia memberi tahu dan menawarkan membuka halaman unduh resmi
+  Microsoft — ia tidak mengunduh apa pun secara diam-diam.
+- Instalasi senyap juga bisa: `Lexosflow-Setup-2.0.1.exe /S`.
+
+Membangun ulang installer dari kode sumber: pasang
+[NSIS](https://nsis.sourceforge.io/Download) (pastikan `makensis` ada di
+PATH), pastikan `build\bin\Lexosflow.exe` sudah ada (lihat
+`BUAT-EXE-WINDOWS.bat`), lalu klik dua kali
+**`BUAT-INSTALLER-WINDOWS.bat`** atau jalankan manual:
+
+```powershell
+makensis installer\Lexosflow.nsi
+# hasil: build\bin\Lexosflow-Setup-2.0.1.exe
+```
+
+## Membangun dari kode sumber (Windows)
+
+Syarat:
+
+- **Go 1.23.x** dari https://go.dev/dl/ — penting: Wails v2.12.0 gagal
+  membuat bindings dengan Go yang jauh lebih baru (terbukti error
+  `package "fmt" without types` pada Go 1.27). Pakai Go 1.23.x.
+- **Node.js LTS** dari https://nodejs.org/
+- **WebView2 Runtime** (bawaan Windows 11 dan sebagian besar Windows 10;
+  bila belum ada, unduh Evergreen Bootstrapper dari Microsoft).
+
+Lalu ekstrak ZIP proyek dan pilih salah satu:
+
+- Klik dua kali **`MULAI-DI-WINDOWS.bat`** — memeriksa Go/Node, memasang
+  Wails CLI v2.12.0 dan dependency frontend bila belum ada, lalu menjalankan
+  `wails dev`.
+- Klik dua kali **`BUAT-EXE-WINDOWS.bat`** — sama, tetapi menghasilkan
+  `build\bin\Lexosflow.exe`.
+
+Manual:
+
+```powershell
+go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
+cd frontend; npm install; cd ..
+wails dev        # mode pengembangan
+wails build -platform windows/amd64 -clean   # hasil: build\bin\Lexosflow.exe
+```
+
+Pastikan folder `%USERPROFILE%\go\bin` ada di PATH agar perintah `wails`
+dikenal.
+
+## Fitur per menu
+
+- **Top bar** — project switcher, tombol Files, pencarian global **Ctrl+P**
+  (file/task/pesan/memory), pilihan harness, Settings.
+- **Projects** — tambah folder (Browse/ketik path/buat folder), switch, edit
+  nama, hapus dari daftar (folder di disk tidak dihapus), proyek contoh
+  nyata berlabel [Contoh]. State tiap proyek terpisah.
+- **Chat** — sesi per proyek, mention `@file` dengan konteks isi file,
+  Brainstorm → Create Task (review draft sebelum masuk Backlog), ganti
+  harness (Built-in BYOK / Claude Code / OpenCode / Pi) tanpa kehilangan
+  konteks, indikator house rules & memory terpakai, compact session.
+  Tanpa API key: mode lokal berbasis aturan, dilabeli jujur.
+- **Board / List** — kolom Backlog → Queue → In Progress → Waiting
+  Approval → Done → Archived, drag-drop, New Task lengkap (prioritas
+  P1–P3, acceptance criteria, agent context, nomor tiket), preflight untuk
+  task tanpa criteria, Start Queue top-down, summary/logs/recheck/retry
+  with feedback/approve/archive, Recent activity, export/import JSON.
+- **Files** — explorer folder asli, editor bertab (Ctrl+S simpan asli),
+  new/rename/delete/duplicate, search isi proyek, Source Control git
+  (status/diff/stage/commit/push/pull berpersetujuan), Git Graph, blame,
+  stash, branch checkout, panel Review analisis aturan lokal dengan
+  apply/dismiss, Ctrl+Shift+L kirim konteks ke Chat, preview Markdown.
+- **Terminal** — tab terminal perintah, shell picker PowerShell/CMD (WSL
+  bila terdeteksi), cwd proyek, riwayat, kill/clear.
+- **Memory** — catatan berjenis per proyek, pin/disable/edit/hapus, Project
+  Learnings, Consolidate menjadi house rules, skor relevansi + decay.
+- **Extensions** (toggle, panel hanya muncul bila aktif) — PRD Canvas lokal,
+  Vibe Guard (Nudge/Guarded/Strict + scan), UI Craft checklist, Design
+  canvas blok, Rewrite App (peta kemampuan folder referensi → draft task),
+  Notion lokal (export Markdown, bukan sinkronisasi OAuth), Companion
+  (status + pengingat approval, tanpa vision).
+- **Settings** — provider Base URL/Model/Autocomplete Model + Test
+  Connection asli, preset OpenAI/DeepSeek/Ollama, template harness CLI +
+  cek CLI, persetujuan, tema/kepadatan, MCP server lokal, cek update
+  manual, laporan feedback `.md`, export/import workspace, reset.
+
+## Keamanan
+
+- **API key tidak plaintext**: di Windows disimpan terenkripsi **DPAPI**
+  (terikat akun Windows-mu); tidak pernah ditampilkan lagi, tidak masuk
+  export/log. Di OS lain fallback AES-256-GCM file 0600.
+- Aksi berisiko (perintah dari task/harness, hapus file, commit/push/pull,
+  checkout/revert/stash, tool MCP write) berhenti meminta persetujuan berisi
+  aksi persis. Pengaturan approvals tidak bisa mematikan konfirmasi
+  hapus/commit/push.
+- Semua operasi file wajib di dalam folder proyek (path guard anti-traversal,
+  teruji termasuk symlink).
+- **MCP server** hanya bind `127.0.0.1`, token wajib, allowed projects,
+  blocklist, audit log; write tool hanya mode developer + persetujuan di
+  aplikasi. Jangan meneruskan (tunnel) MCP ke internet tanpa memahami
+  risikonya: token yang bocor berarti orang lain bisa menjalankan perintah.
+- Tanpa telemetry, tanpa CDN runtime; jaringan keluar hanya ke provider AI
+  pilihanmu dan URL update yang kamu isi sendiri (default nonaktif).
+- Data workspace: JSON atomik di folder data aplikasi
+  (`%AppData%\Lexosflow` di Windows). Antarmuka repository disiapkan untuk
+  migrasi SQLite kelak.
+
+## Batas jujur
+
+- Editor adalah textarea + highlight sederhana, bukan Monaco; field
+  Autocomplete Model tersimpan tetapi belum dipakai editor.
+- Terminal adalah terminal perintah satu-satu, bukan PTY penuh (program
+  interaktif/REPL tidak didukung).
+- Chat built-in belum punya tool executor: jawaban model berupa teks; task
+  tanpa perintah menghasilkan ringkasan berlabel, kode tidak diubah otomatis.
+  Task dengan perintah menjalankan perintah asli setelah persetujuan.
+- Notion masih export Markdown lokal; Companion tanpa vision/klik layar.
+- Memory memakai skor kata kunci + decay lokal, bukan embedding model.
+- Exe belum ditandatangani digital; cek update hanya memeriksa versi,
+  tidak mengunduh/memasang otomatis.
+- Perilaku khusus Windows (DPAPI, PowerShell/CMD, taskkill) terverifikasi
+  lewat cross-compile + test logika; uji akhir tetap di Windows-mu.
+
+## Struktur proyek
+
+```text
+main.go, app.go        Wails app + binding ke frontend (validasi input)
+internal/store         state JSON atomik
+internal/secret        DPAPI (Windows) / AES-GCM (lainnya)
+internal/files         operasi file + path guard + search
+internal/gitx          git whitelist + gerbang persetujuan
+internal/proc          proses/terminal/harness CLI streaming
+internal/chat          panggilan OpenAI-compatible streaming SSE
+internal/analyze       analisis kode aturan lokal
+internal/mcp           MCP server localhost + token + audit
+frontend/src           React/TS: App, bridge, state, komponen per menu
+build/                 ikon aplikasi
+installer/             skrip NSIS installer per-user (Lexosflow.nsi)
+```
+
+## Pengujian
+
+```powershell
+go vet ./...
+go test ./...
+cd frontend; npm run build
+```
+
+## Troubleshooting
+
+- **`wails` tidak dikenal** — tambahkan `%USERPROFILE%\go\bin` ke PATH,
+  buka terminal baru.
+- **Error bindings `package "fmt" without types`** — versi Go terlalu baru
+  untuk Wails v2.12.0; pasang Go 1.23.x.
+- **Jendela kosong / WebView2** — pasang Microsoft Edge WebView2 Runtime
+  (Evergreen) lalu jalankan lagi.
+- **SmartScreen/antivirus** — exe belum ditandatangani; periksa hash file
+  dari sumber tepercaya sebelum Run anyway.
+- **Path dengan spasi di PowerShell** — bungkus tanda kutip:
+  `cd "C:\Users\Kamu\Documents\AGENT CODE\lexosflow-wails"`.
+- **Harness CLI "tidak terpasang"** — pasang CLI-nya (Claude Code/OpenCode/
+  Pi) dan pastikan ada di PATH; template perintah bisa diedit di Settings.

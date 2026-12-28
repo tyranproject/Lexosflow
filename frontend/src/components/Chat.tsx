@@ -1,0 +1,320 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { Plus, Search, Trash2, Pencil, Send, Square, Lightbulb, ListPlus, Paperclip, X, Brain, ShieldCheck, Minimize2 } from 'lucide-react';
+import { useApp } from '../ctx';
+import { bridge, type ChatEvent, type ProcEvent, type SearchHit } from '../bridge';
+import {
+  uid, now, estimateTokens, houseRules, relevantMemories, localReply, splitDraftTasks,
+  newTask, mdToHtml, type Attachment, type Message, type Session,
+} from '../state';
+import { Modal, Badge, Empty } from './ui';
+
+const HARNESSES = [
+  { id: 'builtin', label: 'Built-in (API)' },
+  { id: 'claude', label: 'Claude Code' },
+  { id: 'opencode', label: 'OpenCode' },
+  { id: 'pi', label: 'Pi' },
+];
+
+export default function Chat() {
+  const { state, project, per, update, approve, notify, hasKey, navigate, chatContext, setChatContext, addActivity } = useApp();
+  const [input, setInput] = useState('');
+  const [chips, setChips] = useState<Attachment[]>([]);
+  const [mentionHits, setMentionHits] = useState<SearchHit[]>([]);
+  const [brainstorm, setBrainstorm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [sessionQuery, setSessionQuery] = useState('');
+  const [drafts, setDrafts] = useState<{ title: string; checked: boolean }[] | null>(null);
+  const [cliStatus, setCliStatus] = useState<Record<string, string>>({});
+  const stopRef = useRef<{ id: string; kind: 'chat' | 'harness' } | null>(null);
+  const threadRef = useRef<HTMLDivElement>(null);
+
+  const session: Session | undefined = per?.sessions.find((s) => s.id === per.activeSessionId) ?? per?.sessions[0];
+  const rules = useMemo(() => (per ? houseRules(per.memories) : []), [per]);
+  const usage = useMemo(() => session ? session.messages.reduce((n, m) => n + estimateTokens(m.content), 0) : 0, [session]);
+
+  useEffect(() => { threadRef.current?.scrollTo({ top: threadRef.current.scrollHeight }); }, [session?.messages.length, busy]);
+  useEffect(() => {
+    if (chatContext) {
+      setChips((c) => [...c.filter((x) => x.rel !== chatContext.rel), chatContext]);
+      setChatContext(null);
+      notify(`Konteks ${chatContext.rel} dilampirkan ke Chat.`);
+    }
+  }, [chatContext, setChatContext, notify]);
+
+  if (!project || !per || !session) return <Empty title="Belum ada proyek aktif">Tambahkan proyek lewat pemilih proyek di bilah atas.</Empty>;
+
+  const patchSession = (fn: (s: Session) => void) => update((d) => {
+    const pp = d.perProject[project.id];
+    const s = pp?.sessions.find((x) => x.id === session.id);
+    if (s) fn(s);
+  });
+  const appendMsg = (m: Message) => patchSession((s) => { s.messages.push(m); });
+  const patchMsg = (id: string, fn: (m: Message) => void) => patchSession((s) => {
+    const m = s.messages.find((x) => x.id === id); if (m) fn(m);
+  });
+
+  const newSession = () => update((d) => {
+    const pp = d.perProject[project.id];
+    const s: Session = { id: uid(), title: 'Sesi baru', harness: d.settings.harness, model: d.settings.model, messages: [] };
+    pp.sessions.unshift(s); pp.activeSessionId = s.id;
+  });
+  const renameSession = (s: Session) => {
+    const title = window.prompt('Judul sesi', s.title);
+    if (title?.trim()) update((d) => { const x = d.perProject[project.id].sessions.find((y) => y.id === s.id); if (x) x.title = title.trim(); });
+  };
+  const deleteSession = async (s: Session) => {
+    if (!(await approve('Hapus sesi chat?', `Sesi "${s.title}" (${s.messages.length} pesan) akan dihapus dari proyek ini.`))) return;
+    update((d) => {
+      const pp = d.perProject[project.id];
+      pp.sessions = pp.sessions.filter((x) => x.id !== s.id);
+      if (!pp.sessions.length) pp.sessions.push({ id: uid(), title: 'Sesi baru', harness: 'builtin', model: '', messages: [] });
+      if (pp.activeSessionId === s.id) pp.activeSessionId = pp.sessions[0].id;
+    });
+  };
+
+  const onInputChange = async (v: string) => {
+    setInput(v);
+    const m = /@([\w./-]*)$/.exec(v);
+    if (m) {
+      try { setMentionHits((await bridge.searchFiles(project.path, m[1], 'name')).slice(0, 8)); }
+      catch { setMentionHits([]); }
+    } else setMentionHits([]);
+  };
+  const pickMention = async (rel: string) => {
+    setMentionHits([]);
+    setInput((v) => v.replace(/@[\w./-]*$/, ''));
+    try {
+      const f = await bridge.readFile(project.path, rel);
+      setChips((c) => [...c.filter((x) => x.rel !== rel), { rel, content: f.content }]);
+    } catch (e) { notify(`Gagal membaca ${rel}: ${(e as Error).message}`); }
+  };
+
+  const setHarness = async (h: string) => {
+    patchSession((s) => { s.harness = h; });
+    update((d) => { d.settings.harness = h; });
+    if (h !== 'builtin' && !cliStatus[h]) {
+      try {
+        const r = await bridge.detectCLI(h);
+        setCliStatus((c) => ({ ...c, [h]: r.found ? `terpasang: ${r.path}` : 'not installed — pasang CLI-nya lalu coba lagi' }));
+      } catch { setCliStatus((c) => ({ ...c, [h]: 'gagal mendeteksi CLI' })); }
+    }
+  };
+
+  const stop = async () => {
+    const cur = stopRef.current;
+    if (cur?.kind === 'harness') { try { await bridge.killProcess(cur.id); } catch { /* abaikan */ } }
+    stopRef.current = null;
+    setBusy(false);
+    notify(cur?.kind === 'harness' ? 'Proses harness dihentikan.' : 'Stream chat diabaikan (proses di server mungkin tetap berjalan).');
+  };
+
+  const send = async () => {
+    const text = input.trim();
+    if (!text || busy) return;
+    setInput(''); setMentionHits([]);
+    const attachments = chips; setChips([]);
+    const used = relevantMemories(per.memories, text + ' ' + attachments.map((a) => a.rel).join(' '));
+    if (used.length) update((d) => {
+      for (const m of d.perProject[project.id].memories) {
+        if (used.some((u) => u.id === m.id)) { m.uses += 1; m.lastUsedAt = now(); }
+      }
+    });
+    appendMsg({ id: uid(), role: 'user', content: text, ts: now(), attachments: attachments.length ? attachments : undefined });
+    if (session.title === 'Sesi baru') patchSession((s) => { s.title = text.slice(0, 42); });
+    const replyId = uid();
+    appendMsg({ id: replyId, role: 'assistant', content: '…', ts: now(), memoriesUsed: used.map((m) => m.content) });
+    setBusy(true);
+    const harness = session.harness || 'builtin';
+    const systemCtx = [
+      `Anda asisten coding di proyek "${project.name}" (${project.path}). Jawab dalam Bahasa Indonesia.`,
+      brainstorm ? 'Mode Brainstorm: bantu merencanakan, pecah jadi langkah/task yang jelas.' : '',
+      rules.length ? 'House rules proyek:\n' + rules.map((r) => `- ${r.content}`).join('\n') : '',
+      used.length ? 'Memory relevan:\n' + used.map((m) => `- [${m.kind}] ${m.content}`).join('\n') : '',
+    ].filter(Boolean).join('\n\n');
+    const fullPrompt = [systemCtx, attachments.map((a) => `--- ${a.rel} ---\n${a.content}`).join('\n\n'), text].filter(Boolean).join('\n\n');
+
+    try {
+      if (harness !== 'builtin') {
+        const template = state.settings.templates[harness as 'claude' | 'opencode' | 'pi'] ?? harness;
+        const ok = await approve('Jalankan harness eksternal?',
+          `Template: ${template}\nFolder kerja: ${project.path}\n\nPrompt:\n${fullPrompt.slice(0, 1500)}`);
+        if (!ok) { patchMsg(replyId, (m) => { m.content = 'Ditolak pengguna — harness tidak dijalankan.'; }); return; }
+        const id = uid();
+        stopRef.current = { id, kind: 'harness' };
+        patchMsg(replyId, (m) => { m.content = ''; });
+        const off = bridge.onEvent(`harness:${id}`, (data) => {
+          const ev = data as ProcEvent;
+          if (stopRef.current?.id !== id) { off(); return; }
+          if (ev.type === 'exit') { off(); stopRef.current = null; setBusy(false); patchMsg(replyId, (m) => { m.content += `\n\n[harness selesai, exit ${ev.exit ?? 0}]`; }); }
+          else if (ev.data) patchMsg(replyId, (m) => { m.content += ev.data + '\n'; });
+        });
+        await bridge.runHarness(id, template, fullPrompt, project.path);
+        return;
+      }
+      if (hasKey) {
+        const id = uid();
+        stopRef.current = { id, kind: 'chat' };
+        patchMsg(replyId, (m) => { m.content = ''; });
+        const off = bridge.onEvent(`chat:${id}`, (data) => {
+          const ev = data as ChatEvent;
+          if (stopRef.current?.id !== id) { off(); return; }
+          if (ev.type === 'chunk' && ev.data) patchMsg(replyId, (m) => { m.content += ev.data; });
+          if (ev.type === 'error') patchMsg(replyId, (m) => { m.content += `\n\n[error: ${ev.data ?? 'stream gagal'}]`; });
+          if (ev.type === 'done' || ev.type === 'error') { off(); }
+        });
+        const history = session.messages.slice(-20).map((m) => ({ role: m.role, content: m.content }));
+        const final = await bridge.chatComplete({
+          id, baseURL: state.settings.baseURL, model: state.settings.model,
+          messages: [{ role: 'system', content: systemCtx }, ...history,
+            { role: 'user', content: attachments.length ? `${attachments.map((a) => `--- ${a.rel} ---\n${a.content}`).join('\n\n')}\n\n${text}` : text }],
+        });
+        if (stopRef.current?.id === id) patchMsg(replyId, (m) => { if (!m.content.trim() || m.content === '…') m.content = final; });
+        off();
+      } else {
+        await new Promise((r) => setTimeout(r, 350));
+        const answer = (brainstorm ? '**Brainstorm** — rencana awal:\n\n' : '') +
+          localReply(text, { projectName: project.name, memories: used, attachments });
+        patchMsg(replyId, (m) => { m.content = answer; });
+      }
+    } catch (e) {
+      patchMsg(replyId, (m) => { m.content = `Gagal: ${(e as Error).message}`; });
+    } finally {
+      if (stopRef.current?.kind !== 'harness') { stopRef.current = null; setBusy(false); }
+    }
+  };
+
+  const createTasks = () => {
+    const last = [...session.messages].reverse().find((m) => m.role === 'assistant' && m.content.trim() && m.content !== '…');
+    if (!last) { notify('Belum ada jawaban asisten untuk dipecah jadi task.'); return; }
+    setDrafts(splitDraftTasks(last.content).map((d) => ({ title: d.title, checked: true })));
+  };
+  const confirmDrafts = () => {
+    if (!drafts) return;
+    const picked = drafts.filter((d) => d.checked && d.title.trim());
+    update((d) => {
+      const pp = d.perProject[project.id];
+      for (const p of picked) pp.tasks.push(newTask(pp.tasks, { title: p.title.trim(), status: 'backlog', model: d.settings.model }));
+    });
+    addActivity(`${picked.length} draft task dari Chat masuk Backlog.`);
+    setDrafts(null);
+    notify(`${picked.length} task masuk Backlog.`);
+    navigate('board');
+  };
+
+  const compact = () => {
+    if (session.messages.length < 4) { notify('Sesi masih pendek, belum perlu di-compact.'); return; }
+    patchSession((s) => {
+      const old = s.messages.slice(0, -2);
+      const summary = old.map((m) => `- ${m.role === 'user' ? 'Pengguna' : m.role === 'assistant' ? 'Asisten' : 'Sistem'}: ${m.content.replace(/\s+/g, ' ').slice(0, 140)}`).join('\n');
+      s.messages = [{ id: uid(), role: 'system', content: `Ringkasan ${old.length} pesan lama (compact lokal):\n${summary}`, ts: now() }, ...s.messages.slice(-2)];
+    });
+    notify('Sesi di-compact: pesan lama diringkas jadi satu pesan sistem.');
+  };
+
+  const filteredSessions = per.sessions.filter((s) => s.title.toLowerCase().includes(sessionQuery.toLowerCase())
+    || s.messages.some((m) => m.content.toLowerCase().includes(sessionQuery.toLowerCase())));
+  const vibeWarn = state.settings.extensionsEnabled.vibe && state.settings.vibeLevel !== 'Nudge';
+
+  return (
+    <div className="chat-layout">
+      <aside className="chat-sessions">
+        <div className="row-between"><strong>Sesi</strong>
+          <button className="btn btn-small" onClick={newSession}><Plus size={14} /> Baru</button></div>
+        <div className="search-box"><Search size={14} />
+          <input placeholder="Cari sesi / pesan…" value={sessionQuery} onChange={(e) => setSessionQuery(e.target.value)} /></div>
+        <div className="session-list">
+          {filteredSessions.map((s) => (
+            <div key={s.id} className={`session-item${s.id === session.id ? ' active' : ''}`}
+              onClick={() => update((d) => { d.perProject[project.id].activeSessionId = s.id; })}>
+              <span className="session-title">{s.title}</span>
+              <span className="session-actions">
+                <button className="icon-btn" title="Rename" onClick={(e) => { e.stopPropagation(); renameSession(s); }}><Pencil size={13} /></button>
+                <button className="icon-btn" title="Hapus sesi" onClick={(e) => { e.stopPropagation(); void deleteSession(s); }}><Trash2 size={13} /></button>
+              </span>
+            </div>
+          ))}
+          {!filteredSessions.length && <p className="hint">Tidak ada sesi cocok.</p>}
+        </div>
+        <div className="chat-meta">
+          <p><Brain size={13} /> House rules aktif: <strong>{rules.length}</strong></p>
+          <p>Usage sesi (perkiraan): <strong>±{usage} token</strong></p>
+          <button className="btn btn-small" onClick={compact}><Minimize2 size={13} /> Compact session</button>
+        </div>
+      </aside>
+
+      <section className="chat-main">
+        <div className="chat-toolbar">
+          <select value={session.harness} onChange={(e) => void setHarness(e.target.value)} aria-label="Harness">
+            {HARNESSES.map((h) => <option key={h.id} value={h.id}>{h.label}</option>)}
+          </select>
+          {session.harness !== 'builtin' && <span className="hint">{cliStatus[session.harness] ?? 'status CLI belum dicek — ganti harness untuk mendeteksi'}</span>}
+          {session.harness === 'builtin' && (hasKey
+            ? <Badge tone="ok">API key tersimpan · {state.settings.model}</Badge>
+            : <Badge tone="warn">Mode lokal (belum ada API key)</Badge>)}
+          <span className="spacer" />
+          <button className={`btn btn-small${brainstorm ? ' btn-accent' : ''}`} onClick={() => setBrainstorm(!brainstorm)}>
+            <Lightbulb size={14} /> Brainstorm {brainstorm ? 'on' : 'off'}</button>
+          <button className="btn btn-small" onClick={createTasks}><ListPlus size={14} /> Create Task</button>
+        </div>
+        {vibeWarn && <div className="banner banner-warn"><ShieldCheck size={14} /> Vibe Guard level {state.settings.vibeLevel}: periksa secret/TODO sebelum menjalankan perintah dari chat.</div>}
+
+        <div className="thread" ref={threadRef}>
+          {!session.messages.length && (
+            <Empty title="Mulai percakapan">
+              <p className="hint">Ketik pesan, mention file dengan <code>@nama-file</code>, atau aktifkan Brainstorm untuk merencanakan lalu pecah jadi task.</p>
+            </Empty>
+          )}
+          {session.messages.map((m) => (
+            <div key={m.id} className={`msg msg-${m.role}`}>
+              <div className="msg-head">{m.role === 'user' ? 'Anda' : m.role === 'assistant' ? 'Asisten' : 'Sistem'}
+                <span className="hint"> · ±{estimateTokens(m.content)} token</span></div>
+              {m.attachments?.length ? <div className="chip-row">{m.attachments.map((a) => <span key={a.rel} className="chip"><Paperclip size={12} /> {a.rel}</span>)}</div> : null}
+              <div className="msg-body" dangerouslySetInnerHTML={{ __html: mdToHtml(m.content) }} />
+              {m.memoriesUsed?.length ? <p className="hint"><Brain size={12} /> Memory dipakai: {m.memoriesUsed.join(' · ')}</p> : null}
+            </div>
+          ))}
+          {busy && <p className="hint">Berpikir / bekerja…</p>}
+        </div>
+
+        {chips.length > 0 && (
+          <div className="chip-row">
+            {chips.map((c) => (
+              <span key={c.rel} className="chip"><Paperclip size={12} /> {c.rel}
+                <button className="icon-btn" aria-label={`Lepas ${c.rel}`} onClick={() => setChips(chips.filter((x) => x.rel !== c.rel))}><X size={12} /></button>
+              </span>
+            ))}
+          </div>
+        )}
+        <div className="composer">
+          {mentionHits.length > 0 && (
+            <div className="mention-pop">
+              {mentionHits.map((h) => <button key={h.rel} onClick={() => void pickMention(h.rel)}>@{h.rel}</button>)}
+            </div>
+          )}
+          <textarea rows={3} value={input} placeholder="Tulis pesan… (@file untuk konteks, Enter kirim, Shift+Enter baris baru)"
+            onChange={(e) => void onInputChange(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send(); } }} />
+          {busy
+            ? <button className="btn btn-danger" onClick={() => void stop()}><Square size={15} /> Stop</button>
+            : <button className="btn btn-accent" onClick={() => void send()} disabled={!input.trim()}><Send size={15} /> Kirim</button>}
+        </div>
+      </section>
+
+      {drafts && (
+        <Modal title="Review draft task" onClose={() => setDrafts(null)} wide>
+          <p className="hint">Centang dan edit draft sebelum masuk Backlog. Tidak ada yang masuk tanpa persetujuan Anda di layar ini.</p>
+          {drafts.map((d, i) => (
+            <div key={i} className="row">
+              <input type="checkbox" checked={d.checked} onChange={(e) => setDrafts(drafts.map((x, j) => j === i ? { ...x, checked: e.target.checked } : x))} />
+              <input className="grow" value={d.title} onChange={(e) => setDrafts(drafts.map((x, j) => j === i ? { ...x, title: e.target.value } : x))} />
+            </div>
+          ))}
+          <div className="row-end">
+            <button className="btn" onClick={() => setDrafts(null)}>Batal</button>
+            <button className="btn btn-accent" onClick={confirmDrafts}>Masukkan ke Backlog</button>
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}

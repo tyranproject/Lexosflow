@@ -1,0 +1,34 @@
+import { createContext, useContext } from 'react';
+import type { AppState, PerProject, Project, View } from './state';
+import type { AppInfo } from './bridge';
+
+export interface AppCtx {
+  state: AppState;
+  project: Project | null;
+  per: PerProject | null;
+  view: View;
+  navigate: (v: View) => void;
+  /** Ubah state secara immutable lewat mutator draft sederhana (structuredClone). */
+  update: (fn: (draft: AppState) => void) => void;
+  replaceState: (s: AppState) => void;
+  /** Modal persetujuan global. Resolve true bila disetujui. */
+  approve: (title: string, detail: string) => Promise<boolean>;
+  notify: (msg: string) => void;
+  hasKey: boolean;
+  refreshHasKey: () => Promise<void>;
+  appInfo: AppInfo | null;
+  /** Minta Files membuka file ini (rel) saat view files aktif. */
+  openFileRequest: { rel: string; nonce: number } | null;
+  requestOpenFile: (rel: string) => void;
+  /** Konteks file dari editor (Ctrl+Shift+L) untuk Chat. */
+  chatContext: { rel: string; content: string } | null;
+  setChatContext: (c: { rel: string; content: string } | null) => void;
+  addActivity: (text: string) => void;
+}
+
+export const Ctx = createContext<AppCtx | null>(null);
+export function useApp(): AppCtx {
+  const c = useContext(Ctx);
+  if (!c) throw new Error('useApp di luar provider');
+  return c;
+}
