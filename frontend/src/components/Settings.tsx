@@ -262,7 +262,7 @@ export default function Settings() {
       </section>
 
       <section className="panel">
-        <h3>Update & feedback</h3>
+        <h3>Update</h3>
         <Field label="URL pemeriksaan update (kosong = release resmi GitHub; isi off = nonaktif)">
           <div className="row">
             <input className="grow" value={s.updateURL} onChange={(e) => set((d) => { d.settings.updateURL = e.target.value; })} placeholder="https://api.github.com/repos/tyranproject/Lexosflow/releases/latest" />
@@ -273,10 +273,15 @@ export default function Settings() {
           </div>
         </Field>
         {updateResult && <p className="hint">{updateResult}</p>}
+        <p className="hint">Pemeriksaan hanya membaca versi release terbaru; unduhan dan pemasangan tetap Anda yang memutuskan.</p>
+      </section>
+
+      <section className="panel">
+        <h3>Laporan Bug &amp; Saran</h3>
         <div className="grid-2">
           <Field label="Kategori laporan">
             <select value={feedbackCat} onChange={(e) => setFeedbackCat(e.target.value)}>
-              <option>Bug</option><option>Fitur</option><option>Pertanyaan</option>
+              <option>Bug</option><option>Saran fitur</option><option>Pertanyaan</option>
             </select>
           </Field>
         </div>
