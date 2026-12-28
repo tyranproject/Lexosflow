@@ -201,3 +201,8 @@ cd frontend; npm run build
   `cd "C:\Users\Kamu\Documents\AGENT CODE\lexosflow-wails"`.
 - **Harness CLI "tidak terpasang"** — pasang CLI-nya (Claude Code/OpenCode/
   Pi) dan pastikan ada di PATH; template perintah bisa diedit di Settings.
+
+## Lisensi
+
+Lexosflow dilisensikan di bawah [Apache License 2.0](LICENSE).
+Copyright 2026 Argih (tyranproject). Lihat juga file [NOTICE](NOTICE).
