@@ -30,7 +30,7 @@ import (
 )
 
 // Version adalah versi aplikasi Lexosflow.
-const Version = "2.0.2"
+const Version = "2.0.3"
 
 // App adalah binding Wails (window.go.main.App). Semua method bertukar JSON
 // string sesuai CONTRACT.md; kegagalan dikembalikan sebagai error.
@@ -639,15 +639,22 @@ func (a *App) MCPDecide(id string, approved bool) error {
 
 // --- Update ---
 
+// DefaultUpdateURL adalah API release resmi Lexosflow di GitHub.
+const DefaultUpdateURL = "https://api.github.com/repos/tyranproject/Lexosflow/releases/latest"
+
 // CheckUpdate memeriksa URL JSON versi (field version/tag_name) dan
-// membandingkannya sederhana dengan versi aplikasi. URL kosong = nonaktif.
-// Tidak mengunduh apa pun; unduhan tetap keputusan pengguna.
+// membandingkannya sederhana dengan versi aplikasi. URL kosong memakai
+// release resmi GitHub; isi "off" untuk menonaktifkan. Tidak mengunduh
+// apa pun; unduhan tetap keputusan pengguna.
 func (a *App) CheckUpdate(updateURL string) (string, error) {
 	updateURL = strings.TrimSpace(updateURL)
-	if updateURL == "" {
+	if strings.EqualFold(updateURL, "off") || strings.EqualFold(updateURL, "nonaktif") {
 		return jsonString(map[string]any{
-			"ok": false, "message": "Pemeriksaan update nonaktif (URL update kosong).",
+			"ok": false, "message": "Pemeriksaan update nonaktif.",
 		})
+	}
+	if updateURL == "" {
+		updateURL = DefaultUpdateURL
 	}
 	u, err := url.Parse(updateURL)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
@@ -661,7 +668,8 @@ func (a *App) CheckUpdate(updateURL string) (string, error) {
 	if err != nil {
 		return jsonString(map[string]any{"ok": false, "message": err.Error()})
 	}
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "Lexosflow/"+Version)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return jsonString(map[string]any{
@@ -678,6 +686,7 @@ func (a *App) CheckUpdate(updateURL string) (string, error) {
 	var parsed struct {
 		Version string `json:"version"`
 		TagName string `json:"tag_name"`
+		HTMLURL string `json:"html_url"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
 		return jsonString(map[string]any{
@@ -697,7 +706,7 @@ func (a *App) CheckUpdate(updateURL string) (string, error) {
 	if compareVersion(latest, Version) > 0 {
 		return jsonString(map[string]any{
 			"ok": true, "latest": latest,
-			"message": fmt.Sprintf("Versi baru %s tersedia (sekarang %s). Unduh manual dari sumber resmi.", latest, Version),
+			"message": fmt.Sprintf("Versi baru %s tersedia (sekarang %s). Unduh di %s", latest, Version, parsed.HTMLURL),
 		})
 	}
 	return jsonString(map[string]any{
