@@ -264,16 +264,26 @@ export default function Chat() {
               <p className="hint">Ketik pesan, mention file dengan <code>@nama-file</code>, atau aktifkan Brainstorm untuk merencanakan lalu pecah jadi task.</p>
             </Empty>
           )}
-          {session.messages.map((m) => (
+          {session.messages.map((m, i) => {
+            const thinking = busy && m.role === 'assistant' && i === session.messages.length - 1
+              && (!m.content.trim() || m.content.trim() === '…');
+            return (
             <div key={m.id} className={`msg msg-${m.role}`}>
-              <div className="msg-head">{m.role === 'user' ? 'Anda' : m.role === 'assistant' ? 'Asisten' : 'Sistem'}
-                <span className="hint"> · ±{estimateTokens(m.content)} token</span></div>
+              <div className="msg-head">{m.role === 'user' ? 'Anda' : m.role === 'assistant' ? 'Agent' : 'Sistem'}
+                <span className="hint"> · {new Date(m.ts).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} · ±{estimateTokens(m.content)} token</span></div>
               {m.attachments?.length ? <div className="chip-row">{m.attachments.map((a) => <span key={a.rel} className="chip"><Paperclip size={12} /> {a.rel}</span>)}</div> : null}
-              <div className="msg-body" dangerouslySetInnerHTML={{ __html: mdToHtml(m.content) }} />
+              {thinking ? (
+                <div className="msg-skeleton" role="status" aria-label="Agent sedang berpikir">
+                  <span className="skeleton-line w-90" /><span className="skeleton-line w-70" /><span className="skeleton-line w-45" />
+                  <span className="typing-dots"><i /><i /><i /></span>
+                </div>
+              ) : (
+                <div className="msg-body" dangerouslySetInnerHTML={{ __html: mdToHtml(m.content) }} />
+              )}
               {m.memoriesUsed?.length ? <p className="hint"><Brain size={12} /> Memory dipakai: {m.memoriesUsed.join(' · ')}</p> : null}
             </div>
-          ))}
-          {busy && <p className="hint">Berpikir / bekerja…</p>}
+            );
+          })}
         </div>
 
         {chips.length > 0 && (

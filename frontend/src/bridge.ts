@@ -118,7 +118,7 @@ export const bridge = {
 
   async appInfo(): Promise<AppInfo> {
     if (isWails()) return parse(await app().AppInfo(), {} as AppInfo);
-    return { version: '2.0.1-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
+    return { version: '2.0.2-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
       shells: [{ id: 'bash', label: 'bash (simulasi)', available: true }, { id: 'powershell', label: 'PowerShell (simulasi)', available: true }, { id: 'cmd', label: 'CMD (simulasi)', available: false }] };
   },
   async getState(): Promise<string> {
@@ -320,7 +320,7 @@ export const bridge = {
     if (isWails()) return parse(await app().CheckUpdate(url), { ok: false, message: 'Tidak ada respons' });
     if (!url) return { ok: false, message: 'URL update kosong — pemeriksaan nonaktif.' };
     await delay(300);
-    return { ok: true, latest: '2.0.1', message: '[simulasi] Anda memakai versi terbaru.' };
+    return { ok: true, latest: '2.0.2', message: '[simulasi] Anda memakai versi terbaru.' };
   },
   async revealInFolder(path: string): Promise<void> {
     if (isWails()) { await app().RevealInFolder(path); return; }
