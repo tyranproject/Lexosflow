@@ -19,7 +19,7 @@ kamu percaya sumber file-nya.
 
 ## Versi installer (Windows)
 
-Selain portable, ada `Lexosflow-Setup-2.1.0.exe` — installer per-user
+Selain portable, ada `Lexosflow-Setup-2.1.1.exe` — installer per-user
 **tanpa hak administrator** yang memasang Lexosflow ke
 `%LOCALAPPDATA%\Programs\Lexosflow`, membuat shortcut Desktop dan Start
 Menu, dan mendaftarkan entri uninstall di *Settings → Installed apps*.
@@ -49,7 +49,7 @@ Soal data — ini yang terpenting:
 - Installer memeriksa keberadaan Microsoft Edge WebView2 Runtime; bila
   belum ada, ia memberi tahu dan menawarkan membuka halaman unduh resmi
   Microsoft — ia tidak mengunduh apa pun secara diam-diam.
-- Instalasi senyap juga bisa: `Lexosflow-Setup-2.1.0.exe /S`.
+- Instalasi senyap juga bisa: `Lexosflow-Setup-2.1.1.exe /S`.
 
 Membangun ulang installer dari kode sumber: pasang
 [NSIS](https://nsis.sourceforge.io/Download) (pastikan `makensis` ada di
@@ -59,7 +59,7 @@ PATH), pastikan `build\bin\Lexosflow.exe` sudah ada (lihat
 
 ```powershell
 makensis installer\Lexosflow.nsi
-# hasil: build\bin\Lexosflow-Setup-2.1.0.exe
+# hasil: build\bin\Lexosflow-Setup-2.1.1.exe
 ```
 
 ## Membangun dari kode sumber (Windows)

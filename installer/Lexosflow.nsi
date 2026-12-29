@@ -3,9 +3,9 @@
 ;
 ; Kompilasi (dari folder proyek):
 ;   makensis installer\Lexosflow.nsi
-; Hasil bawaan: build\bin\Lexosflow-Setup-2.1.0.exe
+; Hasil bawaan: build\bin\Lexosflow-Setup-2.1.1.exe
 ; Lokasi hasil dan exe sumber bisa ditimpa saat kompilasi, contoh:
-;   makensis /DOUTFILE=C:\hasil\Lexosflow-Setup-2.1.0.exe installer\Lexosflow.nsi
+;   makensis /DOUTFILE=C:\hasil\Lexosflow-Setup-2.1.1.exe installer\Lexosflow.nsi
 ;
 ; Prinsip data: installer ini TIDAK PERNAH menyentuh %AppData%\Lexosflow
 ; (data workspace, pengaturan, API key terenkripsi). Install, upgrade, dan
@@ -18,7 +18,7 @@ Unicode True
 !include "WordFunc.nsh" ; ${VersionCompare} untuk cek downgrade
 
 !define APPNAME "Lexosflow"
-!define APPVERSION "2.1.0"
+!define APPVERSION "2.1.1"
 !define PUBLISHER "Argih (tyranproject)"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lexosflow"
 !define APP_KEY "Software\Lexosflow"
@@ -45,12 +45,12 @@ ShowUninstDetails show
 !define MUI_UNICON "..\build\windows\icon.ico"
 
 ; --- Info versi file installer ----------------------------------------------
-VIProductVersion "2.1.0.0"
+VIProductVersion "2.1.1.0"
 VIAddVersionKey "ProductName" "Lexosflow"
 VIAddVersionKey "CompanyName" "Argih (tyranproject)"
 VIAddVersionKey "FileDescription" "Lexosflow Setup"
-VIAddVersionKey "FileVersion" "2.1.0.0"
-VIAddVersionKey "ProductVersion" "2.1.0.0"
+VIAddVersionKey "FileVersion" "2.1.1.0"
+VIAddVersionKey "ProductVersion" "2.1.1.0"
 VIAddVersionKey "LegalCopyright" "Copyright 2026 Argih (tyranproject)"
 
 ; --- Teks halaman (Bahasa Indonesia) -----------------------------------------
