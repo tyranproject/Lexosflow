@@ -11,6 +11,13 @@ export interface AppCtx {
   /** Ubah state secara immutable lewat mutator draft sederhana (structuredClone). */
   update: (fn: (draft: AppState) => void) => void;
   replaceState: (s: AppState) => void;
+  /** State paling baru (bukan snapshot render) — untuk loop async seperti queue Board. */
+  getLatestState: () => AppState | null;
+  /**
+   * Files mendaftarkan penjaga ganti proyek (konfirmasi tab kotor).
+   * Mengembalikan false = ganti proyek dibatalkan. null = lepas penjaga.
+   */
+  registerProjectSwitchGuard: (guard: (() => Promise<boolean>) | null) => void;
   /** Modal persetujuan global. Resolve true bila disetujui. */
   approve: (title: string, detail: string) => Promise<boolean>;
   notify: (msg: string) => void;

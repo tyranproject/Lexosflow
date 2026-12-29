@@ -37,7 +37,8 @@ export interface PerProject {
 }
 export interface Project { id: string; name: string; path: string; sample?: boolean }
 export interface Settings {
-  baseURL: string; model: string; autocompleteModel: string; harness: string;
+  providerName: string; theme: 'dark' | 'light';
+  baseURL: string; model: string; harness: string;
   templates: { claude: string; opencode: string; pi: string };
   approvals: boolean; accent: string; density: 'nyaman' | 'rapat';
   extensionsEnabled: Record<ExtId, boolean>;
@@ -71,7 +72,8 @@ export function emptyPerProject(): PerProject {
 }
 export function defaultSettings(): Settings {
   return {
-    baseURL: 'https://api.openai.com/v1', model: 'gpt-4o-mini', autocompleteModel: '',
+    providerName: '', theme: 'dark',
+    baseURL: 'https://api.openai.com/v1', model: 'gpt-4o-mini',
     harness: 'builtin',
     templates: { claude: 'claude -p {prompt}', opencode: 'opencode run {prompt}', pi: 'pi -p {prompt}' },
     approvals: true, accent: '#7c9aff', density: 'nyaman',
@@ -84,34 +86,215 @@ export function emptyState(): AppState {
   return { version: 2, projects: [], activeProjectId: '', perProject: {}, settings: defaultSettings() };
 }
 
-/** Normalisasi state dari disk; task inprogress dipulihkan ke queue (recovery). */
+/* ---------- Validasi/normalisasi ketat (state disk & impor) ---------- */
+const isObj = (v: unknown): v is Record<string, unknown> =>
+  !!v && typeof v === 'object' && !Array.isArray(v);
+const asStr = (v: unknown, fallback = ''): string => (typeof v === 'string' ? v : fallback);
+const asNum = (v: unknown, fallback = 0): number =>
+  (typeof v === 'number' && Number.isFinite(v) ? v : fallback);
+const asBool = (v: unknown, fallback = false): boolean => (typeof v === 'boolean' ? v : fallback);
+const asStrArr = (v: unknown): string[] =>
+  (Array.isArray(v) ? v.filter((x): x is string => typeof x === 'string') : []);
+
+/** Hash konten sederhana (FNV-1a) untuk mengikat temuan review ke isi file. */
+export function hashString(text: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) { h ^= text.charCodeAt(i); h = Math.imul(h, 0x01000193); }
+  return (h >>> 0).toString(16).padStart(8, '0') + ':' + text.length;
+}
+
+const TASK_STATUSES: TaskStatus[] = ['backlog', 'queue', 'inprogress', 'waiting', 'done', 'archived'];
+
+/**
+ * Normalisasi satu task per field: field asing dibuang, tipe salah -> default.
+ * Mengembalikan null bila bukan objek / judul bukan string non-kosong (ditolak).
+ * Dipakai normalizeState dan impor task Board.
+ */
+export function normalizeTask(raw: unknown): Task | null {
+  if (!isObj(raw)) return null;
+  if (typeof raw.title !== 'string' || !raw.title.trim()) return null;
+  return {
+    id: asStr(raw.id) || uid(),
+    ticket: asStr(raw.ticket),
+    title: raw.title,
+    description: asStr(raw.description),
+    status: TASK_STATUSES.includes(raw.status as TaskStatus) ? (raw.status as TaskStatus) : 'backlog',
+    priority: raw.priority === 'P1' || raw.priority === 'P3' ? raw.priority : 'P2',
+    model: asStr(raw.model),
+    criteria: asStrArr(raw.criteria),
+    agentCtx: asStr(raw.agentCtx),
+    command: asStr(raw.command),
+    queueOrder: asNum(raw.queueOrder),
+    summary: asStr(raw.summary),
+    logs: asStrArr(raw.logs),
+    feedback: asStr(raw.feedback),
+    pendingQuestion: asStr(raw.pendingQuestion),
+  };
+}
+
+function normalizeMessage(raw: unknown): Message | null {
+  if (!isObj(raw) || typeof raw.content !== 'string') return null;
+  const role = raw.role === 'user' || raw.role === 'system' ? raw.role : 'assistant';
+  const attachments = Array.isArray(raw.attachments)
+    ? raw.attachments.filter(isObj)
+        .filter((a) => typeof a.rel === 'string' && typeof a.content === 'string')
+        .map((a) => ({ rel: a.rel as string, content: a.content as string }))
+    : undefined;
+  return {
+    id: asStr(raw.id) || uid(), role, content: raw.content, ts: asNum(raw.ts),
+    ...(attachments?.length ? { attachments } : {}),
+    ...(Array.isArray(raw.memoriesUsed) ? { memoriesUsed: asStrArr(raw.memoriesUsed) } : {}),
+  };
+}
+
+function normalizeSession(raw: unknown): Session | null {
+  if (!isObj(raw)) return null;
+  return {
+    id: asStr(raw.id) || uid(),
+    title: asStr(raw.title, 'Sesi baru') || 'Sesi baru',
+    harness: asStr(raw.harness, 'builtin') || 'builtin',
+    model: asStr(raw.model),
+    messages: Array.isArray(raw.messages)
+      ? raw.messages.map(normalizeMessage).filter((m): m is Message => !!m) : [],
+  };
+}
+
+function normalizeMemory(raw: unknown): Memory | null {
+  if (!isObj(raw) || typeof raw.content !== 'string') return null;
+  return {
+    id: asStr(raw.id) || uid(), kind: asStr(raw.kind, 'Project Learning'),
+    content: raw.content, pinned: asBool(raw.pinned), disabled: asBool(raw.disabled),
+    promoted: asBool(raw.promoted), source: asStr(raw.source, 'manual'),
+    createdAt: asNum(raw.createdAt), lastUsedAt: asNum(raw.lastUsedAt), uses: asNum(raw.uses),
+  };
+}
+
+function normalizeExtensions(raw: unknown): ExtensionsState {
+  const e = isObj(raw) ? raw : {};
+  const sub = (k: string) => (isObj(e[k]) ? (e[k] as Record<string, unknown>) : {});
+  const prd = sub('prd'); const vibe = sub('vibe'); const uicraft = sub('uicraft');
+  const design = sub('design'); const rewrite = sub('rewrite'); const notion = sub('notion');
+  const companion = sub('companion');
+  const checks: Record<string, boolean> = {};
+  if (isObj(uicraft.checks)) for (const [k, v] of Object.entries(uicraft.checks)) if (typeof v === 'boolean') checks[k] = v;
+  return {
+    prd: { brief: asStr(prd.brief) || undefined, markdown: asStr(prd.markdown) || undefined },
+    vibe: {
+      findings: Array.isArray(vibe.findings)
+        ? vibe.findings.filter(isObj).map((f) => ({
+            rel: asStr(f.rel), line: asNum(f.line), rule: asStr(f.rule), preview: asStr(f.preview),
+          }))
+        : undefined,
+      scannedAt: typeof vibe.scannedAt === 'number' ? vibe.scannedAt : undefined,
+    },
+    uicraft: { checks },
+    design: {
+      blocks: Array.isArray(design.blocks)
+        ? design.blocks.filter(isObj).map((b) => ({
+            id: asStr(b.id) || uid(), text: asStr(b.text),
+            color: asStr(b.color, '#2a3350'), width: Math.min(100, Math.max(10, asNum(b.width, 80))),
+          }))
+        : undefined,
+    },
+    rewrite: { refPath: asStr(rewrite.refPath) || undefined, report: asStr(rewrite.report) || undefined },
+    notion: { lastExportAt: typeof notion.lastExportAt === 'number' ? notion.lastExportAt : undefined },
+    companion: { reminders: asStrArr(companion.reminders) },
+  };
+}
+
+function normalizeSettings(raw: unknown): Settings {
+  const d = defaultSettings();
+  if (!isObj(raw)) return d;
+  // Field asing (termasuk autocompleteModel lama) sengaja tidak disalin.
+  const tpl = isObj(raw.templates) ? raw.templates : {};
+  const ext = isObj(raw.extensionsEnabled) ? raw.extensionsEnabled : {};
+  const mcp = isObj(raw.mcp) ? raw.mcp : {};
+  const extEnabled = { ...d.extensionsEnabled };
+  for (const meta of EXT_META) extEnabled[meta.id] = asBool(ext[meta.id], d.extensionsEnabled[meta.id]);
+  return {
+    providerName: asStr(raw.providerName),
+    theme: raw.theme === 'light' ? 'light' : 'dark',
+    baseURL: asStr(raw.baseURL, d.baseURL) || d.baseURL,
+    model: asStr(raw.model, d.model) || d.model,
+    harness: asStr(raw.harness, d.harness) || d.harness,
+    templates: {
+      claude: asStr(tpl.claude, d.templates.claude),
+      opencode: asStr(tpl.opencode, d.templates.opencode),
+      pi: asStr(tpl.pi, d.templates.pi),
+    },
+    approvals: asBool(raw.approvals, d.approvals),
+    accent: asStr(raw.accent, d.accent) || d.accent,
+    density: raw.density === 'rapat' ? 'rapat' : 'nyaman',
+    extensionsEnabled: extEnabled,
+    mcp: {
+      port: asNum(mcp.port, d.mcp.port) || d.mcp.port,
+      developerMode: asBool(mcp.developerMode),
+      allowedProjectIds: asStrArr(mcp.allowedProjectIds),
+      blocklist: asStrArr(mcp.blocklist),
+    },
+    updateURL: asStr(raw.updateURL),
+    vibeLevel: raw.vibeLevel === 'Guarded' || raw.vibeLevel === 'Strict' ? raw.vibeLevel : 'Nudge',
+  };
+}
+
+/**
+ * Normalisasi state dari disk; task inprogress dipulihkan ke queue (recovery).
+ * Mengembalikan null (= gagal baca / layar pemulihan) bila struktur inti rusak
+ * atau version tidak dikenal (>2 tidak diturunkan diam-diam). Version 1/tanpa
+ * version dimigrasi dengan default per field.
+ */
 export function normalizeState(raw: unknown): AppState | null {
-  if (!raw || typeof raw !== 'object') return null;
-  const s = raw as Partial<AppState>;
-  if (!Array.isArray(s.projects) || typeof s.perProject !== 'object' || !s.perProject) return null;
-  const base = emptyState();
+  if (!isObj(raw)) return null;
+  if (raw.version !== undefined && raw.version !== 1 && raw.version !== 2) return null;
+  if (!Array.isArray(raw.projects) || !isObj(raw.perProject)) return null;
+  const projects: Project[] = [];
+  const seenIds = new Set<string>();
+  for (const p of raw.projects) {
+    if (!isObj(p) || typeof p.id !== 'string' || !p.id
+      || typeof p.name !== 'string' || typeof p.path !== 'string' || !p.path) return null;
+    if (seenIds.has(p.id)) return null;
+    seenIds.add(p.id);
+    projects.push({ id: p.id, name: p.name, path: p.path, ...(p.sample === true ? { sample: true } : {}) });
+  }
   const state: AppState = {
     version: 2,
-    projects: s.projects,
-    activeProjectId: s.activeProjectId && s.projects.some((p) => p.id === s.activeProjectId)
-      ? s.activeProjectId : (s.projects[0]?.id ?? ''),
+    projects,
+    activeProjectId: typeof raw.activeProjectId === 'string' && projects.some((p) => p.id === raw.activeProjectId)
+      ? raw.activeProjectId : (projects[0]?.id ?? ''),
     perProject: {},
-    settings: { ...base.settings, ...(s.settings ?? {}),
-      templates: { ...base.settings.templates, ...(s.settings?.templates ?? {}) },
-      extensionsEnabled: { ...base.settings.extensionsEnabled, ...(s.settings?.extensionsEnabled ?? {}) },
-      mcp: { ...base.settings.mcp, ...(s.settings?.mcp ?? {}) } },
+    settings: normalizeSettings(raw.settings),
   };
-  for (const p of state.projects) {
-    const pp = (s.perProject as Record<string, Partial<PerProject>>)[p.id] ?? {};
-    const per: PerProject = { ...emptyPerProject(), ...pp,
-      extensions: { ...emptyExtensions(), ...(pp.extensions ?? {}) } };
+  for (const p of projects) {
+    const ppRaw = (raw.perProject as Record<string, unknown>)[p.id];
+    const pp = isObj(ppRaw) ? ppRaw : {};
+    const sessions = Array.isArray(pp.sessions)
+      ? pp.sessions.map(normalizeSession).filter((x): x is Session => !!x) : [];
+    if (!sessions.length) sessions.push({ id: uid(), title: 'Sesi baru', harness: 'builtin', model: '', messages: [] });
     let recovered = 0;
-    per.tasks = (per.tasks ?? []).map((t) => {
-      if (t.status === 'inprogress') { recovered++; return { ...t, status: 'queue' as TaskStatus, logs: [...(t.logs ?? []), '[recovery] Aplikasi dibuka lagi; task dikembalikan ke Queue.'] }; }
-      return t;
-    });
-    if (recovered > 0) per.activity = [{ id: uid(), ts: now(), text: `${recovered} task In Progress dipulihkan ke Queue setelah aplikasi dibuka lagi.` }, ...(per.activity ?? [])];
-    state.perProject[p.id] = per;
+    const tasks = (Array.isArray(pp.tasks) ? pp.tasks : [])
+      .map(normalizeTask).filter((t): t is Task => !!t)
+      .map((t) => {
+        if (t.status === 'inprogress') {
+          recovered++;
+          return { ...t, status: 'queue' as TaskStatus, logs: [...t.logs, '[recovery] Aplikasi dibuka lagi; task dikembalikan ke Queue.'] };
+        }
+        return t;
+      });
+    const activity = (Array.isArray(pp.activity) ? pp.activity : [])
+      .filter(isObj)
+      .filter((a) => typeof a.text === 'string')
+      .map((a) => ({ id: asStr(a.id) || uid(), ts: asNum(a.ts), text: a.text as string }));
+    if (recovered > 0) activity.unshift({ id: uid(), ts: now(), text: `${recovered} task In Progress dipulihkan ke Queue setelah aplikasi dibuka lagi.` });
+    state.perProject[p.id] = {
+      sessions,
+      activeSessionId: sessions.some((x) => x.id === pp.activeSessionId) ? (pp.activeSessionId as string) : sessions[0].id,
+      tasks,
+      memories: (Array.isArray(pp.memories) ? pp.memories : [])
+        .map(normalizeMemory).filter((m): m is Memory => !!m),
+      activity,
+      terminalHistory: asStrArr(pp.terminalHistory),
+      extensions: normalizeExtensions(pp.extensions),
+    };
   }
   return state;
 }

@@ -3,8 +3,44 @@ import { createRoot } from 'react-dom/client';
 import App from './App';
 import './styles.css';
 
+interface BoundaryState { error: Error | null }
+
+/** Jaring pengaman terakhir: error render tidak jadi layar kosong. */
+class ErrorBoundary extends React.Component<{ children: React.ReactNode }, BoundaryState> {
+  state: BoundaryState = { error: null };
+
+  static getDerivedStateFromError(error: Error): BoundaryState {
+    return { error };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error('Lexosflow error boundary:', error);
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="error-boundary" role="alert">
+          <h2>Lexosflow mengalami error tampilan</h2>
+          <p>
+            Data yang sudah tersimpan tidak diubah oleh error ini. Muat ulang aplikasi;
+            bila terus terjadi, catat pesan di bawah untuk laporan bug.
+          </p>
+          <pre className="pre-wrap approval-scroll">{this.state.error.message}</pre>
+          <button className="btn btn-accent" onClick={() => window.location.reload()}>
+            Muat ulang aplikasi
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <App />
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
   </React.StrictMode>,
 );

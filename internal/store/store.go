@@ -2,37 +2,70 @@
 //
 // Implementasi v2: satu file JSON yang ditulis atomik (file sementara di
 // folder yang sama, fsync, lalu rename) di folder data aplikasi. Antarmuka
-// Repository sengaja sempit (Load/Save string JSON) supaya nanti bisa diganti
-// SQLite (mis. modernc.org/sqlite, murni Go) tanpa mengubah pemanggil:
-// migrasi = baca state.json lama sekali, tulis ke tabel state(key,value),
-// lalu Load/Save membaca/menulis baris itu. Secret TIDAK pernah masuk sini.
+// Repository sengaja sempit (Load/Save/Update string JSON) supaya nanti bisa
+// diganti SQLite (mis. modernc.org/sqlite, murni Go) tanpa mengubah
+// pemanggil: migrasi = baca state.json lama sekali, tulis ke tabel
+// state(key,value), lalu Load/Save membaca/menulis baris itu. Secret TIDAK
+// pernah masuk sini.
+//
+// Keamanan data (v2.1.0):
+//   - Semua operasi dilindungi mutex; Update melakukan load-modify-save di
+//     bawah lock yang sama sehingga save frontend dan MCP (save_memory)
+//     tidak saling menimpa (lost-update).
+//   - Setiap Save yang menimpa state lama yang valid lebih dulu menyalin
+//     versi sebelumnya ke state.json.bak (backup bergilir satu generasi).
+//   - Load atas file korup (bukan JSON, bukan objek, versi masa depan,
+//     terlalu besar) mengkarantina file itu menjadi
+//     state.json.corrupt-<timestamp> (tidak dihapus) lalu mengembalikan
+//     error yang jelas. Load TIDAK pernah mengembalikan state kosong untuk
+//     file korup, supaya frontend tidak menimpa data lama dengan state
+//     kosong/demo. File yang memang belum ada tetap ("", nil).
+//   - Save menolak JSON bukan objek dan version > MaxStateVersion, tanpa
+//     menimpa file yang ada.
 package store
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"sync"
+	"time"
 )
 
 // MaxStateBytes adalah batas ukuran state yang diterima SaveState (20 MB).
 const MaxStateBytes = 20 << 20
 
+// MaxStateVersion adalah versi skema state frontend tertinggi yang
+// dikenali backend ini. State dengan version lebih besar berasal dari
+// versi aplikasi yang lebih baru; menolaknya mencegah penurunan diam-diam
+// (downgrade) yang bisa menghilangkan field yang tidak dikenal.
+const MaxStateVersion = 2
+
 // Repository adalah kontrak penyimpanan state.
 type Repository interface {
 	// Load mengembalikan JSON state tersimpan, atau "" bila belum ada.
+	// File korup dikarantina dan dikembalikan sebagai error.
 	Load() (string, error)
-	// Save memvalidasi lalu menulis JSON secara atomik.
+	// Save memvalidasi lalu menulis JSON secara atomik (dengan backup .bak).
 	Save(stateJSON string) error
+	// Update menjalankan fn atas state saat ini lalu menyimpan hasilnya,
+	// semuanya di bawah satu lock. fn mengembalikan "" berarti tidak ada
+	// perubahan (tidak menulis apa pun).
+	Update(fn func(current string) (string, error)) error
 	// Dir mengembalikan folder data aplikasi.
 	Dir() string
 }
 
 // JSONStore adalah Repository berbasis file JSON atomik.
 type JSONStore struct {
-	dir  string
-	path string
+	mu       sync.Mutex
+	dir      string
+	path     string
+	revision int64 // naik setiap Save/Update berhasil; untuk diagnostik
 }
 
 // DataDir mengembalikan folder data aplikasi: os.UserConfigDir()/Lexosflow
@@ -66,8 +99,68 @@ func (s *JSONStore) Dir() string { return s.dir }
 // Path mengembalikan path file state.
 func (s *JSONStore) Path() string { return s.path }
 
-// Load membaca state; file belum ada berarti "" tanpa error.
-func (s *JSONStore) Load() (string, error) {
+// BackupPath mengembalikan path file backup bergilir (state.json.bak).
+func (s *JSONStore) BackupPath() string { return s.path + ".bak" }
+
+// Revision mengembalikan nomor revisi store: berapa kali Save/Update
+// berhasil sejak aplikasi berjalan.
+func (s *JSONStore) Revision() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revision
+}
+
+// validateState memeriksa stateJSON: ukuran, JSON valid, objek di level
+// atas, dan version (bila ada) bilangan bulat 0..MaxStateVersion.
+func validateState(stateJSON string) error {
+	if len(stateJSON) > MaxStateBytes {
+		return fmt.Errorf("state terlalu besar: %d byte (maks %d)", len(stateJSON), MaxStateBytes)
+	}
+	trimmed := bytes.TrimSpace([]byte(stateJSON))
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return errors.New("state bukan objek JSON")
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil {
+		return fmt.Errorf("state bukan JSON valid: %w", err)
+	}
+	if raw, ok := obj["version"]; ok {
+		var v float64
+		if err := json.Unmarshal(raw, &v); err != nil || v != math.Trunc(v) || v < 0 {
+			return fmt.Errorf("field version state tidak valid: %s", string(raw))
+		}
+		if v > MaxStateVersion {
+			return fmt.Errorf("versi state %d lebih baru dari yang dikenali aplikasi ini (maks %d); perbarui Lexosflow, state tidak ditimpa", int(v), MaxStateVersion)
+		}
+	}
+	return nil
+}
+
+// quarantineLocked memindahkan file state korup ke
+// state.json.corrupt-<timestamp> agar tidak hilang dan tidak menimpa
+// backup. Pemanggil wajib memegang s.mu. Mengembalikan nama file karantina.
+func (s *JSONStore) quarantineLocked() (string, error) {
+	stamp := time.Now().Format("20060102-150405")
+	for i := 0; ; i++ {
+		name := fmt.Sprintf("state.json.corrupt-%s", stamp)
+		if i > 0 {
+			name = fmt.Sprintf("state.json.corrupt-%s-%d", stamp, i)
+		}
+		dest := filepath.Join(s.dir, name)
+		if _, err := os.Stat(dest); err == nil {
+			continue // nama sudah dipakai, coba berikutnya
+		}
+		if err := os.Rename(s.path, dest); err != nil {
+			return "", err
+		}
+		syncDir(s.dir)
+		return name, nil
+	}
+}
+
+// loadLocked membaca dan memvalidasi state. Pemanggil wajib memegang s.mu.
+// File belum ada -> ("", nil). File korup -> dikarantina + error jelas.
+func (s *JSONStore) loadLocked() (string, error) {
 	data, err := os.ReadFile(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
@@ -75,23 +168,27 @@ func (s *JSONStore) Load() (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("membaca state: %w", err)
 	}
-	if len(data) > MaxStateBytes {
-		return "", fmt.Errorf("state tersimpan terlalu besar (%d byte)", len(data))
-	}
-	if !json.Valid(data) {
-		return "", errors.New("state tersimpan bukan JSON valid")
+	if verr := validateState(string(data)); verr != nil {
+		name, qerr := s.quarantineLocked()
+		if qerr != nil {
+			return "", fmt.Errorf("state tersimpan korup (%v) dan gagal dikarantina: %w", verr, qerr)
+		}
+		return "", fmt.Errorf("state tersimpan korup (%v); file asli dikarantina sebagai %s dan tidak dihapus. Backup terakhir (bila ada) di state.json.bak", verr, name)
 	}
 	return string(data), nil
 }
 
-// Save memvalidasi JSON dan ukuran, lalu menulis atomik (tmp + rename).
-func (s *JSONStore) Save(stateJSON string) error {
-	if len(stateJSON) > MaxStateBytes {
-		return fmt.Errorf("state terlalu besar: %d byte (maks %d)", len(stateJSON), MaxStateBytes)
-	}
-	if !json.Valid([]byte(stateJSON)) {
-		return errors.New("state bukan JSON valid")
-	}
+// Load membaca state; file belum ada berarti "" tanpa error, file korup
+// dikarantina lalu error (bukan state kosong).
+func (s *JSONStore) Load() (string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.loadLocked()
+}
+
+// writeAtomicLocked menulis data ke dest secara atomik (tmp 0600 + fsync +
+// rename). Pemanggil wajib memegang s.mu.
+func (s *JSONStore) writeAtomicLocked(dest, data string) error {
 	tmp, err := os.CreateTemp(s.dir, "state-*.tmp")
 	if err != nil {
 		return fmt.Errorf("membuat file sementara state: %w", err)
@@ -102,7 +199,7 @@ func (s *JSONStore) Save(stateJSON string) error {
 		tmp.Close()
 		return err
 	}
-	if _, err := tmp.WriteString(stateJSON); err != nil {
+	if _, err := tmp.WriteString(data); err != nil {
 		tmp.Close()
 		return fmt.Errorf("menulis state: %w", err)
 	}
@@ -113,8 +210,74 @@ func (s *JSONStore) Save(stateJSON string) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, s.path); err != nil {
+	if err := os.Rename(tmpName, dest); err != nil {
 		return fmt.Errorf("mengganti file state: %w", err)
 	}
+	syncDir(s.dir)
 	return nil
+}
+
+// syncDir fsync folder agar rename tahan mati listrik; best-effort karena
+// tidak semua platform (Windows) mendukung fsync direktori.
+func syncDir(dir string) {
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+}
+
+// saveLocked memvalidasi dan menulis state, mencadangkan versi sebelumnya
+// yang valid ke state.json.bak sebelum rename. Bila file lama ternyata
+// korup, file itu dikarantina (bukan dijadikan backup, agar backup bagus
+// sebelumnya tidak tertimpa). Pemanggil wajib memegang s.mu.
+func (s *JSONStore) saveLocked(stateJSON string) error {
+	if err := validateState(stateJSON); err != nil {
+		return err
+	}
+	if prev, err := os.ReadFile(s.path); err == nil {
+		if validateState(string(prev)) == nil {
+			if err := s.writeAtomicLocked(s.BackupPath(), string(prev)); err != nil {
+				return fmt.Errorf("membuat backup state.json.bak: %w", err)
+			}
+		} else if _, qerr := s.quarantineLocked(); qerr != nil {
+			return fmt.Errorf("state lama korup dan gagal dikarantina: %w", qerr)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("membaca state lama sebelum menyimpan: %w", err)
+	}
+	if err := s.writeAtomicLocked(s.path, stateJSON); err != nil {
+		return err
+	}
+	s.revision++
+	return nil
+}
+
+// Save memvalidasi JSON dan ukuran, lalu menulis atomik (tmp + rename)
+// dengan backup state.json.bak dari versi sebelumnya.
+func (s *JSONStore) Save(stateJSON string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.saveLocked(stateJSON)
+}
+
+// Update menjalankan load-modify-save di bawah satu lock: fn menerima
+// state saat ini ("" bila belum ada) dan mengembalikan state baru.
+// Mengembalikan "" dari fn berarti tidak ada perubahan. Ini jalur yang
+// wajib dipakai penulis parsial (mis. MCP save_memory) agar tidak
+// menimpa perubahan frontend yang terjadi di antara load dan save.
+func (s *JSONStore) Update(fn func(current string) (string, error)) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	current, err := s.loadLocked()
+	if err != nil {
+		return err
+	}
+	next, err := fn(current)
+	if err != nil {
+		return err
+	}
+	if next == "" || next == current {
+		return nil
+	}
+	return s.saveLocked(next)
 }

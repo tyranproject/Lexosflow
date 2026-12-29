@@ -71,6 +71,8 @@ const demoSecrets = new Set<string>();
 let demoMcp = { running: false, port: 8765, developerMode: false };
 const demoAudit: McpAudit[] = [];
 const demoTimers = new Map<string, ReturnType<typeof setInterval>>();
+let demoActiveChatId: string | null = null;
+const demoCancelledChats = new Set<string>();
 
 function fsOf(projectPath: string): Record<string, string> {
   if (!demoFS[projectPath]) demoFS[projectPath] = { 'README.md': `# ${projectPath.split(/[\\/]/).pop()}\n\nFolder simulasi mode pratinjau.\n` };
@@ -89,6 +91,7 @@ function simulateProcess(id: string, command: string, eventPrefix: string) {
   else if (/node\s+-v/.test(cmd)) lines = ['v24.0.0 (simulasi)'];
   else if (/^(pwd|cd)$/.test(cmd)) lines = [DEMO_PROJECT_PATH];
   else lines = [`[simulasi pratinjau] perintah dijalankan: ${cmd}`, 'Selesai tanpa error (disimulasikan).'];
+  lines = lines.map((l) => (l.startsWith('[simulasi') ? l : `[simulasi] ${l}`));
   let i = 0;
   const timer = setInterval(() => {
     if (i < lines.length) emitLocal(name, { type: 'stdout', data: lines[i++] } satisfies ProcEvent);
@@ -118,7 +121,7 @@ export const bridge = {
 
   async appInfo(): Promise<AppInfo> {
     if (isWails()) return parse(await app().AppInfo(), {} as AppInfo);
-    return { version: '2.0.4-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
+    return { version: '2.1.0-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
       shells: [{ id: 'bash', label: 'bash (simulasi)', available: true }, { id: 'powershell', label: 'PowerShell (simulasi)', available: true }, { id: 'cmd', label: 'CMD (simulasi)', available: false }] };
   },
   async getState(): Promise<string> {
@@ -127,15 +130,16 @@ export const bridge = {
   },
   async saveState(json: string): Promise<void> {
     if (isWails()) { await app().SaveState(json); return; }
-    try { localStorage.setItem('lexosflow-preview-state', json); } catch { /* abaikan */ }
+    try { localStorage.setItem('lexosflow-preview-state', json); }
+    catch (e) { throw new Error(`[simulasi] gagal menyimpan state pratinjau: ${(e as Error).message}`); }
   },
   async pickFolder(): Promise<string> {
     if (isWails()) return String((await app().PickFolder()) ?? '');
-    return '/home/contoh/proyek-baru';
+    return '/home/contoh/proyek-baru-simulasi';
   },
   async pickFile(): Promise<string> {
     if (isWails()) return String((await app().PickFile()) ?? '');
-    return '/home/contoh/kunci-ssh.pub';
+    return '/home/contoh/kunci-ssh-simulasi.pub';
   },
   async createFolder(path: string): Promise<void> {
     if (isWails()) { await app().CreateFolder(path); return; }
@@ -206,7 +210,7 @@ export const bridge = {
   async git(projectPath: string, args: string[], approved: boolean): Promise<GitResult> {
     if (isWails()) return parse(await app().Git(projectPath, JSON.stringify(args), approved), { stdout: '', stderr: '', exit: 1 });
     const sub = args[0] ?? '';
-    const ok = (stdout: string): GitResult => ({ stdout, stderr: '', exit: 0 });
+    const ok = (stdout: string): GitResult => ({ stdout, stderr: '[simulasi] hasil git mode pratinjau', exit: 0 });
     if (sub === 'status') return ok(' M src/util.ts\n?? docs/catatan.md\n');
     if (sub === 'diff') return ok(`diff --git a/${args[args.length - 1]} b/${args[args.length - 1]}\n--- a/${args[args.length - 1]}\n+++ b/${args[args.length - 1]}\n@@ -1,3 +1,3 @@\n-const apiKey = 'contoh-bukan-rahasia';\n+const apiKey = '';\n (diff simulasi pratinjau)`);
     if (sub === 'log') return ok('* a1b2c3d (HEAD -> main) feat: hitung ongkir per zona\n* e4f5a6b fix: validasi kode pos\n* 7890abc chore: setup proyek awal\n');
@@ -231,11 +235,18 @@ export const bridge = {
     const last = req.messages[req.messages.length - 1]?.content ?? '';
     const answer = `[Simulasi pratinjau — model ${req.model}] Menjawab: "${last.slice(0, 100)}". Di aplikasi Wails, jawaban ini datang dari provider yang Anda atur di Settings dengan API key dari secret store.`;
     const words = answer.split(' ');
+    demoActiveChatId = req.id;
     for (let i = 0; i < words.length; i += 6) {
       await delay(60);
+      if (demoCancelledChats.has(req.id)) {
+        demoCancelledChats.delete(req.id);
+        if (demoActiveChatId === req.id) demoActiveChatId = null;
+        throw new Error('[simulasi] permintaan chat dibatalkan pengguna');
+      }
       emitLocal(`chat:${req.id}`, { type: 'chunk', data: words.slice(i, i + 6).join(' ') + ' ' } satisfies ChatEvent);
     }
     emitLocal(`chat:${req.id}`, { type: 'done' } satisfies ChatEvent);
+    if (demoActiveChatId === req.id) demoActiveChatId = null;
     return answer;
   },
   async testConnection(baseURL: string, model: string): Promise<{ ok: boolean; message: string; models?: string[] }> {
@@ -265,7 +276,7 @@ export const bridge = {
   async runHarness(id: string, template: string, prompt: string, cwd: string): Promise<void> {
     if (isWails()) { await app().RunHarness(id, template, prompt, cwd); return; }
     const name = `harness:${id}`;
-    const lines = [`[simulasi pratinjau] harness: ${template.replace('{prompt}', '…')}`, `cwd: ${cwd}`, `prompt: ${prompt.slice(0, 120)}`, 'Agen eksternal bekerja… (disimulasikan)', 'Selesai. Periksa perubahan di Files → Source Control.'];
+    const lines = [`[simulasi] harness: ${template.replace('{prompt}', '…')}`, `[simulasi] cwd: ${cwd}`, `[simulasi] prompt: ${prompt.slice(0, 120)}`, '[simulasi] Agen eksternal bekerja…', '[simulasi] Selesai. Periksa perubahan di Files → Source Control.'];
     let i = 0;
     const timer = setInterval(() => {
       if (i < lines.length) emitLocal(name, { type: 'stdout', data: lines[i++] } satisfies ProcEvent);
@@ -275,7 +286,7 @@ export const bridge = {
   },
   async analyzeCode(content: string): Promise<AnalyzeFinding[]> {
     if (isWails()) return parse(await app().AnalyzeCode(content), [] as AnalyzeFinding[]);
-    return analyzeLocal(content);
+    return analyzeLocal(content).map((f) => ({ ...f, message: `[simulasi] ${f.message}` }));
   },
   async mcpStart(cfg: { port: number; allowedProjects: string[]; developerMode: boolean; blocklist: string[] }): Promise<{ port: number; token: string; url: string }> {
     if (isWails()) return parse(await app().MCPStart(JSON.stringify(cfg)), { port: cfg.port, token: '', url: '' });
@@ -316,15 +327,28 @@ export const bridge = {
     setTimeout(() => URL.revokeObjectURL(url), 2000);
     return defaultName;
   },
-  async checkUpdate(url: string): Promise<{ ok: boolean; latest?: string; message: string }> {
-    if (isWails()) return parse(await app().CheckUpdate(url), { ok: false, message: 'Tidak ada respons' });
-    if (!url) return { ok: false, message: 'URL update kosong — pemeriksaan nonaktif.' };
+  async checkUpdate(url: string): Promise<{ ok: boolean; latest?: string; message: string; updateAvailable?: boolean }> {
+    if (isWails()) return parse(await app().CheckUpdate(url), { ok: false, message: 'Tidak ada respons', updateAvailable: false });
+    if (!url) return { ok: false, message: '[simulasi] URL update kosong — pemeriksaan nonaktif di pratinjau.', updateAvailable: false };
     await delay(300);
-    return { ok: true, latest: '2.0.4', message: '[simulasi] Anda memakai versi terbaru.' };
+    return { ok: true, latest: '2.1.0', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
+  },
+  async listModels(baseURL: string): Promise<{ ok: boolean; models: string[]; message: string }> {
+    if (isWails()) return parse(await app().ListModels(baseURL), { ok: false, models: [] as string[], message: 'Tidak ada respons' });
+    return { ok: false, models: [], message: '[simulasi] daftar model tidak tersedia di pratinjau' };
+  },
+  async cancelChat(): Promise<void> {
+    if (isWails()) { await app().CancelChat(); return; }
+    // [simulasi] pratinjau: tandai stream contoh aktif agar berhenti di chunk berikut.
+    if (demoActiveChatId) demoCancelledChats.add(demoActiveChatId);
+  },
+  async openReleasePage(): Promise<void> {
+    if (isWails()) { await app().OpenReleasePage(); return; }
+    // [simulasi] pratinjau: no-op, tidak ada halaman release yang dibuka.
   },
   async revealInFolder(path: string): Promise<void> {
     if (isWails()) { await app().RevealInFolder(path); return; }
-    // pratinjau: tidak ada folder nyata
+    throw new Error('[simulasi] Reveal in folder tidak tersedia di mode pratinjau');
   },
 };
 export type Bridge = typeof bridge;

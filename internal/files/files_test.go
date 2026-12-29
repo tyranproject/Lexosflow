@@ -97,3 +97,73 @@ func TestFilesCRUDAndSearch(t *testing.T) {
 		t.Fatal("mode tidak dikenal harus ditolak")
 	}
 }
+
+func TestSearchTidakMengikutiSymlinkKeluar(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "rahasia.txt"), []byte("token-sangat-rahasia\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "biasa.txt"), []byte("isi biasa\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "rahasia.txt"), filepath.Join(root, "tautan-rahasia.txt")); err != nil {
+		t.Skip("symlink tidak bisa dibuat:", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "folder-tautan")); err != nil {
+		t.Fatal(err)
+	}
+	hits, err := SearchFiles(root, "token-sangat-rahasia", "content")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("search membaca symlink keluar proyek: %+v", hits)
+	}
+	hits, err = SearchFiles(root, "rahasia", "name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hits) != 0 {
+		t.Fatalf("search nama menemukan symlink: %+v", hits)
+	}
+}
+
+func TestDuplicateFolderTidakMenyalinSymlinkKeluar(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	if err := os.WriteFile(filepath.Join(outside, "rahasia.txt"), []byte("rahasia\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "paket"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "paket", "biasa.txt"), []byte("biasa\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "rahasia.txt"), filepath.Join(root, "paket", "tautan.txt")); err != nil {
+		t.Skip("symlink tidak bisa dibuat:", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "paket", "folder-tautan")); err != nil {
+		t.Fatal(err)
+	}
+	if err := FileOp("duplicate", root, "paket", "paket-salinan"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "paket-salinan", "biasa.txt")); err != nil {
+		t.Fatal("file biasa harus tersalin:", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "paket-salinan", "tautan.txt")); !os.IsNotExist(err) {
+		t.Fatalf("symlink keluar ikut tersalin: %v", err)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "paket-salinan", "folder-tautan")); !os.IsNotExist(err) {
+		t.Fatalf("folder symlink keluar ikut tersalin: %v", err)
+	}
+	// Duplicate symlink sebagai sumber utama yang menunjuk keluar ditolak
+	// oleh Guard.
+	if err := os.Symlink(filepath.Join(outside, "rahasia.txt"), filepath.Join(root, "langsung.txt")); err == nil {
+		if err := FileOp("duplicate", root, "langsung.txt", "langsung-salinan.txt"); err == nil {
+			t.Fatal("duplicate symlink keluar proyek harus ditolak")
+		}
+	}
+}

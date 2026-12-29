@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { Plus, Play, Square, Download, Upload, ArrowUp, ArrowDown, AlertTriangle, ShieldCheck, RotateCcw, Check, Archive, Trash2, Pencil } from 'lucide-react';
 import { useApp } from '../ctx';
 import { bridge, type ProcEvent } from '../bridge';
-import { uid, now, newTask, houseRules, keywords, fmtTime, type Task, type TaskStatus } from '../state';
+import { uid, now, newTask, normalizeTask, houseRules, keywords, fmtTime, type Task, type TaskStatus } from '../state';
 import { Modal, Field, Badge, Empty } from './ui';
 
 const COLUMNS: { id: TaskStatus; label: string }[] = [
@@ -12,10 +12,10 @@ const COLUMNS: { id: TaskStatus; label: string }[] = [
 ];
 
 export default function Board({ mode }: { mode: 'board' | 'list' }) {
-  const { state, project, per, update, approve, notify, hasKey, addActivity } = useApp();
+  const { state, project, per, update, approve, notify, hasKey, addActivity, getLatestState } = useApp();
   const [form, setForm] = useState<Task | null>(null);
   const [detail, setDetail] = useState<string | null>(null);
-  const [running, setRunning] = useState(false);
+  const [queueStatus, setQueueStatus] = useState<'idle' | 'running' | 'stopping'>('idle');
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState('semua');
   const [prioFilter, setPrioFilter] = useState('semua');
@@ -25,6 +25,7 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
   const [feedbackDraft, setFeedbackDraft] = useState('');
   const stopRef = useRef(false);
   const currentProc = useRef<string | null>(null);
+  const currentChat = useRef<boolean>(false);
   const importRef = useRef<HTMLInputElement>(null);
 
   if (!project || !per) return <Empty title="Belum ada proyek aktif">Tambahkan proyek lewat pemilih proyek di bilah atas.</Empty>;
@@ -32,10 +33,20 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
   const patchTask = (id: string, fn: (t: Task) => void) => update((d) => {
     const t = d.perProject[project.id].tasks.find((x) => x.id === id); if (t) fn(t);
   });
-  const moveTask = (id: string, status: TaskStatus) => patchTask(id, (t) => {
-    t.status = status;
-    if (status === 'queue') t.queueOrder = tasks.filter((x) => x.status === 'queue').length;
-  });
+  const moveTask = (id: string, status: TaskStatus) => {
+    // Gerbang persetujuan: task Waiting Approval tidak bisa di-drag/select langsung ke Done;
+    // buka detail untuk recheck criteria dulu (Approve Done di sana).
+    const cur = tasks.find((x) => x.id === id);
+    if (status === 'done' && cur?.status === 'waiting') {
+      setDetail(id); setFeedbackDraft(cur.feedback);
+      notify('Task menunggu persetujuan: recheck acceptance criteria dulu, lalu Approve Done.');
+      return;
+    }
+    patchTask(id, (t) => {
+      t.status = status;
+      if (status === 'queue') t.queueOrder = tasks.filter((x) => x.status === 'queue').length;
+    });
+  };
 
   const saveForm = () => {
     if (!form || !form.title.trim()) { notify('Judul task wajib diisi.'); return; }
@@ -59,6 +70,10 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
           addActivity(`${task.ticket} ditolak pada persetujuan perintah.`);
           return false;
         }
+        if (stopRef.current) {
+          patchTask(task.id, (t) => { t.status = 'queue'; t.logs.push('[queue] dihentikan sebelum perintah dijalankan; task kembali ke Queue.'); });
+          return false;
+        }
       }
       const id = uid(); currentProc.current = id;
       const exit = await new Promise<number>((resolve) => {
@@ -71,26 +86,43 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
           .catch((e: Error) => { off(); patchTask(task.id, (t) => { t.logs.push(`[error] ${e.message}`); }); resolve(1); });
       });
       currentProc.current = null;
+      if (stopRef.current) {
+        patchTask(task.id, (t) => {
+          t.status = 'queue';
+          t.logs.push(`[queue] dihentikan pengguna (exit ${exit}); task kembali ke Queue.`);
+        });
+        return false;
+      }
       patchTask(task.id, (t) => {
         t.status = 'waiting';
         t.summary = `Perintah selesai dengan exit code ${exit}. Periksa logs dan diff di Files sebelum menyetujui.`;
         t.logs.push(`[selesai] exit ${exit}`);
       });
     } else if (hasKey) {
-      const rules = houseRules(per.memories);
+      const rules = houseRules(getLatestState()?.perProject[project.id]?.memories ?? per.memories);
       const prompt = [`Task ${task.ticket}: ${task.title}`, task.description,
         task.criteria.length ? 'Acceptance criteria:\n' + task.criteria.map((c) => `- ${c}`).join('\n') : '',
         task.agentCtx ? `Konteks agen: ${task.agentCtx}` : '',
         task.feedback ? `Feedback retry: ${task.feedback}` : '',
         rules.length ? 'House rules:\n' + rules.map((r) => `- ${r.content}`).join('\n') : '',
         'Buat ringkasan rencana/temuan untuk task ini. Jangan mengklaim sudah mengubah kode.'].filter(Boolean).join('\n\n');
+      const settingsNow = getLatestState()?.settings ?? state.settings;
       try {
         const id = uid();
-        const answer = await bridge.chatComplete({ id, baseURL: state.settings.baseURL, model: task.model || state.settings.model, messages: [{ role: 'user', content: prompt }] });
+        currentChat.current = true;
+        const answer = await bridge.chatComplete({ id, baseURL: settingsNow.baseURL, model: task.model || settingsNow.model, messages: [{ role: 'user', content: prompt }] });
+        if (stopRef.current) {
+          patchTask(task.id, (t) => { t.status = 'queue'; t.logs.push('[queue] dihentikan pengguna; task kembali ke Queue.'); });
+          return false;
+        }
         patchTask(task.id, (t) => { t.status = 'waiting'; t.summary = `${answer}\n\n— ringkasan agen, kode tidak diubah otomatis`; t.logs.push('[agen] ringkasan dibuat via API'); });
       } catch (e) {
+        if (stopRef.current) {
+          patchTask(task.id, (t) => { t.status = 'queue'; t.logs.push('[queue] permintaan API dibatalkan pengguna; task kembali ke Queue.'); });
+          return false;
+        }
         patchTask(task.id, (t) => { t.status = 'waiting'; t.summary = `Gagal memanggil API: ${(e as Error).message}`; });
-      }
+      } finally { currentChat.current = false; }
     } else {
       await new Promise((r) => setTimeout(r, 500));
       patchTask(task.id, (t) => {
@@ -104,30 +136,63 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
   };
 
   const startQueue = async () => {
-    if (running) return;
-    const queued = tasks.filter((t) => t.status === 'queue').sort((a, b) => a.queueOrder - b.queueOrder);
-    if (!queued.length) { notify('Queue kosong. Pindahkan task dari Backlog dulu.'); return; }
-    const ambiguous = queued.filter((t) => !t.criteria.length);
+    if (queueStatus !== 'idle') return;
+    const latestTasks = () => getLatestState()?.perProject[project.id]?.tasks ?? tasks;
+    let queuedIds = latestTasks().filter((t) => t.status === 'queue')
+      .sort((a, b) => a.queueOrder - b.queueOrder).map((t) => t.id);
+    if (!queuedIds.length) { notify('Queue kosong. Pindahkan task dari Backlog dulu.'); return; }
+    const ambiguous = latestTasks().filter((t) => queuedIds.includes(t.id) && !t.criteria.length);
     if (ambiguous.length) {
       const choice = await new Promise<'lanjut' | 'edit' | 'batal'>((resolve) => setPreflight({ tasks: ambiguous, resolve }));
       setPreflight(null);
       if (choice === 'batal') return;
-      if (choice === 'edit') { setForm({ ...ambiguous[0] }); return; }
+      if (choice === 'edit') {
+        const fresh = latestTasks().find((t) => t.id === ambiguous[0].id);
+        if (fresh) setForm({ ...fresh });
+        return;
+      }
+      // Ambil ulang daftar setelah preflight: task bisa berubah selama modal terbuka.
+      queuedIds = latestTasks().filter((t) => t.status === 'queue')
+        .sort((a, b) => a.queueOrder - b.queueOrder).map((t) => t.id);
     }
-    stopRef.current = false; setRunning(true);
+    stopRef.current = false;
+    setQueueStatus('running');
     try {
-      for (const t of queued) {
+      for (const id of queuedIds) {
         if (stopRef.current) { addActivity('Queue dihentikan pengguna.'); break; }
-        const fresh = t;
+        // Ambil ulang task dari state terbaru: snapshot lama tidak pernah dieksekusi.
+        const fresh = latestTasks().find((t) => t.id === id);
+        if (!fresh) {
+          addActivity('Queue: satu task dilewati karena sudah dihapus sebelum dijalankan.');
+          notify('Queue: task yang sudah dihapus dilewati.');
+          continue;
+        }
+        if (fresh.status !== 'queue') {
+          addActivity(`Queue: ${fresh.ticket} dilewati karena statusnya berubah menjadi ${fresh.status} sebelum dijalankan.`);
+          notify(`Queue: ${fresh.ticket} dilewati (status berubah: ${fresh.status}).`);
+          continue;
+        }
         await runTask(fresh);
       }
-    } finally { setRunning(false); }
+    } finally {
+      // Start baru aktif lagi hanya setelah loop benar-benar selesai.
+      setQueueStatus('idle');
+      stopRef.current = false;
+    }
   };
   const stopQueue = async () => {
+    if (queueStatus !== 'running') return;
     stopRef.current = true;
-    if (currentProc.current) { try { await bridge.killProcess(currentProc.current); } catch { /* abaikan */ } }
-    setRunning(false);
-    notify('Queue dihentikan; task berjalan dikembalikan lewat recovery bila perlu.');
+    setQueueStatus('stopping');
+    if (currentProc.current) {
+      try { await bridge.killProcess(currentProc.current); }
+      catch (e) { notify(`Gagal menghentikan proses task: ${(e as Error).message}`); }
+    }
+    if (currentChat.current) {
+      try { await bridge.cancelChat(); }
+      catch (e) { notify(`Gagal membatalkan permintaan API: ${(e as Error).message}`); }
+    }
+    notify('Queue menghentikan task berjalan… Start aktif lagi setelah loop selesai.');
   };
 
   const reorder = (task: Task, dir: -1 | 1) => {
@@ -147,13 +212,31 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
     try {
       const parsed = JSON.parse(await file.text()) as unknown;
       if (!Array.isArray(parsed)) throw new Error('format harus array task');
-      const valid = parsed.filter((t): t is Task => !!t && typeof t === 'object' && typeof (t as Task).title === 'string');
-      if (!valid.length) throw new Error('tidak ada task valid');
+      // Normalisasi per field: field asing dibuang, tipe salah jadi default,
+      // entri tanpa judul string ditolak.
+      const normalized = parsed.map(normalizeTask).filter((t): t is Task => !!t);
+      const rejected = parsed.length - normalized.length;
+      if (!normalized.length) throw new Error('tidak ada task valid (judul wajib string non-kosong)');
+      const withCommand = normalized.filter((t) => t.command.trim());
+      if (withCommand.length) {
+        const ok = await approve('Impor task bercommand?',
+          `${withCommand.length} dari ${normalized.length} task yang akan diimpor punya perintah (command) yang bisa dijalankan queue:\n`
+          + withCommand.map((t) => `- ${t.title}: ${t.command}`).join('\n')
+          + '\n\nTask masuk Backlog (tidak langsung dijalankan) dan tetap melewati persetujuan perintah saat queue berjalan. Lanjutkan impor?');
+        if (!ok) { notify('Impor dibatalkan.'); return; }
+      }
       update((d) => {
         const pp = d.perProject[project.id];
-        for (const t of valid) { const nt = newTask(pp.tasks, { ...t, status: 'backlog' }); nt.id = uid(); nt.ticket = newTask(pp.tasks, {}).ticket; pp.tasks.push(nt); }
+        for (const t of normalized) {
+          const nt = newTask(pp.tasks, {
+            title: t.title, description: t.description, priority: t.priority, model: t.model,
+            criteria: t.criteria, agentCtx: t.agentCtx, command: t.command,
+            status: 'backlog', summary: '', logs: [], feedback: '', pendingQuestion: '',
+          });
+          pp.tasks.push(nt);
+        }
       });
-      notify(`${valid.length} task diimpor ke Backlog (nomor tiket baru).`);
+      notify(`${normalized.length} task diimpor ke Backlog (nomor tiket baru)${rejected ? `; ${rejected} entri ditolak karena tidak valid` : ''}.`);
     } catch (e) { notify(`Impor gagal: ${(e as Error).message}`); }
   };
 
@@ -166,8 +249,14 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
   const vibeWarn = state.settings.extensionsEnabled.vibe && state.settings.vibeLevel !== 'Nudge';
 
   const card = (t: Task) => (
-    <article key={t.id} className="task-card" draggable
+    <article key={t.id} className="task-card" draggable role="button" tabIndex={0}
+      aria-label={`Buka detail ${t.ticket} ${t.title}`}
       onDragStart={(e) => e.dataTransfer.setData('text/plain', t.id)}
+      onKeyDown={(e) => {
+        if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+          e.preventDefault(); setDetail(t.id); setFeedbackDraft(t.feedback);
+        }
+      }}
       onClick={() => { setDetail(t.id); setFeedbackDraft(t.feedback); }}>
       <div className="row-between"><span className="ticket">{t.ticket}</span><Badge tone={t.priority === 'P1' ? 'danger' : t.priority === 'P2' ? 'warn' : 'info'}>{t.priority}</Badge></div>
       <p className="task-title">{t.title}</p>
@@ -177,8 +266,8 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
       {t.pendingQuestion && <p className="hint">❓ {t.pendingQuestion}</p>}
       <div className="card-actions" onClick={(e) => e.stopPropagation()}>
         {t.status === 'queue' && <>
-          <button className="icon-btn" title="Naik" onClick={() => reorder(t, -1)}><ArrowUp size={13} /></button>
-          <button className="icon-btn" title="Turun" onClick={() => reorder(t, 1)}><ArrowDown size={13} /></button>
+          <button className="icon-btn" title="Naik" aria-label={`Naikkan ${t.ticket} di queue`} onClick={() => reorder(t, -1)}><ArrowUp size={13} /></button>
+          <button className="icon-btn" title="Turun" aria-label={`Turunkan ${t.ticket} di queue`} onClick={() => reorder(t, 1)}><ArrowDown size={13} /></button>
         </>}
         <select aria-label={`Pindah ${t.ticket}`} value={t.status} onChange={(e) => moveTask(t.id, e.target.value as TaskStatus)}>
           {COLUMNS.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
@@ -197,15 +286,17 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
       <div className="toolbar">
         <strong>{mode === 'board' ? 'Board' : 'List'} — {project.name}</strong>
         <button className="btn btn-accent btn-small" onClick={() => setForm(newTask(tasks, { model: state.settings.model }))}><Plus size={14} /> New Task</button>
-        {running
+        {queueStatus === 'running'
           ? <button className="btn btn-danger btn-small" onClick={() => void stopQueue()}><Square size={14} /> Stop Queue</button>
-          : <button className="btn btn-small" onClick={() => void startQueue()}><Play size={14} /> Start Queue</button>}
+          : queueStatus === 'stopping'
+            ? <button className="btn btn-danger btn-small" disabled><Square size={14} /> Menghentikan…</button>
+            : <button className="btn btn-small" onClick={() => void startQueue()}><Play size={14} /> Start Queue</button>}
         <button className="btn btn-small" onClick={() => update((d) => {
           const pp = d.perProject[project.id]; let order = pp.tasks.filter((t) => t.status === 'queue').length;
           for (const t of pp.tasks) if (t.status === 'backlog') { t.status = 'queue'; t.queueOrder = order++; }
         })}>Semua Backlog → Queue</button>
         <span className="spacer" />
-        <input className="inline-input" placeholder="Backlog Default Model" value={backlogModel} onChange={(e) => setBacklogModel(e.target.value)} />
+        <input className="inline-input" aria-label="Backlog Default Model" placeholder="Backlog Default Model" value={backlogModel} onChange={(e) => setBacklogModel(e.target.value)} />
         <button className="btn btn-small" onClick={() => { update((d) => { for (const t of d.perProject[project.id].tasks) if (t.status === 'backlog') t.model = backlogModel; }); notify('Model diterapkan ke semua task Backlog.'); }}>Terapkan</button>
         <button className="btn btn-small" onClick={() => void exportTasks()}><Download size={14} /> Export</button>
         <button className="btn btn-small" onClick={() => importRef.current?.click()}><Upload size={14} /> Import</button>
@@ -240,12 +331,12 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
       ) : (
         <>
           <div className="toolbar">
-            <input className="inline-input grow" placeholder="Cari task…" value={query} onChange={(e) => setQuery(e.target.value)} />
-            <select value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+            <input className="inline-input grow" aria-label="Cari task" placeholder="Cari task…" value={query} onChange={(e) => setQuery(e.target.value)} />
+            <select aria-label="Filter status" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
               <option value="semua">Semua status</option>
               {COLUMNS.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
             </select>
-            <select value={prioFilter} onChange={(e) => setPrioFilter(e.target.value)}>
+            <select aria-label="Filter prioritas" value={prioFilter} onChange={(e) => setPrioFilter(e.target.value)}>
               <option value="semua">Semua prioritas</option><option>P1</option><option>P2</option><option>P3</option>
             </select>
           </div>
@@ -257,12 +348,12 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
                   <td className="ticket">{t.ticket}</td>
                   <td><button className="link-btn" onClick={() => { setDetail(t.id); setFeedbackDraft(t.feedback); }}>{t.title}</button>
                     {!t.criteria.length && <> <Badge tone="warn">tanpa criteria</Badge></>}</td>
-                  <td><select value={t.status} onChange={(e) => moveTask(t.id, e.target.value as TaskStatus)}>
+                  <td><select aria-label={`Pindah ${t.ticket}`} value={t.status} onChange={(e) => moveTask(t.id, e.target.value as TaskStatus)}>
                     {COLUMNS.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}</select></td>
                   <td>{t.priority}</td><td>{t.model || '-'}</td><td>{t.criteria.length}</td>
                   <td>{t.status === 'queue' && <>
-                    <button className="icon-btn" title="Naik" onClick={() => reorder(t, -1)}><ArrowUp size={13} /></button>
-                    <button className="icon-btn" title="Turun" onClick={() => reorder(t, 1)}><ArrowDown size={13} /></button></>}
+                    <button className="icon-btn" title="Naik" aria-label={`Naikkan ${t.ticket} di queue`} onClick={() => reorder(t, -1)}><ArrowUp size={13} /></button>
+                    <button className="icon-btn" title="Turun" aria-label={`Turunkan ${t.ticket} di queue`} onClick={() => reorder(t, 1)}><ArrowDown size={13} /></button></>}
                   </td>
                 </tr>
               ))}
@@ -313,7 +404,7 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
             const key = `${detailTask.id}:${i}`;
             return (
               <div key={key} className="row">
-                <input type="checkbox" checked={!!manualCheck[key]} onChange={(e) => setManualCheck({ ...manualCheck, [key]: e.target.checked })} />
+                <input type="checkbox" aria-label={`Tandai criteria terpenuhi: ${c}`} checked={!!manualCheck[key]} onChange={(e) => setManualCheck({ ...manualCheck, [key]: e.target.checked })} />
                 <span className="grow">{c}</span>
                 <Badge tone={autoCheck(detailTask, c) ? 'ok' : 'warn'}>{autoCheck(detailTask, c) ? 'kata kunci terdeteksi' : 'belum terdeteksi otomatis'}</Badge>
               </div>
@@ -328,7 +419,7 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
               patchTask(detailTask.id, (t) => { t.feedback = feedbackDraft; t.status = 'queue'; t.queueOrder = -1; t.logs.push(`[retry] feedback: ${feedbackDraft || '(tanpa feedback)'}`); });
               setDetail(null); notify('Task kembali ke Queue untuk retry. Tekan Start Queue.');
             }}><RotateCcw size={13} /> Retry with feedback</button>
-            <button className="btn btn-small btn-accent" onClick={() => { moveTask(detailTask.id, 'done'); addActivity(`${detailTask.ticket} disetujui → Done.`); setDetail(null); }}><Check size={13} /> Approve Done</button>
+            <button className="btn btn-small btn-accent" disabled={detailTask.criteria.some((_, i) => !manualCheck[`${detailTask.id}:${i}`])} title={detailTask.criteria.length ? 'Centang semua acceptance criteria dulu' : undefined} onClick={() => { patchTask(detailTask.id, (t) => { t.status = 'done'; }); addActivity(`${detailTask.ticket} disetujui → Done.`); setDetail(null); }}><Check size={13} /> Approve Done</button>
             <button className="btn btn-small" onClick={() => { moveTask(detailTask.id, 'archived'); setDetail(null); }}><Archive size={13} /> Archive</button>
             <button className="btn btn-small btn-danger" onClick={async () => {
               if (await approve('Hapus task?', `${detailTask.ticket} — ${detailTask.title} akan dihapus permanen dari board.`)) {

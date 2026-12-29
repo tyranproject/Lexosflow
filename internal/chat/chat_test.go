@@ -91,3 +91,140 @@ func TestParseSSESkipsBrokenLines(t *testing.T) {
 		t.Fatalf("ParseSSE = %q, %v", got, err)
 	}
 }
+
+func TestListModelsParsingUrutDedupe(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.Header.Get("Authorization") != "Bearer sk-uji" || r.Header.Get("x-api-key") != "sk-uji" {
+			t.Errorf("header auth ListModels tidak lengkap: %v", r.Header)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"id":"model-b"},{"id":"model-a"},{"id":"model-b"},{"id":""}]}`)
+	}))
+	defer srv.Close()
+	res := NewClient().ListModels(context.Background(), srv.URL+"/v1", "sk-uji")
+	if !res.OK || len(res.Models) != 2 || res.Models[0] != "model-a" || res.Models[1] != "model-b" {
+		t.Fatalf("ListModels = %+v", res)
+	}
+}
+
+func TestListModelsErrorProvider(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprint(w, `{"error":"key salah"}`)
+	}))
+	defer srv.Close()
+	res := NewClient().ListModels(context.Background(), srv.URL+"/v1", "sk-uji")
+	if res.OK || res.Models == nil || len(res.Models) != 0 {
+		t.Fatalf("ListModels error harus ok=false models=[]: %+v", res)
+	}
+	if !strings.Contains(res.Message, "401") {
+		t.Fatalf("pesan harus menyebut HTTP 401: %q", res.Message)
+	}
+	// Respons bukan JSON model dikenali.
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `bukan json`)
+	}))
+	defer srv2.Close()
+	res = NewClient().ListModels(context.Background(), srv2.URL, "sk-uji")
+	if res.OK || !strings.Contains(res.Message, "manual") {
+		t.Fatalf("ListModels respons rusak = %+v", res)
+	}
+}
+
+func TestValidateBaseURLHTTPSDanUserinfo(t *testing.T) {
+	c := NewClient()
+	for _, bad := range []string{
+		"http://api.example.com/v1",         // http ke host jauh
+		"https://user:pass@api.example.com", // userinfo
+		"https://api.example.com/v1?x=1",    // query
+		"ftp://api.example.com",             // skema lain
+		"",                                  // kosong
+	} {
+		if res := c.ListModels(context.Background(), bad, "sk-uji"); res.OK {
+			t.Fatalf("baseURL %q harus ditolak: %+v", bad, res)
+		}
+	}
+	for _, okURL := range []string{
+		"http://localhost:11434/v1",
+		"http://127.0.0.1:11434/v1",
+		"http://[::1]:11434/v1",
+		"https://api.example.com/v1",
+	} {
+		if _, err := validateBaseURL(okURL); err != nil {
+			t.Fatalf("baseURL %q harus diterima: %v", okURL, err)
+		}
+	}
+}
+
+func TestRedirectLintasHostMembuangHeaderAuth(t *testing.T) {
+	var gotAuth, gotXKey string
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth = r.Header.Get("Authorization")
+		gotXKey = r.Header.Get("x-api-key")
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, `{"data":[{"id":"model-a"}]}`)
+	}))
+	defer target.Close()
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/v1/models", http.StatusFound)
+	}))
+	defer origin.Close()
+	res := NewClient().ListModels(context.Background(), origin.URL+"/v1", "sk-rahasia")
+	if !res.OK {
+		t.Fatalf("ListModels lewat redirect gagal: %+v", res)
+	}
+	if gotAuth != "" || gotXKey != "" {
+		t.Fatalf("header auth bocor ke host redirect: Authorization=%q x-api-key=%q", gotAuth, gotXKey)
+	}
+}
+
+func TestCompleteBatasPesanDanTemperature(t *testing.T) {
+	c := NewClient()
+	base := Request{BaseURL: "https://api.example.com/v1", Model: "m",
+		Messages: []Message{{Role: "user", Content: "hai"}}}
+	hot := 3.0
+	req := base
+	req.Temperature = &hot
+	if _, err := c.Complete(context.Background(), req, "k", nil); err == nil ||
+		!strings.Contains(err.Error(), "temperature") {
+		t.Fatalf("temperature 3 harus ditolak: %v", err)
+	}
+	req = base
+	req.Messages = []Message{{Role: "user", Content: strings.Repeat("a", maxMessageBytes+1)}}
+	if _, err := c.Complete(context.Background(), req, "k", nil); err == nil ||
+		!strings.Contains(err.Error(), "terlalu besar") {
+		t.Fatalf("pesan >1MB harus ditolak: %v", err)
+	}
+	req = base
+	req.Messages = make([]Message, maxMessages+1)
+	for i := range req.Messages {
+		req.Messages[i] = Message{Role: "user", Content: "x"}
+	}
+	if _, err := c.Complete(context.Background(), req, "k", nil); err == nil ||
+		!strings.Contains(err.Error(), "terlalu banyak") {
+		t.Fatalf("pesan >%d harus ditolak: %v", maxMessages, err)
+	}
+}
+
+func TestCompleteDibatalkanContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done() // provider lambat; hanya berhenti bila dibatalkan
+	}))
+	defer srv.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		// Batalkan segera setelah permintaan berjalan.
+		cancel()
+	}()
+	_, err := NewClient().Complete(ctx, Request{
+		BaseURL: srv.URL + "/v1", Model: "m",
+		Messages: []Message{{Role: "user", Content: "hai"}},
+	}, "k", nil)
+	if err == nil || !strings.Contains(err.Error(), "dibatalkan") {
+		t.Fatalf("chat dibatalkan harus error jelas: %v", err)
+	}
+}

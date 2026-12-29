@@ -5,6 +5,8 @@ export function AnalyzeCode(arg1:string):Promise<string>;
 
 export function AppInfo():Promise<string>;
 
+export function CancelChat():Promise<void>;
+
 export function ChatComplete(arg1:string):Promise<string>;
 
 export function CheckUpdate(arg1:string):Promise<string>;
@@ -33,6 +35,8 @@ export function KillProcess(arg1:string):Promise<void>;
 
 export function ListDir(arg1:string,arg2:string):Promise<string>;
 
+export function ListModels(arg1:string):Promise<string>;
+
 export function MCPAudit():Promise<string>;
 
 export function MCPDecide(arg1:string,arg2:boolean):Promise<void>;
@@ -42,6 +46,8 @@ export function MCPStart(arg1:string):Promise<string>;
 export function MCPStatus():Promise<string>;
 
 export function MCPStop():Promise<void>;
+
+export function OpenReleasePage():Promise<void>;
 
 export function PickFile():Promise<string>;
 

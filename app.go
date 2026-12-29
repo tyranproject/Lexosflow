@@ -30,7 +30,7 @@ import (
 )
 
 // Version adalah versi aplikasi Lexosflow.
-const Version = "2.0.4"
+const Version = "2.1.0"
 
 // App adalah binding Wails (window.go.main.App). Semua method bertukar JSON
 // string sesuai CONTRACT.md; kegagalan dikembalikan sebagai error.
@@ -44,13 +44,17 @@ type App struct {
 	mcp     *mcp.Server
 	chat    *chat.Client
 	initErr error
+
+	// Registry pembatalan ChatComplete yang sedang berjalan (CancelChat).
+	chatMu      sync.Mutex
+	chatCancels map[string]context.CancelFunc
 }
 
 // NewApp menyiapkan folder data, store, secret, proses, dan MCP.
 // Kegagalan inisialisasi disimpan dan dilaporkan method yang membutuhkannya,
 // supaya jendela tetap terbuka dan pengguna melihat pesan yang jelas.
 func NewApp() *App {
-	a := &App{chat: chat.NewClient()}
+	a := &App{chat: chat.NewClient(), chatCancels: map[string]context.CancelFunc{}}
 	a.procs = proc.NewManager(a.emit)
 	a.mcp = mcp.NewServer()
 	a.mcp.OnApproval = func(payload string) { a.emit("mcp:approval", payload) }
@@ -65,6 +69,14 @@ func NewApp() *App {
 			return a.initErr
 		}
 		return a.store.Save(s)
+	}
+	// save_memory MCP memakai Update (load-modify-save di bawah lock
+	// store) agar tidak menimpa save frontend yang bersamaan.
+	a.mcp.UpdateState = func(fn func(current string) (string, error)) error {
+		if a.store == nil {
+			return a.initErr
+		}
+		return a.store.Update(fn)
 	}
 	dir, err := store.DataDir()
 	if err != nil {
@@ -96,6 +108,7 @@ func (a *App) startup(ctx context.Context) {
 
 // shutdown dipanggil Wails saat aplikasi ditutup (OnShutdown).
 func (a *App) shutdown(context.Context) {
+	_ = a.CancelChat()
 	_ = a.mcp.Stop()
 	a.procs.KillAll()
 }
@@ -159,7 +172,10 @@ func (a *App) AppInfo() (string, error) {
 	})
 }
 
-// GetState mengembalikan state JSON tersimpan, atau "" bila belum ada.
+// GetState mengembalikan state JSON tersimpan, atau "" bila file state
+// memang belum ada. File korup dikarantina backend dan dikembalikan
+// sebagai error (bukan state kosong), agar frontend menampilkan layar
+// pemulihan dan tidak menimpa data lama.
 func (a *App) GetState() (string, error) {
 	if err := a.ready(); err != nil {
 		return "", err
@@ -233,8 +249,14 @@ func (a *App) ImportState() (string, error) {
 	return string(data), nil
 }
 
+// MaxTextFileBytes adalah batas isi SaveTextFile (20 MB).
+const MaxTextFileBytes = 20 << 20
+
 // SaveTextFile membuka dialog simpan untuk teks (mis. ekspor PRD/log).
 func (a *App) SaveTextFile(defaultName, content string) (string, error) {
+	if len(content) > MaxTextFileBytes {
+		return "", fmt.Errorf("isi file terlalu besar: %d byte (maks %d)", len(content), MaxTextFileBytes)
+	}
 	ctx, err := a.dialogCtx()
 	if err != nil {
 		return "", err
@@ -359,7 +381,6 @@ func (a *App) EnsureSampleProject() (string, error) {
 			"module.exports = { tambah };\n",
 		"package.json": "{\n  \"name\": \"contoh-lexosflow\",\n  \"version\": \"0.1.0\",\n  \"private\": true,\n  \"main\": \"src/main.js\"\n}\n",
 	}
-	created := false
 	for rel, content := range filesToCreate {
 		target := filepath.Join(root, rel)
 		if _, err := os.Stat(target); err == nil {
@@ -371,26 +392,51 @@ func (a *App) EnsureSampleProject() (string, error) {
 		if err := os.WriteFile(target, []byte(content), 0o644); err != nil {
 			return "", err
 		}
-		created = true
 	}
-	// Git init + commit awal hanya sekali, kegagalan diabaikan (git opsional).
+	// Git init + commit awal hanya sekali. Git bersifat opsional, tetapi
+	// kegagalannya tidak ditelan: dilaporkan sebagai field "warning" agar
+	// frontend bisa menampilkannya. Semua pemanggilan memakai
+	// gitx.SafeArgs (override konfigurasi berbahaya).
+	warning := ""
 	if _, err := os.Stat(filepath.Join(root, ".git")); errors.Is(err, os.ErrNotExist) {
-		if gitPath, err := exec.LookPath("git"); err == nil {
-			run := func(args ...string) {
+		gitPath, err := exec.LookPath("git")
+		if err != nil {
+			warning = "Git tidak ditemukan; proyek contoh dibuat tanpa repo git."
+		} else {
+			run := func(args ...string) error {
 				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 				defer cancel()
-				cmd := exec.CommandContext(ctx, gitPath, append([]string{"-C", root}, args...)...)
-				cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-				_ = cmd.Run()
+				cmd := exec.CommandContext(ctx, gitPath, gitx.SafeArgs(root, args)...)
+				cmd.Env = append(os.Environ(),
+					"GIT_TERMINAL_PROMPT=0",
+					"GIT_AUTHOR_NAME=Lexosflow",
+					"GIT_AUTHOR_EMAIL=lexosflow@localhost",
+					"GIT_COMMITTER_NAME=Lexosflow",
+					"GIT_COMMITTER_EMAIL=lexosflow@localhost",
+				)
+				out, err := cmd.CombinedOutput()
+				if err != nil {
+					return fmt.Errorf("git %s: %v: %s", args[0], err, strings.TrimSpace(string(out)))
+				}
+				return nil
 			}
-			run("init")
-			run("add", "-A")
-			run("-c", "user.name=Lexosflow", "-c", "user.email=lexosflow@localhost",
-				"commit", "-m", "Commit awal proyek contoh Lexosflow")
+			for _, step := range [][]string{
+				{"init"},
+				{"add", "-A"},
+				{"commit", "-m", "Commit awal proyek contoh Lexosflow"},
+			} {
+				if err := run(step...); err != nil {
+					warning = "Proyek contoh dibuat, tetapi inisialisasi git gagal: " + err.Error()
+					break
+				}
+			}
 		}
 	}
-	_ = created
-	return jsonString(map[string]any{"name": "[Contoh] Proyek Lexosflow", "path": root})
+	result := map[string]any{"name": "[Contoh] Proyek Lexosflow", "path": root}
+	if warning != "" {
+		result["warning"] = warning
+	}
+	return jsonString(result)
 }
 
 // --- Files ---
@@ -459,8 +505,11 @@ func (a *App) SearchFiles(projectPath, query, mode string) (string, error) {
 	return jsonString(hits)
 }
 
-// AnalyzeCode menjalankan review aturan lokal atas content.
+// AnalyzeCode menjalankan review aturan lokal atas content (maks 1 MB).
 func (a *App) AnalyzeCode(content string) (string, error) {
+	if len(content) > analyze.MaxInputBytes {
+		return "", fmt.Errorf("kode terlalu besar untuk di-review: %d byte (maks %d)", len(content), analyze.MaxInputBytes)
+	}
 	return jsonString(analyze.Analyze(content))
 }
 
@@ -552,12 +601,27 @@ func (a *App) ChatComplete(reqJSON string) (string, error) {
 		emitChat("error", err.Error())
 		return "", err
 	}
-	if strings.TrimSpace(apiKey) == "" {
+	if strings.TrimSpace(apiKey) == "" && !chat.IsLocalBaseURL(req.BaseURL) {
 		err := errors.New("API key belum diatur; isi di Settings → Providers")
 		emitChat("error", err.Error())
 		return "", err
 	}
-	answer, err := a.chat.Complete(context.Background(), req, apiKey, func(chunk string) {
+	// Daftarkan pembatalan agar CancelChat (tombol Stop) menghentikan
+	// permintaan provider sungguhan, bukan hanya mengabaikan stream.
+	ctx, cancel := context.WithCancel(context.Background())
+	a.chatMu.Lock()
+	if prev, exists := a.chatCancels[req.ID]; exists {
+		prev() // chat lama dengan id sama digantikan
+	}
+	a.chatCancels[req.ID] = cancel
+	a.chatMu.Unlock()
+	defer func() {
+		a.chatMu.Lock()
+		delete(a.chatCancels, req.ID)
+		a.chatMu.Unlock()
+		cancel()
+	}()
+	answer, err := a.chat.Complete(ctx, req, apiKey, func(chunk string) {
 		emitChat("chunk", chunk)
 	})
 	if err != nil {
@@ -566,6 +630,42 @@ func (a *App) ChatComplete(reqJSON string) (string, error) {
 	}
 	emitChat("done", "")
 	return answer, nil
+}
+
+// CancelChat membatalkan ChatComplete yang sedang berjalan (semua id).
+// Aman dipanggil kapan pun, termasuk saat tidak ada chat berjalan.
+func (a *App) CancelChat() error {
+	a.chatMu.Lock()
+	cancels := make([]context.CancelFunc, 0, len(a.chatCancels))
+	for id, cancel := range a.chatCancels {
+		cancels = append(cancels, cancel)
+		delete(a.chatCancels, id)
+	}
+	a.chatMu.Unlock()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	return nil
+}
+
+// ListModels mengambil daftar model provider (GET {baseURL}/models)
+// memakai API key tersimpan nama "provider". Hasil JSON selalu
+// {"ok":bool,"models":[string],"message":string}; kegagalan provider
+// dilaporkan ok=false + pesan jelas, bukan error binding, agar frontend
+// tetap bisa menawarkan isian model manual.
+func (a *App) ListModels(baseURL string) (string, error) {
+	fail := func(msg string) (string, error) {
+		return jsonString(chat.ModelsResult{OK: false, Models: []string{}, Message: msg})
+	}
+	if err := a.ready(); err != nil {
+		return fail("Penyimpanan aplikasi belum siap: " + err.Error())
+	}
+	apiKey, err := a.secrets.Get("provider")
+	if err != nil {
+		return fail("Gagal membaca API key tersimpan: " + err.Error())
+	}
+	res := a.chat.ListModels(context.Background(), baseURL, apiKey)
+	return jsonString(res)
 }
 
 // TestConnection memeriksa provider lewat GET /models memakai key tersimpan.
@@ -642,56 +742,88 @@ func (a *App) MCPDecide(id string, approved bool) error {
 // DefaultUpdateURL adalah API release resmi Lexosflow di GitHub.
 const DefaultUpdateURL = "https://api.github.com/repos/tyranproject/Lexosflow/releases/latest"
 
+// releasePageURL adalah halaman release resmi yang dibuka OpenReleasePage.
+// Sengaja tidak diekspos ke frontend (tidak ditampilkan di aplikasi).
+const releasePageURL = "https://github.com/tyranproject/Lexosflow/releases/latest"
+
+// OpenReleasePage membuka halaman release resmi Lexosflow di browser
+// pengguna. URL tertanam di backend dan tidak dikembalikan ke frontend.
+func (a *App) OpenReleasePage() error {
+	ctx, err := a.dialogCtx()
+	if err != nil {
+		return err
+	}
+	wailsruntime.BrowserOpenURL(ctx, releasePageURL)
+	return nil
+}
+
 // CheckUpdate memeriksa URL JSON versi (field version/tag_name) dan
 // membandingkannya sederhana dengan versi aplikasi. URL kosong memakai
 // release resmi GitHub; isi "off" untuk menonaktifkan. Tidak mengunduh
-// apa pun; unduhan tetap keputusan pengguna.
+// apa pun; unduhan tetap keputusan pengguna. Hasil JSON selalu memuat
+// ok, message, dan updateAvailable (latest hanya bila berhasil dibaca);
+// URL update tidak pernah ditampilkan ke frontend.
 func (a *App) CheckUpdate(updateURL string) (string, error) {
+	fail := func(msg string) (string, error) {
+		return jsonString(map[string]any{
+			"ok": false, "updateAvailable": false, "message": msg,
+		})
+	}
 	updateURL = strings.TrimSpace(updateURL)
 	if strings.EqualFold(updateURL, "off") || strings.EqualFold(updateURL, "nonaktif") {
-		return jsonString(map[string]any{
-			"ok": false, "message": "Pemeriksaan update nonaktif.",
-		})
+		return fail("Pemeriksaan update nonaktif.")
 	}
 	if updateURL == "" {
 		updateURL = DefaultUpdateURL
 	}
 	u, err := url.Parse(updateURL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return jsonString(map[string]any{
-			"ok": false, "message": "URL update tidak valid.",
-		})
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return fail("URL update tidak valid.")
+	}
+	if u.User != nil {
+		return fail("URL update tidak boleh memuat userinfo (user:password@host).")
+	}
+	host := strings.ToLower(u.Hostname())
+	if u.Scheme == "http" && host != "localhost" && host != "127.0.0.1" && host != "::1" {
+		return fail("URL update wajib https.")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, updateURL, nil)
 	if err != nil {
-		return jsonString(map[string]any{"ok": false, "message": err.Error()})
+		return fail("URL update tidak bisa dipakai: " + err.Error())
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "Lexosflow/"+Version)
-	resp, err := http.DefaultClient.Do(req)
+	client := &http.Client{
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("terlalu banyak redirect")
+			}
+			if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
+				return errors.New("redirect update turun ke http ditolak")
+			}
+			return nil
+		},
+	}
+	resp, err := client.Do(req)
 	if err != nil {
-		return jsonString(map[string]any{
-			"ok": false, "message": "Tidak bisa memeriksa update: " + err.Error(),
-		})
+		return fail("Tidak bisa memeriksa update: " + err.Error())
 	}
 	defer resp.Body.Close()
-	data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return fail("Gagal membaca respons server update: " + err.Error())
+	}
 	if resp.StatusCode != http.StatusOK {
-		return jsonString(map[string]any{
-			"ok": false, "message": fmt.Sprintf("Server update menolak (HTTP %d).", resp.StatusCode),
-		})
+		return fail(fmt.Sprintf("Server update menolak (HTTP %d).", resp.StatusCode))
 	}
 	var parsed struct {
 		Version string `json:"version"`
 		TagName string `json:"tag_name"`
-		HTMLURL string `json:"html_url"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
-		return jsonString(map[string]any{
-			"ok": false, "message": "Respons update bukan JSON versi yang dikenali.",
-		})
+		return fail("Respons update bukan JSON versi yang dikenali.")
 	}
 	latest := strings.TrimSpace(parsed.Version)
 	if latest == "" {
@@ -699,20 +831,36 @@ func (a *App) CheckUpdate(updateURL string) (string, error) {
 	}
 	latest = strings.TrimPrefix(latest, "v")
 	if latest == "" {
-		return jsonString(map[string]any{
-			"ok": false, "message": "Respons update tidak memuat field version/tag_name.",
-		})
+		return fail("Respons update tidak memuat field version/tag_name.")
+	}
+	if !validVersion(latest) {
+		return fail(fmt.Sprintf("Versi dari server update tidak dikenali: %q.", latest))
 	}
 	if compareVersion(latest, Version) > 0 {
 		return jsonString(map[string]any{
-			"ok": true, "latest": latest,
+			"ok": true, "latest": latest, "updateAvailable": true,
 			"message": fmt.Sprintf("Versi baru %s tersedia (sekarang %s). Unduh dari halaman release resmi Lexosflow.", latest, Version),
 		})
 	}
 	return jsonString(map[string]any{
-		"ok": true, "latest": latest,
+		"ok": true, "latest": latest, "updateAvailable": false,
 		"message": fmt.Sprintf("Sudah versi terbaru (%s).", Version),
 	})
+}
+
+// validVersion memeriksa versi titik-numerik (mis. "2.1.0"; sufiks
+// prerelease seperti "0-beta" pada komponen diperbolehkan, komponen tanpa
+// angka sama sekali ditolak).
+func validVersion(v string) bool {
+	if v == "" {
+		return false
+	}
+	for _, part := range strings.Split(v, ".") {
+		if part == "" || part[0] < '0' || part[0] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // compareVersion membandingkan versi titik-numerik sederhana ("2.1.0" > "2.0.9").
@@ -722,10 +870,10 @@ func compareVersion(a, b string) int {
 	for i := 0; i < len(pa) || i < len(pb); i++ {
 		var na, nb int
 		if i < len(pa) {
-			na, _ = strconv.Atoi(strings.TrimRight(pa[i], "-+abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+			na = versionPart(pa[i])
 		}
 		if i < len(pb) {
-			nb, _ = strconv.Atoi(strings.TrimRight(pb[i], "-+abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"))
+			nb = versionPart(pb[i])
 		}
 		if na != nb {
 			if na > nb {
@@ -735,4 +883,17 @@ func compareVersion(a, b string) int {
 		}
 	}
 	return 0
+}
+
+// versionPart mengambil awalan numerik satu komponen versi ("0-beta" -> 0).
+func versionPart(part string) int {
+	i := 0
+	for i < len(part) && part[i] >= '0' && part[i] <= '9' {
+		i++
+	}
+	n, err := strconv.Atoi(part[:i])
+	if err != nil {
+		return 0
+	}
+	return n
 }

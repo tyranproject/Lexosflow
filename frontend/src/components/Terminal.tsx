@@ -8,7 +8,7 @@ import { Empty } from './ui';
 interface TermTab { id: string; title: string; shell: string; lines: string[]; runningId: string | null }
 
 export default function Terminal() {
-  const { project, per, update, appInfo, notify } = useApp();
+  const { project, per, update, appInfo, notify, approve } = useApp();
   const shells = appInfo?.shells?.length ? appInfo.shells : [{ id: 'bash', label: 'bash', available: true }];
   const [tabs, setTabs] = useState<TermTab[]>([{ id: uid(), title: 'Terminal 1', shell: shells[0].id, lines: [], runningId: null }]);
   const [activeId, setActiveId] = useState(tabs[0].id);
@@ -54,7 +54,14 @@ export default function Terminal() {
 
   const kill = async () => {
     if (!active?.runningId) return;
-    try { await bridge.killProcess(active.runningId); } catch { /* abaikan */ }
+    try {
+      await bridge.killProcess(active.runningId);
+    } catch (e) {
+      // Kill gagal dilaporkan gagal; proses dianggap masih berjalan.
+      patchTab(active.id, (t) => ({ ...t, lines: [...t.lines, `[kill gagal] ${(e as Error).message}`] }));
+      notify(`Kill gagal: ${(e as Error).message}`);
+      return;
+    }
     patchTab(active.id, (t) => ({ ...t, runningId: null, lines: [...t.lines, '[proses dihentikan]'] }));
   };
 
@@ -63,9 +70,16 @@ export default function Terminal() {
     setTabs([...tabs, t]); setActiveId(t.id);
   };
   const closeTab = async (t: TermTab) => {
-    if (t.runningId) { try { await bridge.killProcess(t.runningId); } catch { /* abaikan */ } }
     const rest = tabs.filter((x) => x.id !== t.id);
-    if (!rest.length) { notify('Tab terminal terakhir tidak ditutup.'); return; }
+    // Tab terakhir: tolak DULU, proses tidak dibunuh.
+    if (!rest.length) { notify('Tab terminal terakhir tidak ditutup; prosesnya tetap berjalan.'); return; }
+    if (t.runningId) {
+      const ok = await approve('Tutup tab & hentikan proses?',
+        `${t.title} masih menjalankan proses. Menutup tab akan menghentikan proses itu.`);
+      if (!ok) return;
+      try { await bridge.killProcess(t.runningId); }
+      catch (e) { notify(`Gagal menghentikan proses, tab tidak ditutup: ${(e as Error).message}`); return; }
+    }
     setTabs(rest);
     if (activeId === t.id) setActiveId(rest[0].id);
   };
@@ -91,7 +105,7 @@ export default function Terminal() {
     <div className="terminal-wrap">
       <div className="toolbar">
         <strong>Terminal</strong>
-        <span className="hint">terminal perintah (bukan PTY penuh) · cwd: <span className="mono">{project.path}</span></span>
+        <span className="hint">terminal perintah (bukan PTY penuh) · cwd: <span className="mono">{project.path}</span>{bridge.isPreview() ? ' [simulasi]' : ''}</span>
         <span className="spacer" />
         <select value={active?.shell} aria-label="Shell"
           onChange={(e) => active && patchTab(active.id, (t) => ({ ...t, shell: e.target.value }))}>
@@ -103,7 +117,14 @@ export default function Terminal() {
       </div>
       <div className="editor-tabs">
         {tabs.map((t) => (
-          <span key={t.id} className={`editor-tab${t.id === activeId ? ' active' : ''}`} onClick={() => setActiveId(t.id)}>
+          <span key={t.id} className={`editor-tab${t.id === activeId ? ' active' : ''}`}
+            role="button" tabIndex={0} aria-label={`Buka ${t.title}${t.runningId ? ' (proses berjalan)' : ''}`}
+            onKeyDown={(e) => {
+              if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault(); setActiveId(t.id);
+              }
+            }}
+            onClick={() => setActiveId(t.id)}>
             {t.title}{t.runningId ? ' ●' : ''}
             <button className="icon-btn" aria-label={`Tutup ${t.title}`} onClick={(e) => { e.stopPropagation(); void closeTab(t); }}><X size={12} /></button>
           </span>
@@ -116,7 +137,7 @@ export default function Terminal() {
       </div>
       <div className="term-input">
         <span className="mono">$</span>
-        <input value={input} onChange={(e) => setInput(e.target.value)} onKeyDown={onKey}
+        <input value={input} aria-label="Perintah terminal" onChange={(e) => setInput(e.target.value)} onKeyDown={onKey}
           placeholder={active?.runningId ? 'Proses berjalan… (Kill untuk menghentikan)' : 'Perintah… Enter untuk menjalankan'}
           disabled={!!active?.runningId} autoFocus />
       </div>

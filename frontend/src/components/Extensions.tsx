@@ -29,11 +29,20 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
 
   if (!project || !per) return <Empty title="Belum ada proyek aktif">Tambahkan proyek lewat pemilih proyek di bilah atas.</Empty>;
   const ext = per.extensions;
+  const selectedEnabled = state.settings.extensionsEnabled[selected];
+  const sim = bridge.isPreview() ? '[simulasi] ' : '';
+  /** Ekstensi nonaktif: aksinya benar-benar tidak jalan, bukan hanya tab disembunyikan. */
+  const requireEnabled = (id: ExtId): boolean => {
+    if (state.settings.extensionsEnabled[id]) return true;
+    notify(`Ekstensi ${EXT_META.find((m) => m.id === id)?.label ?? id} nonaktif — aktifkan dulu untuk menjalankan aksinya.`);
+    return false;
+  };
   const patchExt = (fn: (e: typeof ext) => void) => update((d) => { fn(d.perProject[project.id].extensions); });
   const toggleExt = (id: ExtId, v: boolean) => update((d) => { d.settings.extensionsEnabled[id] = v; });
 
   /* ---------- PRD ---------- */
   const generatePrd = () => {
+    if (!requireEnabled('prd')) return;
     const brief = (ext.prd.brief ?? '').trim();
     if (!brief) { notify('Isi brief dulu.'); return; }
     const sentences = brief.split(/[.\n]/).map((s) => s.trim()).filter((s) => s.length > 8);
@@ -61,14 +70,16 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
     notify('PRD dihasilkan secara lokal dari brief (tanpa API).');
   };
   const savePrd = async () => {
+    if (!requireEnabled('prd')) return;
     if (!ext.prd.markdown) return;
     if (!(await approve('Simpan PRD.md?', `Menulis PRD.md ke folder proyek ${project.path} (menimpa bila sudah ada).`))) return;
-    try { await bridge.writeFile(project.path, 'PRD.md', ext.prd.markdown); notify('PRD.md tersimpan di proyek.'); addActivity('PRD.md disimpan dari ekstensi PRD.'); }
+    try { await bridge.writeFile(project.path, 'PRD.md', ext.prd.markdown); notify(`${sim}PRD.md tersimpan di proyek.`); addActivity('PRD.md disimpan dari ekstensi PRD.'); }
     catch (e) { notify(`Gagal menyimpan: ${(e as Error).message}`); }
   };
 
   /* ---------- Vibe Guard ---------- */
   const scanVibe = async () => {
+    if (!requireEnabled('vibe')) return;
     setBusy(true);
     const patterns: [string, string][] = [
       ['console.log', 'console-log'], ['TODO', 'todo'], ['FIXME', 'todo'],
@@ -81,13 +92,14 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
         for (const h of hits) findings.push({ rel: h.rel, line: h.line ?? 0, rule, preview: h.preview ?? q });
       }
       patchExt((e) => { e.vibe.findings = findings; e.vibe.scannedAt = now(); });
-      notify(`Vibe Guard: ${findings.length} temuan.`);
+      notify(`${sim}Vibe Guard: ${findings.length} temuan.`);
     } catch (e) { notify(`Scan gagal: ${(e as Error).message}`); }
     finally { setBusy(false); }
   };
 
   /* ---------- UI Craft ---------- */
   const saveDesignMd = async () => {
+    if (!requireEnabled('uicraft')) return;
     const checks = ext.uicraft.checks ?? {};
     const md = ['# DESIGN.md — ' + project.name, '',
       'Konteks desain per proyek (ekstensi UI Craft Lexosflow).', '',
@@ -99,7 +111,7 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
       await bridge.fileOp('mkdir', project.path, '.lexosflow', '');
       await bridge.fileOp('mkdir', project.path, '.lexosflow/ui', '');
       await bridge.writeFile(project.path, '.lexosflow/ui/DESIGN.md', md);
-      notify('DESIGN.md tersimpan.');
+      notify(`${sim}DESIGN.md tersimpan.`);
     } catch (e) { notify(`Gagal: ${(e as Error).message}`); }
   };
 
@@ -107,17 +119,19 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
   const blocks: DesignBlock[] = ext.design.blocks ?? [];
   const setBlocks = (b: DesignBlock[]) => patchExt((e) => { e.design.blocks = b; });
   const saveDesignHtml = async () => {
+    if (!requireEnabled('design')) return;
     const html = ['<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Design — ' + project.name + '</title></head>',
       '<body style="font-family:system-ui;background:#111;color:#eee;margin:0;padding:24px">',
       ...blocks.map((b) => `<section style="background:${b.color};width:${b.width}%;border-radius:12px;padding:20px;margin:0 auto 16px">${b.text.replace(/</g, '&lt;')}</section>`),
       '</body></html>'].join('\n');
     if (!(await approve('Simpan design.html?', `Menulis design.html ke ${project.path}.`))) return;
-    try { await bridge.writeFile(project.path, 'design.html', html); notify('design.html tersimpan.'); }
+    try { await bridge.writeFile(project.path, 'design.html', html); notify(`${sim}design.html tersimpan.`); }
     catch (e) { notify(`Gagal: ${(e as Error).message}`); }
   };
 
   /* ---------- Rewrite ---------- */
   const scanRewrite = async () => {
+    if (!requireEnabled('rewrite')) return;
     const ref = ext.rewrite.refPath;
     if (!ref) { notify('Pilih folder referensi dulu.'); return; }
     setBusy(true);
@@ -144,11 +158,12 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
         ...[...byExt.keys()].slice(0, 6).map((x) => `- Modul ${x} — pelajari polanya, tulis implementasi orisinal`),
       ].join('\n');
       patchExt((e) => { e.rewrite.report = report; });
-      notify('Pemetaan referensi selesai.');
+      notify(`${sim}Pemetaan referensi selesai.`);
     } catch (e) { notify(`Scan referensi gagal: ${(e as Error).message}`); }
     finally { setBusy(false); }
   };
   const rewriteToBacklog = () => {
+    if (!requireEnabled('rewrite')) return;
     const lines = (ext.rewrite.report ?? '').split('\n').filter((l) => l.startsWith('- Modul'));
     if (!lines.length) { notify('Jalankan pemetaan dulu.'); return; }
     update((d) => {
@@ -161,13 +176,14 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
 
   /* ---------- Notion (ekspor lokal) ---------- */
   const exportNotion = async () => {
+    if (!requireEnabled('notion')) return;
     const cols = ['backlog', 'queue', 'inprogress', 'waiting', 'done', 'archived'] as const;
     const md = [`# Board ${project.name} — ekspor untuk Notion`, '',
       '_Ekspor Markdown lokal dari Lexosflow; bukan sinkronisasi OAuth Notion. Impor file ini ke Notion secara manual._', '',
       ...cols.flatMap((c) => [`## ${c}`, ...per.tasks.filter((t) => t.status === c)
         .map((t) => `- [${t.status === 'done' ? 'x' : ' '}] ${t.ticket} ${t.title} (${t.priority})`), ''])].join('\n');
     const path = await bridge.saveTextFile(`board-${project.name}-notion.md`, md);
-    if (path) { patchExt((e) => { e.notion.lastExportAt = now(); }); notify(`Diekspor: ${path}`); }
+    if (path) { patchExt((e) => { e.notion.lastExportAt = now(); }); notify(`${sim}Diekspor: ${path}`); }
   };
 
   const waiting = per.tasks.filter((t) => t.status === 'waiting');
@@ -176,10 +192,17 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
   return (
     <div className="page">
       <div className="toolbar"><strong>Extensions</strong>
-        <span className="hint">Tab ekstensi muncul di sidebar hanya bila aktif. Menonaktifkan tidak menghapus data.</span></div>
+        <span className="hint">Ekstensi nonaktif benar-benar tidak bisa menjalankan aksinya (tombol di panelnya nonaktif), bukan hanya tab disembunyikan. Menonaktifkan tidak menghapus data.</span></div>
       <div className="ext-grid">
         {EXT_META.map((m) => (
-          <article key={m.id} className={`ext-card${selected === m.id ? ' active' : ''}`} onClick={() => setSelected(m.id)}>
+          <article key={m.id} className={`ext-card${selected === m.id ? ' active' : ''}`}
+            role="button" tabIndex={0} aria-label={`Pilih ekstensi ${m.label}`}
+            onKeyDown={(e) => {
+              if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                e.preventDefault(); setSelected(m.id);
+              }
+            }}
+            onClick={() => setSelected(m.id)}>
             <div className="row-between"><strong>{m.label}</strong>
               <span onClick={(e) => e.stopPropagation()}>
                 <Toggle label={`Aktifkan ${m.label}`} checked={state.settings.extensionsEnabled[m.id]} onChange={(v) => toggleExt(m.id, v)} />
@@ -193,9 +216,16 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
 
       <section className="panel">
         <h3>{EXT_META.find((m) => m.id === selected)?.label}</h3>
-        {!state.settings.extensionsEnabled[selected] && (
-          <p className="banner">Ekstensi ini nonaktif — panel tetap bisa dicoba di sini, tetapi tab-nya tidak muncul di sidebar sampai diaktifkan.</p>
+        {!selectedEnabled && (
+          <div className="banner banner-warn">
+            <span className="grow">Ekstensi ini nonaktif — semua aksi di panel ini tidak jalan sampai diaktifkan.</span>
+            <button className="btn btn-small btn-accent" onClick={() => toggleExt(selected, true)}>
+              Aktifkan {EXT_META.find((m) => m.id === selected)?.label}
+            </button>
+          </div>
         )}
+        <fieldset className="ext-fieldset" disabled={!selectedEnabled}
+          aria-label={selectedEnabled ? undefined : 'Panel ekstensi nonaktif'}>
 
         {selected === 'prd' && (
           <div>
@@ -217,6 +247,7 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
               <span>Level:</span>
               {(['Nudge', 'Guarded', 'Strict'] as const).map((lvl) => (
                 <button key={lvl} className={`btn btn-small${state.settings.vibeLevel === lvl ? ' btn-accent' : ''}`}
+                  aria-pressed={state.settings.vibeLevel === lvl}
                   onClick={() => update((d) => { d.settings.vibeLevel = lvl; })}>{lvl}</button>
               ))}
               <button className="btn btn-small btn-accent" disabled={busy} onClick={() => void scanVibe()}><ScanSearch size={14} /> Scan proyek</button>
@@ -229,7 +260,10 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
                 <span className="mono">{f.rel}:{f.line}</span><span className="hint grow">{f.preview}</span>
               </div>
             ))}
-            {ext.vibe.findings && !ext.vibe.findings.length && <p className="hint">Tidak ada temuan. Bersih.</p>}
+            {!ext.vibe.scannedAt && <p className="hint">Belum dipindai — status kebersihan belum diketahui. Tekan Scan proyek.</p>}
+            {ext.vibe.scannedAt && ext.vibe.findings && !ext.vibe.findings.length && (
+              <p className="hint">Tidak ada temuan pada scan terakhir ({fmtTime(ext.vibe.scannedAt)}){bridge.isPreview() ? ' [simulasi]' : ''} — bersih menurut pola yang dipindai.</p>
+            )}
           </div>
         )}
 
@@ -256,13 +290,13 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
             <div className="design-canvas">
               {blocks.map((b, i) => (
                 <div key={b.id} className="design-block" style={{ background: b.color, width: `${b.width}%` }}>
-                  <input value={b.text} onChange={(e) => setBlocks(blocks.map((x) => x.id === b.id ? { ...x, text: e.target.value } : x))} />
+                  <input aria-label="Teks blok desain" value={b.text} onChange={(e) => setBlocks(blocks.map((x) => x.id === b.id ? { ...x, text: e.target.value } : x))} />
                   <span className="row">
                     <input type="color" value={b.color} aria-label="Warna blok" onChange={(e) => setBlocks(blocks.map((x) => x.id === b.id ? { ...x, color: e.target.value } : x))} />
                     <input type="range" min={30} max={100} value={b.width} aria-label="Lebar blok" onChange={(e) => setBlocks(blocks.map((x) => x.id === b.id ? { ...x, width: Number(e.target.value) } : x))} />
-                    <button className="icon-btn" title="Geser naik" disabled={i === 0} onClick={() => { const n = [...blocks]; [n[i - 1], n[i]] = [n[i], n[i - 1]]; setBlocks(n); }}><ArrowUp size={13} /></button>
-                    <button className="icon-btn" title="Geser turun" disabled={i === blocks.length - 1} onClick={() => { const n = [...blocks]; [n[i + 1], n[i]] = [n[i], n[i + 1]]; setBlocks(n); }}><ArrowDown size={13} /></button>
-                    <button className="icon-btn" title="Hapus blok" onClick={() => setBlocks(blocks.filter((x) => x.id !== b.id))}><Trash2 size={13} /></button>
+                    <button className="icon-btn" title="Geser naik" aria-label="Geser blok naik" disabled={i === 0} onClick={() => { const n = [...blocks]; [n[i - 1], n[i]] = [n[i], n[i - 1]]; setBlocks(n); }}><ArrowUp size={13} /></button>
+                    <button className="icon-btn" title="Geser turun" aria-label="Geser blok turun" disabled={i === blocks.length - 1} onClick={() => { const n = [...blocks]; [n[i + 1], n[i]] = [n[i], n[i + 1]]; setBlocks(n); }}><ArrowDown size={13} /></button>
+                    <button className="icon-btn" title="Hapus blok" aria-label="Hapus blok desain" onClick={() => setBlocks(blocks.filter((x) => x.id !== b.id))}><Trash2 size={13} /></button>
                   </span>
                 </div>
               ))}
@@ -274,7 +308,7 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
         {selected === 'rewrite' && (
           <div>
             <div className="row">
-              <input className="grow mono" placeholder="Path folder referensi (read-only)" value={ext.rewrite.refPath ?? ''}
+              <input className="grow mono" aria-label="Path folder referensi" placeholder="Path folder referensi (read-only)" value={ext.rewrite.refPath ?? ''}
                 onChange={(e) => patchExt((x) => { x.rewrite.refPath = e.target.value; })} />
               <button className="btn btn-small" onClick={async () => {
                 const p = await bridge.pickFolder();
@@ -327,6 +361,7 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
             </div>
           </div>
         )}
+        </fieldset>
       </section>
     </div>
   );

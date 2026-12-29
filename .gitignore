@@ -1,3 +1,5 @@
 frontend/node_modules/
 build/bin/
 *.exe
+# frontend/dist SENGAJA ter-commit (jangan di-gitignore): hasil build
+# frontend ikut repo agar clone bisa langsung membangun aplikasi.

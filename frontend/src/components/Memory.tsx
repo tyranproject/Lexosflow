@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react';
-import { Plus, Pin, PinOff, Pencil, Trash2, Ban, CheckCircle2, Merge } from 'lucide-react';
+import { Plus, Pin, PinOff, Pencil, Trash2, Ban, CheckCircle2, Merge, Undo2 } from 'lucide-react';
 import { useApp } from '../ctx';
 import { uid, now, memoryScore, keywords, ageLabel, type Memory as Mem } from '../state';
-import { Badge, Empty, Field } from './ui';
+import { Badge, Empty, Field, Modal } from './ui';
 
 const KINDS = ['Project Learning', 'Keputusan', 'Pola/Konvensi', 'Ide Ditolak', 'Hasil Task'];
 
@@ -12,6 +12,10 @@ export default function Memory() {
   const [query, setQuery] = useState('');
   const [newContent, setNewContent] = useState('');
   const [newKind, setNewKind] = useState('Project Learning');
+  const [consolidatePreview, setConsolidatePreview] = useState<{
+    groups: { keep: Mem; remove: Mem[] }[]; promote: Mem[];
+  } | null>(null);
+  const [consolidateUndo, setConsolidateUndo] = useState<Mem[] | null>(null);
 
   const stats = useMemo(() => {
     if (!per) return null;
@@ -40,30 +44,61 @@ export default function Memory() {
     addActivity(`Memory baru (${newKind}): ${newContent.trim().slice(0, 60)}`);
     setNewContent('');
   };
-  const consolidate = async () => {
+  const consolidate = () => {
     const mems = per.memories;
-    const seen = new Map<string, Mem>();
-    const dupIds: string[] = [];
+    const byKey = new Map<string, Mem[]>();
     for (const m of mems) {
       const key = keywords(m.content).sort().join(' ');
-      const existing = seen.get(key);
-      if (existing && key) {
-        // duplikat persis/mirip kata: pertahankan yang lebih banyak dipakai
-        if (m.uses > existing.uses) { dupIds.push(existing.id); seen.set(key, m); }
-        else dupIds.push(m.id);
-      } else seen.set(key, m);
+      if (!key) continue;
+      byKey.set(key, [...(byKey.get(key) ?? []), m]);
     }
-    const toPromote = mems.filter((m) => m.pinned && !m.promoted && !dupIds.includes(m.id));
-    if (!dupIds.length && !toPromote.length) { notify('Konsolidasi: tidak ada duplikat dan tidak ada pinned yang belum jadi house rules.'); return; }
-    if (!(await approve('Konsolidasi memory?',
-      `${dupIds.length} duplikat (persis/mirip kata) akan digabung (dihapus, yang paling sering dipakai dipertahankan).\n${toPromote.length} memory pinned dipromosikan jadi house rules.`))) return;
+    const groups: { keep: Mem; remove: Mem[] }[] = [];
+    for (const group of byKey.values()) {
+      if (group.length < 2) continue;
+      // Pertahankan yang paling sering dipakai; metadata sisanya digabung ke dia.
+      const sorted = [...group].sort((a, b) => b.uses - a.uses);
+      groups.push({ keep: sorted[0], remove: sorted.slice(1) });
+    }
+    const removedIds = new Set(groups.flatMap((g) => g.remove.map((m) => m.id)));
+    const promote = mems.filter((m) => m.pinned && !m.promoted && !removedIds.has(m.id));
+    if (!groups.length && !promote.length) {
+      notify('Konsolidasi: tidak ada duplikat dan tidak ada pinned yang belum jadi house rules.');
+      return;
+    }
+    setConsolidatePreview({ groups, promote });
+  };
+  const confirmConsolidate = () => {
+    if (!consolidatePreview) return;
+    const { groups, promote } = consolidatePreview;
+    const backup = structuredClone(per.memories) as Mem[];
+    const removedCount = groups.reduce((n, g) => n + g.remove.length, 0);
     update((d) => {
       const pp = d.perProject[project.id];
-      pp.memories = pp.memories.filter((m) => !dupIds.includes(m.id));
+      for (const g of groups) {
+        const keep = pp.memories.find((m) => m.id === g.keep.id);
+        if (!keep) continue;
+        // Gabung metadata agar pinned/promoted/uses tidak hilang.
+        keep.pinned = keep.pinned || g.remove.some((m) => m.pinned);
+        keep.promoted = keep.promoted || g.remove.some((m) => m.promoted);
+        keep.disabled = keep.disabled && g.remove.every((m) => m.disabled);
+        keep.uses = keep.uses + g.remove.reduce((n, m) => n + m.uses, 0);
+        keep.lastUsedAt = Math.max(keep.lastUsedAt, ...g.remove.map((m) => m.lastUsedAt));
+        keep.createdAt = Math.min(keep.createdAt, ...g.remove.map((m) => m.createdAt));
+      }
+      const removedIds = new Set(groups.flatMap((g) => g.remove.map((m) => m.id)));
+      pp.memories = pp.memories.filter((m) => !removedIds.has(m.id));
       for (const m of pp.memories) if (m.pinned) m.promoted = true;
     });
-    addActivity(`Konsolidasi memory: ${dupIds.length} duplikat digabung, ${toPromote.length} dipromosikan.`);
-    notify('Konsolidasi selesai.');
+    setConsolidateUndo(backup);
+    setConsolidatePreview(null);
+    addActivity(`Konsolidasi memory: ${removedCount} duplikat digabung, ${promote.length} dipromosikan.`);
+    notify('Konsolidasi selesai. Tombol Urungkan konsolidasi tersedia bila ingin kembali.');
+  };
+  const undoConsolidate = () => {
+    if (!consolidateUndo) return;
+    update((d) => { d.perProject[project.id].memories = structuredClone(consolidateUndo) as Mem[]; });
+    setConsolidateUndo(null);
+    notify('Konsolidasi diurungkan; memory asli dipulihkan.');
   };
 
   const filtered = per.memories.filter((m) =>
@@ -76,16 +111,19 @@ export default function Memory() {
         <strong>Memory — {project.name}</strong>
         <span className="hint">{stats.total} memory · {stats.pinned} pinned · {stats.promoted} house rules · {stats.disabled} nonaktif · total dipakai {stats.uses}×</span>
         <span className="spacer" />
-        <button className="btn btn-small" onClick={() => void consolidate()}><Merge size={14} /> Consolidate</button>
+        <button className="btn btn-small" onClick={consolidate}><Merge size={14} /> Consolidate</button>
+        {consolidateUndo && (
+          <button className="btn btn-small" onClick={undoConsolidate}><Undo2 size={14} /> Urungkan konsolidasi</button>
+        )}
       </div>
 
       <section className="panel">
         <h4>Tambah Project Learning / memory</h4>
         <div className="row">
-          <select value={newKind} onChange={(e) => setNewKind(e.target.value)}>
+          <select aria-label="Jenis memory baru" value={newKind} onChange={(e) => setNewKind(e.target.value)}>
             {KINDS.map((k) => <option key={k}>{k}</option>)}
           </select>
-          <input className="grow" placeholder="Isi memory, mis. 'Semua form divalidasi di server'" value={newContent}
+          <input className="grow" aria-label="Isi memory baru" placeholder="Isi memory, mis. 'Semua form divalidasi di server'" value={newContent}
             onChange={(e) => setNewContent(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && add()} />
           <button className="btn btn-accent btn-small" onClick={add}><Plus size={14} /> Tambah</button>
         </div>
@@ -93,8 +131,8 @@ export default function Memory() {
       </section>
 
       <div className="toolbar">
-        <input className="inline-input grow" placeholder="Cari memory…" value={query} onChange={(e) => setQuery(e.target.value)} />
-        <select value={kindFilter} onChange={(e) => setKindFilter(e.target.value)}>
+        <input className="inline-input grow" aria-label="Cari memory" placeholder="Cari memory…" value={query} onChange={(e) => setQuery(e.target.value)} />
+        <select aria-label="Filter jenis memory" value={kindFilter} onChange={(e) => setKindFilter(e.target.value)}>
           <option value="semua">Semua jenis</option>
           {KINDS.map((k) => <option key={k}>{k}</option>)}
         </select>
@@ -129,6 +167,33 @@ export default function Memory() {
         </article>
       ))}
       {!filtered.length && <Empty title="Tidak ada memory cocok" />}
+      {consolidatePreview && (
+        <Modal title="Preview konsolidasi memory" onClose={() => setConsolidatePreview(null)} wide>
+          <p>
+            Periksa dulu sebelum diterapkan. Salinan memory saat ini disimpan untuk Urungkan.
+            Metadata duplikat (pinned/promoted/jumlah pakai) digabung ke memory yang dipertahankan.
+          </p>
+          <h4>Duplikat yang digabung ({consolidatePreview.groups.reduce((n, g) => n + g.remove.length, 0)} dihapus)</h4>
+          {consolidatePreview.groups.map((g) => (
+            <div key={g.keep.id} className="memory-card">
+              <p><Badge tone="ok">dipertahankan</Badge> [{g.keep.kind}] {g.keep.content}
+                <span className="hint"> · dipakai {g.keep.uses}×{g.keep.pinned ? ' · pinned' : ''}{g.keep.promoted ? ' · house rule' : ''}</span></p>
+              {g.remove.map((m) => (
+                <p key={m.id}><Badge tone="danger">dihapus</Badge> [{m.kind}] {m.content}
+                  <span className="hint"> · dipakai {m.uses}×{m.pinned ? ' · pinned' : ''}{m.promoted ? ' · house rule' : ''}</span></p>
+              ))}
+            </div>
+          ))}
+          {!consolidatePreview.groups.length && <p className="hint">Tidak ada duplikat.</p>}
+          <h4>Dipromosikan jadi house rules ({consolidatePreview.promote.length})</h4>
+          {consolidatePreview.promote.map((m) => <p key={m.id}>[{m.kind}] {m.content}</p>)}
+          {!consolidatePreview.promote.length && <p className="hint">Tidak ada promosi baru.</p>}
+          <div className="row-end">
+            <button className="btn" onClick={() => setConsolidatePreview(null)}>Batal</button>
+            <button className="btn btn-accent" onClick={confirmConsolidate}>Konsolidasi sekarang</button>
+          </div>
+        </Modal>
+      )}
       <Field label="Catatan skor">
         <p className="hint">Skor = kecocokan kata kunci + pin/promosi + frekuensi pakai − decay umur (pinned tidak memudar). Memory relevan otomatis dipakai dan ditandai di jawaban Chat.</p>
       </Field>

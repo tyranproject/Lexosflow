@@ -37,10 +37,23 @@ const (
 	secretMessage = "Kemungkinan secret tertulis langsung di kode; pindahkan ke penyimpanan secret/environment."
 )
 
+// MaxInputBytes adalah batas input Analyze (1 MB, sama dengan batas baca
+// file editor). Binding AnalyzeCode menolak input lebih besar; Analyze
+// sendiri memotong input pada batas ini sebagai pertahanan berlapis.
+const MaxInputBytes = 1 << 20
+
+// MaxFindings membatasi jumlah temuan agar file patologis tidak menghasilkan
+// payload raksasa ke frontend.
+const MaxFindings = 1000
+
 func strptr(s string) *string { return &s }
 
 // Analyze memeriksa content baris demi baris dan mengembalikan temuan urut baris.
+// Input dipotong pada MaxInputBytes dan temuan dibatasi MaxFindings.
 func Analyze(content string) []Finding {
+	if len(content) > MaxInputBytes {
+		content = content[:MaxInputBytes]
+	}
 	findings := []Finding{}
 	lines := strings.Split(content, "\n")
 
@@ -106,6 +119,9 @@ func Analyze(content string) []Finding {
 					fmt.Sprintf("Fungsi %d baris (maks %d); pertimbangkan memecahnya.", length, maxFuncLines), nil})
 			}
 		}
+	}
+	if len(findings) > MaxFindings {
+		findings = findings[:MaxFindings]
 	}
 	// Urutkan stabil berdasarkan baris (temuan fungsi panjang menyusul).
 	for i := 1; i < len(findings); i++ {

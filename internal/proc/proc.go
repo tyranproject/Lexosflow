@@ -2,12 +2,24 @@
 // per baris lewat callback event (app.go meneruskannya ke Wails EventsEmit).
 //
 // RunHarness: template perintah CLI, mis. `claude -p {prompt}`.
-//   - {promptFile}: diganti path file sementara (0600) berisi prompt — cara
-//     paling aman untuk prompt panjang/multibaris, mis. `opencode run --file {promptFile}`.
-//   - {prompt}: diganti prompt yang di-quote untuk shell (POSIX single-quote;
-//     Windows double-quote dengan escape). Prompt sangat panjang bisa kena
-//     batas panjang command line OS; utamakan {promptFile} bila CLI mendukung.
-//   - Tanpa placeholder: prompt dikirim lewat stdin proses.
+//   - Tanpa placeholder: prompt dikirim lewat stdin proses — jalur default
+//     yang paling aman, tidak ada quoting sama sekali.
+//   - {promptFile}: diganti path file sementara (0600) berisi prompt —
+//     aman untuk prompt panjang/multibaris, mis. `opencode run --file
+//     {promptFile}`. File sementara DIHAPUS setelah proses selesai.
+//   - {prompt}: diganti prompt yang di-quote aman untuk shell tujuan:
+//     PowerShell memakai single-quote dengan penggandaan ' (di dalam
+//     single-quote PowerShell, $(...), backtick, dan " tidak dievaluasi);
+//     cmd memakai double-quote dengan % dan " dikeluarkan dari kutip dan
+//     di-escape caret (di dalam double-quote cmd, %VAR% tetap mengembang);
+//     bash/sh/WSL memakai single-quote POSIX. Prompt sangat panjang bisa
+//     kena batas panjang command line OS; utamakan stdin/{promptFile}.
+//
+// Setiap proses punya timeout ProcessTimeout (30 menit): proses yang
+// melewatinya dihentikan pohonnya dan diberi baris penanda di stderr.
+// Output baris sangat panjang dialirkan per potongan (maks
+// maxEmitChunk byte per event) memakai bufio.Reader, jadi tidak memblokir
+// proses anak seperti bufio.Scanner berbatas 1 MB.
 package proc
 
 import (
@@ -21,6 +33,19 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
+)
+
+// ProcessTimeout adalah batas umur satu proses shell/harness. 30 menit
+// dipilih: cukup untuk build/test/agent CLI yang lama, tetapi proses yang
+// macet permanen tidak hidup selamanya. Pengguna tetap bisa menghentikan
+// lebih awal lewat KillProcess.
+const ProcessTimeout = 30 * time.Minute
+
+const (
+	maxEmitChunk   = 256 << 10 // maks byte per event output
+	maxPromptBytes = 2 << 20   // maks prompt harness (2 MB)
+	maxCommandLen  = 512 << 10 // maks panjang perintah shell
 )
 
 // Event adalah payload JSON yang dikirim ke frontend.
@@ -33,11 +58,20 @@ type Event struct {
 // EmitFunc menerima nama event Wails dan payload JSON string.
 type EmitFunc func(eventName, payloadJSON string)
 
+// procEntry adalah satu proses terdaftar. started/killRequested dilindungi
+// Manager.mu untuk menutup race Kill yang datang sebelum cmd.Start selesai.
+type procEntry struct {
+	cmd           *exec.Cmd
+	started       bool
+	killRequested bool
+}
+
 // Manager adalah registry proses berjalan berdasarkan id dari frontend.
 type Manager struct {
-	mu    sync.Mutex
-	procs map[string]*exec.Cmd
-	emit  EmitFunc
+	mu      sync.Mutex
+	procs   map[string]*procEntry
+	emit    EmitFunc
+	timeout time.Duration // dapat diperkecil di test
 }
 
 // NewManager membuat Manager; emit boleh nil (output dibuang).
@@ -45,7 +79,7 @@ func NewManager(emit EmitFunc) *Manager {
 	if emit == nil {
 		emit = func(string, string) {}
 	}
-	return &Manager{procs: map[string]*exec.Cmd{}, emit: emit}
+	return &Manager{procs: map[string]*procEntry{}, emit: emit, timeout: ProcessTimeout}
 }
 
 // Shell adalah satu pilihan shell untuk UI.
@@ -79,20 +113,29 @@ func lookPathAny(names ...string) string {
 	return ""
 }
 
+// defaultShell adalah shell yang dipakai bila pemanggil tidak memilih:
+// PowerShell di Windows, bash (atau sh) di OS lain.
+func defaultShell() string {
+	if runtime.GOOS == "windows" {
+		return "powershell"
+	}
+	if lookPathAny("bash") != "" {
+		return "bash"
+	}
+	return "sh"
+}
+
 // shellCommand membangun argv untuk menjalankan command di shell terpilih.
 // shell kosong = default OS (powershell di Windows, bash/sh di lain).
 func shellCommand(shell, command string) (string, []string, error) {
 	if strings.TrimSpace(command) == "" {
 		return "", nil, errors.New("perintah kosong")
 	}
+	if len(command) > maxCommandLen {
+		return "", nil, fmt.Errorf("perintah terlalu panjang: %d byte (maks %d)", len(command), maxCommandLen)
+	}
 	if shell == "" {
-		if runtime.GOOS == "windows" {
-			shell = "powershell"
-		} else if lookPathAny("bash") != "" {
-			shell = "bash"
-		} else {
-			shell = "sh"
-		}
+		shell = defaultShell()
 	}
 	switch shell {
 	case "powershell":
@@ -133,12 +176,17 @@ func shellCommand(shell, command string) (string, []string, error) {
 // Start menjalankan command di shell; output mengalir ke event
 // "<eventPrefix>:<id>" dan diakhiri event exit.
 func (m *Manager) Start(id, cwd, shell, command, eventPrefix string) error {
-	return m.start(id, cwd, shell, command, eventPrefix, "")
+	return m.start(id, cwd, shell, command, eventPrefix, "", nil)
 }
 
-// start adalah inti Start/RunHarness; stdinData dikirim ke stdin bila non-kosong.
-func (m *Manager) start(id, cwd, shell, command, eventPrefix, stdinData string) error {
+// start adalah inti Start/RunHarness; stdinData dikirim ke stdin bila
+// non-kosong, cleanup (bila ada) dipanggil setelah proses selesai/gagal
+// mulai (mis. menghapus file prompt sementara).
+func (m *Manager) start(id, cwd, shell, command, eventPrefix, stdinData string, cleanup func()) error {
 	if strings.TrimSpace(id) == "" {
+		if cleanup != nil {
+			cleanup()
+		}
 		return errors.New("id proses kosong")
 	}
 	if eventPrefix == "" {
@@ -146,10 +194,16 @@ func (m *Manager) start(id, cwd, shell, command, eventPrefix, stdinData string) 
 	}
 	exe, args, err := shellCommand(shell, command)
 	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
 		return err
 	}
 	if cwd != "" {
 		if info, err := os.Stat(cwd); err != nil || !info.IsDir() {
+			if cleanup != nil {
+				cleanup()
+			}
 			return fmt.Errorf("folder kerja tidak ditemukan: %s", cwd)
 		}
 	}
@@ -159,46 +213,79 @@ func (m *Manager) start(id, cwd, shell, command, eventPrefix, stdinData string) 
 	setProcGroup(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
 		return err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
 		return err
 	}
 	var stdin io.WriteCloser
 	if stdinData != "" {
 		stdin, err = cmd.StdinPipe()
 		if err != nil {
+			if cleanup != nil {
+				cleanup()
+			}
 			return err
 		}
 	}
+	entry := &procEntry{cmd: cmd}
 	m.mu.Lock()
 	if _, exists := m.procs[id]; exists {
 		m.mu.Unlock()
+		if cleanup != nil {
+			cleanup()
+		}
 		return fmt.Errorf("proses %q sudah berjalan", id)
 	}
-	m.procs[id] = cmd
+	m.procs[id] = entry
 	m.mu.Unlock()
 
 	if err := cmd.Start(); err != nil {
 		m.remove(id)
+		if cleanup != nil {
+			cleanup()
+		}
 		return fmt.Errorf("menjalankan proses: %w", err)
+	}
+	// Tutup race Kill vs Start: Kill yang datang sebelum titik ini hanya
+	// menandai killRequested (cmd.Process belum ada); sekarang proses
+	// benar-benar jalan, jadi permintaan itu dieksekusi di sini.
+	m.mu.Lock()
+	entry.started = true
+	killNow := entry.killRequested
+	m.mu.Unlock()
+	if killNow {
+		_ = killTree(cmd)
 	}
 	if stdin != nil {
 		go func() {
-			io.WriteString(stdin, stdinData)
-			stdin.Close()
+			_, _ = io.WriteString(stdin, stdinData)
+			_ = stdin.Close()
 		}()
 	}
 	eventName := eventPrefix + ":" + id
+	timeout := m.timeout
+	if timeout <= 0 {
+		timeout = ProcessTimeout
+	}
+	timer := time.AfterFunc(timeout, func() {
+		m.emitEvent(eventName, Event{Type: "stderr",
+			Data: fmt.Sprintf("[Lexosflow] Proses dihentikan karena timeout %s.", timeout)})
+		_ = m.Kill(id)
+	})
 	var wg sync.WaitGroup
 	stream := func(r io.Reader, typ string) {
 		defer wg.Done()
-		sc := bufio.NewScanner(r)
-		sc.Buffer(make([]byte, 64<<10), 1<<20)
-		for sc.Scan() {
-			m.emitEvent(eventName, Event{Type: typ, Data: sc.Text()})
-		}
+		streamOutput(r, func(chunk string) {
+			m.emitEvent(eventName, Event{Type: typ, Data: chunk})
+		})
 	}
 	wg.Add(2)
 	go stream(stdout, "stdout")
@@ -206,6 +293,7 @@ func (m *Manager) start(id, cwd, shell, command, eventPrefix, stdinData string) 
 	go func() {
 		wg.Wait()
 		err := cmd.Wait()
+		timer.Stop()
 		exit := 0
 		if err != nil {
 			var ee *exec.ExitError
@@ -216,9 +304,50 @@ func (m *Manager) start(id, cwd, shell, command, eventPrefix, stdinData string) 
 			}
 		}
 		m.remove(id)
+		if cleanup != nil {
+			cleanup()
+		}
 		m.emitEvent(eventName, Event{Type: "exit", Exit: &exit})
 	}()
 	return nil
+}
+
+// streamOutput mengalirkan output per baris; baris yang lebih panjang dari
+// maxEmitChunk dipecah menjadi beberapa event agar proses anak tidak
+// pernah terblokir menunggu pembaca.
+func streamOutput(r io.Reader, emit func(string)) {
+	br := bufio.NewReaderSize(r, 64<<10)
+	var pending []byte
+	flush := func() {
+		if len(pending) > 0 {
+			emit(string(pending))
+			pending = pending[:0]
+		}
+	}
+	for {
+		chunk, err := br.ReadSlice('\n')
+		// ReadSlice mengembalikan ErrBufferFull untuk baris sangat panjang;
+		// chunk tetap valid dan harus dikonsumsi.
+		if len(chunk) > 0 {
+			pending = append(pending, chunk...)
+			for len(pending) >= maxEmitChunk {
+				emit(string(pending[:maxEmitChunk]))
+				pending = append([]byte{}, pending[maxEmitChunk:]...)
+			}
+			if len(pending) > 0 && pending[len(pending)-1] == '\n' {
+				line := strings.TrimRight(string(pending), "\r\n")
+				pending = pending[:0]
+				emit(line)
+			}
+		}
+		if err != nil {
+			if errors.Is(err, bufio.ErrBufferFull) {
+				continue
+			}
+			flush() // sisa tanpa newline akhir (termasuk saat EOF)
+			return
+		}
+	}
 }
 
 func (m *Manager) emitEvent(name string, ev Event) {
@@ -235,14 +364,23 @@ func (m *Manager) remove(id string) {
 }
 
 // Kill menghentikan proses id beserta pohon anaknya sebatas stdlib
-// (Windows: taskkill /T /F; Unix: sinyal ke process group).
+// (Windows: taskkill /T /F; Unix: sinyal ke process group). Aman dipanggil
+// sesaat setelah Start: bila proses belum sempat jalan, permintaan kill
+// dicatat dan dieksekusi begitu Start selesai.
 func (m *Manager) Kill(id string) error {
 	m.mu.Lock()
-	cmd, ok := m.procs[id]
-	m.mu.Unlock()
-	if !ok || cmd == nil || cmd.Process == nil {
+	entry, ok := m.procs[id]
+	if !ok || entry == nil {
+		m.mu.Unlock()
 		return fmt.Errorf("proses %q tidak berjalan", id)
 	}
+	if !entry.started {
+		entry.killRequested = true
+		m.mu.Unlock()
+		return nil
+	}
+	cmd := entry.cmd
+	m.mu.Unlock()
 	return killTree(cmd)
 }
 
@@ -270,42 +408,115 @@ func (m *Manager) Running() []string {
 	return ids
 }
 
-// quoteArg meng-quote satu argumen untuk shell platform ini.
-func quoteArg(s string) string {
-	if runtime.GOOS == "windows" {
-		return `"` + strings.ReplaceAll(strings.ReplaceAll(s, `\`, `\\`), `"`, `\"`) + `"`
-	}
+// quotePowerShell meng-quote argumen untuk PowerShell dengan single-quote.
+// Di dalam single-quote PowerShell tidak ada interpolasi: $(...), backtick,
+// $, dan " semuanya literal; satu-satunya escape adalah ” untuk ' itu
+// sendiri. Ini menutup injeksi perintah lewat prompt.
+func quotePowerShell(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// quotePOSIX meng-quote argumen untuk bash/sh dengan single-quote POSIX.
+func quotePOSIX(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// quoteCmd meng-quote argumen untuk cmd.exe.
+//   - Isi dibungkus double-quote sehingga & | < > ^ dan spasi literal.
+//   - % dikeluarkan dari kutip dan di-escape caret ("^%") karena cmd tetap
+//     mengembang %VAR% di dalam double-quote.
+//   - " dikeluarkan dari kutip dan di-escape caret ("^"") agar tidak
+//     menutup kutip lebih awal.
+//   - Backslash di akhir digandakan agar parser argumen program tujuan
+//     (konvensi C runtime) tidak membaca \" sebagai kutip ter-escape.
+//   - Newline tidak bisa dibawa cmd dalam satu argumen; diganti spasi
+//     (untuk prompt multibaris gunakan stdin/{promptFile}).
+func quoteCmd(s string) string {
+	s = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ").Replace(s)
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '%':
+			b.WriteString(`"^%"`)
+		case '"':
+			b.WriteString(`"^""`)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	// Gandakan backslash penutup sebelum kutip akhir.
+	trailing := 0
+	for i := len(s) - 1; i >= 0 && s[i] == '\\'; i-- {
+		trailing++
+	}
+	b.WriteString(strings.Repeat(`\`, trailing))
+	b.WriteByte('"')
+	return b.String()
+}
+
+// quoteForShell meng-quote satu argumen untuk shell tujuan.
+func quoteForShell(shell, s string) string {
+	switch shell {
+	case "powershell":
+		return quotePowerShell(s)
+	case "cmd":
+		return quoteCmd(s)
+	default: // bash, sh, wsl
+		return quotePOSIX(s)
+	}
+}
+
+// quoteArg meng-quote satu argumen untuk shell default platform ini.
+func quoteArg(s string) string {
+	return quoteForShell(defaultShell(), s)
+}
+
 // RunHarness menjalankan template CLI harness; lihat dokumentasi paket.
+// Shell yang dipakai adalah shell default OS, dan quoting {prompt} /
+// {promptFile} mengikuti shell itu (PowerShell di Windows).
 func (m *Manager) RunHarness(id, template, prompt, cwd string) error {
 	if strings.TrimSpace(template) == "" {
 		return errors.New("template harness kosong")
 	}
+	if len(prompt) > maxPromptBytes {
+		return fmt.Errorf("prompt harness terlalu besar: %d byte (maks %d); gunakan {promptFile} atau persingkat prompt", len(prompt), maxPromptBytes)
+	}
+	shell := defaultShell()
 	command := template
 	stdinData := ""
-	if strings.Contains(command, "{promptFile}") || strings.Contains(command, "{prompt}") {
-		// Prompt selalu ditulis ke file sementara 0600; {promptFile} memakai
-		// path-nya. File dibersihkan setelah proses selesai lewat pembungkus
-		// shell sederhana tidak aman lintas shell, jadi file dibiarkan di
-		// folder temp OS (dibersihkan OS) — isinya prompt pengguna sendiri.
+	var cleanup func()
+	if strings.Contains(command, "{promptFile}") {
+		// Prompt ditulis ke file sementara 0600; file dihapus setelah
+		// proses selesai (cleanup di start), bukan ditinggal di %TEMP%.
 		f, err := os.CreateTemp("", "lexosflow-prompt-*.txt")
 		if err != nil {
 			return err
 		}
+		name := f.Name()
+		cleanup = func() { _ = os.Remove(name) }
 		if _, err := f.WriteString(prompt); err != nil {
 			f.Close()
+			cleanup()
 			return err
 		}
-		f.Close()
-		_ = os.Chmod(f.Name(), 0o600)
-		command = strings.ReplaceAll(command, "{promptFile}", quoteArg(f.Name()))
-		command = strings.ReplaceAll(command, "{prompt}", quoteArg(prompt))
-	} else {
+		if err := f.Close(); err != nil {
+			cleanup()
+			return err
+		}
+		if err := os.Chmod(name, 0o600); err != nil {
+			cleanup()
+			return err
+		}
+		command = strings.ReplaceAll(command, "{promptFile}", quoteForShell(shell, name))
+	}
+	if strings.Contains(command, "{prompt}") {
+		command = strings.ReplaceAll(command, "{prompt}", quoteForShell(shell, prompt))
+	} else if cleanup == nil {
+		// Tanpa placeholder sama sekali: prompt lewat stdin (paling aman).
 		stdinData = prompt
 	}
-	return m.start(id, cwd, "", command, "harness", stdinData)
+	return m.start(id, cwd, shell, command, "harness", stdinData, cleanup)
 }
 
 // CLIResult adalah hasil DetectCLI.

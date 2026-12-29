@@ -19,12 +19,16 @@ kamu percaya sumber file-nya.
 
 ## Versi installer (Windows)
 
-Selain portable, ada `Lexosflow-Setup-2.0.4.exe` — installer per-user
+Selain portable, ada `Lexosflow-Setup-2.1.0.exe` — installer per-user
 **tanpa hak administrator** yang memasang Lexosflow ke
 `%LOCALAPPDATA%\Programs\Lexosflow`, membuat shortcut Desktop dan Start
 Menu, dan mendaftarkan entri uninstall di *Settings → Installed apps*.
-Klik dua kali installer-nya dan ikuti halamannya; folder tujuan boleh
-diganti. Installer ini juga belum ditandatangani digital, jadi SmartScreen
+Klik dua kali installer-nya dan ikuti halamannya (termasuk halaman
+lisensi Apache-2.0); folder tujuan boleh diganti. Publisher terdaftar
+sebagai Argih (tyranproject). Bila versi yang sudah terpasang lebih baru
+daripada installer yang dijalankan, installer memperingatkan dulu sebelum
+menurunkan versi (downgrade) — pemasangan senyap `/S` dalam keadaan itu
+dibatalkan. Installer ini juga belum ditandatangani digital, jadi SmartScreen
 mungkin menampilkan peringatan yang sama: **More info → Run anyway** bila
 kamu percaya sumber file-nya.
 
@@ -45,7 +49,7 @@ Soal data — ini yang terpenting:
 - Installer memeriksa keberadaan Microsoft Edge WebView2 Runtime; bila
   belum ada, ia memberi tahu dan menawarkan membuka halaman unduh resmi
   Microsoft — ia tidak mengunduh apa pun secara diam-diam.
-- Instalasi senyap juga bisa: `Lexosflow-Setup-2.0.4.exe /S`.
+- Instalasi senyap juga bisa: `Lexosflow-Setup-2.1.0.exe /S`.
 
 Membangun ulang installer dari kode sumber: pasang
 [NSIS](https://nsis.sourceforge.io/Download) (pastikan `makensis` ada di
@@ -55,7 +59,7 @@ PATH), pastikan `build\bin\Lexosflow.exe` sudah ada (lihat
 
 ```powershell
 makensis installer\Lexosflow.nsi
-# hasil: build\bin\Lexosflow-Setup-2.0.4.exe
+# hasil: build\bin\Lexosflow-Setup-2.1.0.exe
 ```
 
 ## Membangun dari kode sumber (Windows)
@@ -91,8 +95,9 @@ dikenal.
 
 ## Fitur per menu
 
-- **Top bar** — project switcher, tombol Files, pencarian global **Ctrl+P**
-  (file/task/pesan/memory), pilihan harness, Settings.
+- **Top bar** — project switcher, tombol Files, pencarian **Ctrl+P**
+  (file/task/pesan/memory proyek aktif), pilihan harness, ikon
+  matahari/bulan untuk tema terang/gelap (pilihan tersimpan), Settings.
 - **Projects** — tambah folder (Browse/ketik path/buat folder), switch, edit
   nama, hapus dari daftar (folder di disk tidak dihapus), proyek contoh
   nyata berlabel [Contoh]. State tiap proyek terpisah.
@@ -120,10 +125,16 @@ dikenal.
   canvas blok, Rewrite App (peta kemampuan folder referensi → draft task),
   Notion lokal (export Markdown, bukan sinkronisasi OAuth), Companion
   (status + pengingat approval, tanpa vision).
-- **Settings** — provider Base URL/Model/Autocomplete Model + Test
-  Connection asli, preset OpenAI/DeepSeek/Ollama, template harness CLI +
-  cek CLI, persetujuan, tema/kepadatan, MCP server lokal, cek update
-  manual, laporan feedback `.md`, export/import workspace, reset.
+- **Settings** — Nama Provider, Base URL, dan Model dengan tombol
+  **Refresh** yang mengambil daftar model dari provider (endpoint `/models`
+  OpenAI-compatible) menjadi pilihan dropdown; isian manual tetap bisa
+  diketik bila provider tidak mendukung daftar model. Tes koneksi asli,
+  preset OpenAI/DeepSeek/Ollama, template harness CLI + deteksi CLI,
+  persetujuan, tema terang/gelap + warna aksen + kepadatan, MCP server
+  lokal, panel **Update** dan panel **Laporan Bug & Saran** yang terpisah,
+  ekspor/impor workspace, reset. Diagnostik pada laporan bug (versi, OS,
+  nama provider, Base URL, model, jumlah proyek — tanpa secret) bisa
+  dimatikan lewat kotak centang sebelum laporan disusun.
 
 ## Keamanan
 
@@ -141,15 +152,20 @@ dikenal.
   aplikasi. Jangan meneruskan (tunnel) MCP ke internet tanpa memahami
   risikonya: token yang bocor berarti orang lain bisa menjalankan perintah.
 - Tanpa telemetry, tanpa CDN runtime; jaringan keluar hanya ke provider AI
-  pilihanmu dan URL update yang kamu isi sendiri (default nonaktif).
+  pilihanmu dan, saat kamu menekan **Periksa update** di Settings, ke
+  alamat pemeriksaan update resmi yang tertanam di backend (tidak
+  ditampilkan dan tidak bisa diganti dari aplikasi). Pemeriksaan bersifat
+  manual: Lexosflow tidak mengunduh atau memasang update secara otomatis;
+  bila ada versi baru, tombol **Buka halaman release resmi** membuka
+  halaman rilis di browser agar kamu mengunduhnya sendiri.
 - Data workspace: JSON atomik di folder data aplikasi
   (`%AppData%\Lexosflow` di Windows). Antarmuka repository disiapkan untuk
   migrasi SQLite kelak.
 
 ## Batas jujur
 
-- Editor adalah textarea + highlight sederhana, bukan Monaco; field
-  Autocomplete Model tersimpan tetapi belum dipakai editor.
+- Editor adalah textarea + highlight sederhana, bukan Monaco, dan belum
+  punya autocomplete.
 - Terminal adalah terminal perintah satu-satu, bukan PTY penuh (program
   interaktif/REPL tidak didukung).
 - Chat built-in belum punya tool executor: jawaban model berupa teks; task
@@ -157,8 +173,8 @@ dikenal.
   Task dengan perintah menjalankan perintah asli setelah persetujuan.
 - Notion masih export Markdown lokal; Companion tanpa vision/klik layar.
 - Memory memakai skor kata kunci + decay lokal, bukan embedding model.
-- Exe belum ditandatangani digital; cek update hanya memeriksa versi,
-  tidak mengunduh/memasang otomatis.
+- Exe dan installer belum ditandatangani digital; cek update hanya
+  memeriksa versi secara manual, tidak mengunduh/memasang otomatis.
 - Perilaku khusus Windows (DPAPI, PowerShell/CMD, taskkill) terverifikasi
   lewat cross-compile + test logika; uji akhir tetap di Windows-mu.
 
@@ -177,7 +193,23 @@ internal/mcp           MCP server localhost + token + audit
 frontend/src           React/TS: App, bridge, state, komponen per menu
 build/                 ikon aplikasi
 installer/             skrip NSIS installer per-user (Lexosflow.nsi)
+scripts/               bump-version.sh — satu perintah ganti versi di semua file
 ```
+
+## Mengganti versi (bump)
+
+Satu perintah mengganti versi di semua file yang memuatnya (`wails.json`,
+`frontend/package.json` + `package-lock.json`, `installer/Lexosflow.nsi`,
+`BUAT-INSTALLER-WINDOWS.bat`, README ini, `app.go`, `internal/mcp/mcp.go`,
+`frontend/src/bridge.ts`). Skrip berhenti tanpa mengubah apa pun bila ada
+pola versi yang tidak ditemukan:
+
+```bash
+./scripts/bump-version.sh 2.2.0   # Git Bash / WSL / Linux
+```
+
+Setelah bump, bangun ulang frontend (`frontend/dist` ter-commit di repo),
+exe, dan installer, lalu commit semuanya bersamaan.
 
 ## Pengujian
 

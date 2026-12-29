@@ -10,6 +10,10 @@ export function AppInfo() {
   return window['go']['main']['App']['AppInfo']();
 }
 
+export function CancelChat() {
+  return window['go']['main']['App']['CancelChat']();
+}
+
 export function ChatComplete(arg1) {
   return window['go']['main']['App']['ChatComplete'](arg1);
 }
@@ -66,6 +70,10 @@ export function ListDir(arg1, arg2) {
   return window['go']['main']['App']['ListDir'](arg1, arg2);
 }
 
+export function ListModels(arg1) {
+  return window['go']['main']['App']['ListModels'](arg1);
+}
+
 export function MCPAudit() {
   return window['go']['main']['App']['MCPAudit']();
 }
@@ -84,6 +92,10 @@ export function MCPStatus() {
 
 export function MCPStop() {
   return window['go']['main']['App']['MCPStop']();
+}
+
+export function OpenReleasePage() {
+  return window['go']['main']['App']['OpenReleasePage']();
 }
 
 export function PickFile() {

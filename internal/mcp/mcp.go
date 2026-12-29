@@ -4,6 +4,14 @@
 // developerMode aktif DAN disetujui pengguna di aplikasi (event
 // "mcp:approval" ke frontend, keputusan lewat MCPDecide, tunggu maks 120 dtk).
 // Semua panggilan tool dicatat di audit log (maks 200 entri).
+//
+// Keamanan (v2.1.0): blocklist bawaan (.env*, *.pem, *.key, id_rsa*) selalu
+// aktif di samping blocklist pengguna, termasuk menyaring hasil
+// search_code/list_files; detail approval write/edit/delete menyertakan
+// pratinjau isi/diff terbatas ±2.000 karakter agar persetujuan tidak buta;
+// percobaan auth gagal tidak membanjiri audit log utama (diringkas maks
+// satu entri per menit); save_memory memakai UpdateState (load-modify-save
+// di bawah lock store) agar tidak menimpa save frontend.
 package mcp
 
 import (
@@ -20,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -60,11 +69,18 @@ type AuditEntry struct {
 	OK     bool   `json:"ok"`
 }
 
+// Version adalah versi aplikasi yang dilaporkan di serverInfo MCP.
+const Version = "2.1.0"
+
 const (
 	maxAudit         = 200
 	approvalWait     = 120 * time.Second
 	maxBodyBytes     = 4 << 20
 	maxCommandOutput = 64 << 10
+	// approvalPreviewChars membatasi pratinjau isi pada detail approval.
+	approvalPreviewChars = 2000
+	// authAuditInterval membatasi entri audit percobaan auth gagal.
+	authAuditInterval = time.Minute
 )
 
 // Server adalah server MCP; satu instance per aplikasi.
@@ -83,10 +99,18 @@ type Server struct {
 	// LoadState mengembalikan state JSON tersimpan (untuk list_projects,
 	// list_tasks, search_memories, save_memory).
 	LoadState func() (string, error)
-	// SaveState menyimpan state JSON (untuk save_memory).
+	// SaveState menyimpan state JSON (cadangan save_memory bila
+	// UpdateState tidak dipasang).
 	SaveState func(string) error
+	// UpdateState menjalankan load-modify-save state di bawah lock store
+	// (jalur utama save_memory, mencegah lost-update terhadap frontend).
+	UpdateState func(fn func(current string) (string, error)) error
 
 	approvalTimeout time.Duration // dapat diperkecil di test
+
+	// Pembatas banjir audit auth gagal (dilindungi mu).
+	authFailPending int
+	authAuditLast   time.Time
 }
 
 // NewServer membuat Server kosong (belum berjalan).
@@ -214,6 +238,28 @@ func (s *Server) addAudit(tool, detail string, ok bool) {
 	s.mu.Unlock()
 }
 
+// addAuthAudit mencatat percobaan auth gagal tanpa membanjiri audit log
+// utama: entri pertama dicatat, berikutnya diringkas jadi satu entri per
+// authAuditInterval berisi jumlah percobaan sejak entri terakhir.
+func (s *Server) addAuthAudit(remoteAddr string) {
+	s.mu.Lock()
+	s.authFailPending++
+	now := time.Now()
+	if !s.authAuditLast.IsZero() && now.Sub(s.authAuditLast) < authAuditInterval {
+		s.mu.Unlock()
+		return
+	}
+	count := s.authFailPending
+	s.authFailPending = 0
+	s.authAuditLast = now
+	s.mu.Unlock()
+	if count > 1 {
+		s.addAudit("auth", fmt.Sprintf("%d percobaan token MCP salah/kosong (terakhir dari %s)", count, remoteAddr), false)
+	} else {
+		s.addAudit("auth", "token MCP salah/kosong dari "+remoteAddr, false)
+	}
+}
+
 // --- HTTP / JSON-RPC ---
 
 type rpcRequest struct {
@@ -255,7 +301,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	auth := r.Header.Get("Authorization")
 	got := strings.TrimPrefix(auth, "Bearer ")
 	if token == "" || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
-		s.addAudit("auth", "token MCP salah/kosong dari "+r.RemoteAddr, false)
+		s.addAuthAudit(r.RemoteAddr)
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -275,7 +321,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeRPC(w, req.ID, map[string]any{
 			"protocolVersion": "2024-11-05",
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "lexosflow", "version": "2.0.4"},
+			"serverInfo":      map[string]any{"name": "lexosflow", "version": Version},
 		}, nil)
 	case "notifications/initialized", "notifications/cancelled":
 		w.WriteHeader(http.StatusAccepted)
@@ -374,17 +420,25 @@ type stateView struct {
 	} `json:"perProject"`
 }
 
-func (s *Server) loadStateView() (*stateView, string) {
+// loadStateView membaca state untuk tools. Error baca state diteruskan
+// (tidak ditelan jadi view kosong) agar tool melaporkan kegagalan dengan
+// jujur; state yang memang belum ada menghasilkan view kosong tanpa error.
+func (s *Server) loadStateView() (*stateView, string, error) {
 	if s.LoadState == nil {
-		return &stateView{}, ""
+		return &stateView{}, "", nil
 	}
 	raw, err := s.LoadState()
-	if err != nil || raw == "" {
-		return &stateView{}, raw
+	if err != nil {
+		return nil, "", fmt.Errorf("membaca state tersimpan: %w", err)
+	}
+	if raw == "" {
+		return &stateView{}, "", nil
 	}
 	var view stateView
-	_ = json.Unmarshal([]byte(raw), &view)
-	return &view, raw
+	if err := json.Unmarshal([]byte(raw), &view); err != nil {
+		return nil, "", fmt.Errorf("state tersimpan tidak valid: %w", err)
+	}
+	return &view, raw, nil
 }
 
 func (s *Server) isAllowed(projectPath string) bool {
@@ -408,7 +462,10 @@ func (s *Server) resolveProject(args map[string]any) (string, error) {
 	path := argStr(args, "projectPath")
 	id := argStr(args, "projectId")
 	if path == "" && id != "" {
-		view, _ := s.loadStateView()
+		view, _, err := s.loadStateView()
+		if err != nil {
+			return "", err
+		}
 		for _, p := range view.Projects {
 			if p.ID == id {
 				path = p.Path
@@ -435,6 +492,48 @@ func (s *Server) resolveProject(args map[string]any) (string, error) {
 	return filepath.Clean(abs), nil
 }
 
+// defaultBlocklist adalah pola file sensitif yang selalu diblokir MCP,
+// apa pun blocklist pengguna: file environment dan kunci privat tidak
+// boleh dibaca/ditulis/dihapus lewat token MCP.
+var defaultBlocklist = []string{".env*", "*.pem", "*.key", "id_rsa*"}
+
+// blockedPath melaporkan pola blocklist yang cocok dengan path proyek
+// (relatif), atau "" bila aman. Pola bawaan dicocokkan per komponen path
+// (nama file/folder mana pun, case-insensitive); blocklist pengguna
+// dicocokkan sebagai substring seperti sebelumnya.
+func (s *Server) blockedPath(rel string) string {
+	if rel == "" {
+		return ""
+	}
+	slash := strings.ReplaceAll(rel, "\\", "/")
+	for _, comp := range strings.Split(slash, "/") {
+		lower := strings.ToLower(comp)
+		for _, pattern := range defaultBlocklist {
+			if ok, _ := path.Match(pattern, lower); ok {
+				return pattern
+			}
+		}
+	}
+	return s.blocked(rel)
+}
+
+// blockedCommand memeriksa perintah shell terhadap blocklist: substring
+// pengguna, plus penyebutan file sensitif bawaan (.env, .pem, .key,
+// id_rsa) agar `cat .env` tidak melewati blocklist path.
+func (s *Server) blockedCommand(command string) string {
+	if hit := s.blocked(command); hit != "" {
+		return hit
+	}
+	lower := strings.ToLower(command)
+	for _, needle := range []string{".env", ".pem", ".key", "id_rsa"} {
+		if strings.Contains(lower, needle) {
+			return needle
+		}
+	}
+	return ""
+}
+
+// blocked memeriksa substring blocklist pengguna pada text.
 func (s *Server) blocked(text string) string {
 	s.mu.Lock()
 	blocklist := s.cfg.Blocklist
@@ -483,15 +582,93 @@ func (s *Server) requestApproval(tool, detail string) error {
 }
 
 // callTool menjalankan satu tool dan mencatat audit. Mengembalikan teks hasil
-// dan penanda error (format MCP isError).
+// dan penanda error (format MCP isError). Detail audit sengaja pendek dan
+// tanpa isi file; pratinjau isi hanya ada di payload approval.
 func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 	detail := toolDetail(name, args)
-	text, err := s.execute(name, args, detail)
+	text, err := s.execute(name, args)
 	s.addAudit(name, detail, err == nil)
 	if err != nil {
 		return err.Error(), true
 	}
 	return text, false
+}
+
+// truncatePreview memotong teks pratinjau approval pada max karakter
+// (rune) dan menandai pemotongan beserta total aslinya, agar muatan tidak
+// bisa bersembunyi di balik potongan diam-diam.
+func truncatePreview(s string, max int) string {
+	runes := []rune(s)
+	if len(runes) <= max {
+		return s
+	}
+	return string(runes[:max]) + fmt.Sprintf("\n[... pratinjau terpotong: menampilkan %d dari %d karakter]", max, len(runes))
+}
+
+// approvalDetail membangun detail persetujuan yang memperlihatkan isi:
+// write_file pratinjau isi baru, edit_file pratinjau teks lama -> baru,
+// delete_file isi/ukuran target saat ini, run_command perintah utuh,
+// save_memory isi memory. Total pratinjau dibatasi ±approvalPreviewChars.
+// File yang kena blocklist tidak pernah dipratinjau isinya.
+func (s *Server) approvalDetail(name string, args map[string]any) string {
+	rel := argStr(args, "path", "rel")
+	switch name {
+	case "write_file":
+		content := argStr(args, "content")
+		return fmt.Sprintf("write_file %s (%d byte)\n--- isi baru ---\n%s",
+			rel, len(content), truncatePreview(content, approvalPreviewChars))
+	case "edit_file":
+		half := approvalPreviewChars / 2
+		return fmt.Sprintf("edit_file %s\n--- teks lama ---\n%s\n--- teks baru ---\n%s",
+			rel,
+			truncatePreview(argStr(args, "oldText"), half),
+			truncatePreview(argStr(args, "newText"), half))
+	case "delete_file":
+		head := "delete_file " + rel
+		if s.blockedPath(rel) != "" {
+			return head + "\n(target kena blocklist; isi tidak ditampilkan)"
+		}
+		project, err := s.resolveProject(args)
+		if err != nil {
+			return head + "\n(proyek tidak teratasi: " + err.Error() + ")"
+		}
+		target, err := files.Guard(project, rel)
+		if err != nil {
+			return head + "\n(path tidak valid: " + err.Error() + ")"
+		}
+		info, err := os.Stat(target)
+		if err != nil {
+			return head + "\n(target tidak ditemukan saat ini)"
+		}
+		if info.IsDir() {
+			count := 0
+			var total int64
+			_ = filepath.WalkDir(target, func(_ string, d os.DirEntry, err error) error {
+				if err == nil && !d.IsDir() {
+					count++
+					if fi, ferr := d.Info(); ferr == nil {
+						total += fi.Size()
+					}
+				}
+				if count > 10000 {
+					return errors.New("cukup dihitung")
+				}
+				return nil
+			})
+			return fmt.Sprintf("%s\n(folder berisi %d file, total %d byte; seluruh folder akan dihapus)", head, count, total)
+		}
+		if content, err := files.ReadFile(project, rel); err == nil {
+			return fmt.Sprintf("%s (%d byte)\n--- isi saat ini ---\n%s",
+				head, info.Size(), truncatePreview(content.Content, approvalPreviewChars))
+		}
+		return fmt.Sprintf("%s (%d byte; isi biner/terlalu besar untuk dipratinjau)", head, info.Size())
+	case "run_command":
+		return "run_command: " + truncatePreview(argStr(args, "command"), approvalPreviewChars)
+	case "save_memory":
+		return "save_memory:\n" + truncatePreview(argStr(args, "content"), approvalPreviewChars)
+	default:
+		return toolDetail(name, args)
+	}
 }
 
 func toolDetail(name string, args map[string]any) string {
@@ -517,7 +694,7 @@ func toolDetail(name string, args map[string]any) string {
 	}
 }
 
-func (s *Server) execute(name string, args map[string]any, detail string) (string, error) {
+func (s *Server) execute(name string, args map[string]any) (string, error) {
 	if writeTools[name] {
 		s.mu.Lock()
 		dev := s.cfg.DeveloperMode
@@ -525,19 +702,30 @@ func (s *Server) execute(name string, args map[string]any, detail string) (strin
 		if !dev {
 			return "", errors.New("write tool MCP nonaktif: aktifkan developer mode di Settings → MCP Server")
 		}
-		if hit := s.blocked(detail + " " + argStr(args, "command") + " " + argStr(args, "path")); hit != "" {
+		// Blocklist diperiksa pada path/perintah saja, bukan isi file:
+		// menulis teks yang menyebut ".env" tidak boleh ikut terblokir,
+		// tetapi menulis file .env itu sendiri selalu ditolak.
+		if hit := s.blockedPath(argStr(args, "path", "rel")); hit != "" {
 			return "", fmt.Errorf("ditolak blocklist MCP: %q", hit)
 		}
-		if err := s.requestApproval(name, detail); err != nil {
+		if hit := s.blockedCommand(argStr(args, "command")); hit != "" {
+			return "", fmt.Errorf("ditolak blocklist MCP: %q", hit)
+		}
+		if err := s.requestApproval(name, s.approvalDetail(name, args)); err != nil {
 			return "", err
 		}
-	} else if hit := s.blocked(argStr(args, "path")); hit != "" && name != "search_memories" && name != "list_projects" && name != "list_tasks" {
-		return "", fmt.Errorf("ditolak blocklist MCP: %q", hit)
+	} else if name != "search_memories" && name != "list_projects" && name != "list_tasks" {
+		if hit := s.blockedPath(argStr(args, "path", "rel")); hit != "" {
+			return "", fmt.Errorf("ditolak blocklist MCP: %q", hit)
+		}
 	}
 
 	switch name {
 	case "list_projects":
-		view, _ := s.loadStateView()
+		view, _, err := s.loadStateView()
+		if err != nil {
+			return "", err
+		}
 		out := []map[string]any{}
 		seen := map[string]bool{}
 		for _, p := range view.Projects {
@@ -557,7 +745,10 @@ func (s *Server) execute(name string, args map[string]any, detail string) (strin
 		return jsonText(out), nil
 
 	case "list_tasks":
-		view, _ := s.loadStateView()
+		view, _, err := s.loadStateView()
+		if err != nil {
+			return "", err
+		}
 		id := argStr(args, "projectId")
 		if id == "" {
 			path, err := s.resolveProject(args)
@@ -615,7 +806,14 @@ func (s *Server) execute(name string, args map[string]any, detail string) (strin
 		if err != nil {
 			return "", err
 		}
-		return jsonText(entries), nil
+		// Sembunyikan file sensitif (blocklist) dari daftar MCP.
+		visible := entries[:0]
+		for _, e := range entries {
+			if s.blockedPath(e.Rel) == "" {
+				visible = append(visible, e)
+			}
+		}
+		return jsonText(visible), nil
 
 	case "search_code":
 		project, err := s.resolveProject(args)
@@ -630,7 +828,14 @@ func (s *Server) execute(name string, args map[string]any, detail string) (strin
 		if err != nil {
 			return "", err
 		}
-		return jsonText(hits), nil
+		// Isi file sensitif (blocklist) tidak boleh bocor lewat pencarian.
+		visible := hits[:0]
+		for _, h := range hits {
+			if s.blockedPath(h.Rel) == "" {
+				visible = append(visible, h)
+			}
+		}
+		return jsonText(visible), nil
 
 	case "git_status":
 		project, err := s.resolveProject(args)
@@ -649,7 +854,10 @@ func (s *Server) execute(name string, args map[string]any, detail string) (strin
 
 	case "search_memories":
 		query := strings.ToLower(argStr(args, "query"))
-		view, _ := s.loadStateView()
+		view, _, err := s.loadStateView()
+		if err != nil {
+			return "", err
+		}
 		out := []map[string]any{}
 		for _, p := range view.Projects {
 			if !s.isAllowed(p.Path) {
@@ -760,93 +968,128 @@ func runShellCommand(cwd, command string) (string, error) {
 	return out, nil
 }
 
+// limitedWriter meneruskan maks max byte ke w dan membuang sisanya.
+// Kontrak io.Writer dipatuhi: byte yang dibuang dihitung tertulis
+// (mengembalikan len(p) asli), dan n < len(p) hanya bila writer tujuan
+// benar-benar gagal, selalu disertai error non-nil.
 type limitedWriter struct {
+	mu  sync.Mutex
 	w   io.Writer
 	max int
 	n   int
 }
 
 func (l *limitedWriter) Write(p []byte) (int, error) {
-	if l.n >= l.max {
-		return len(p), nil
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	origLen := len(p)
+	room := l.max - l.n
+	if room <= 0 {
+		return origLen, nil // dibuang, tetapi dianggap tertulis
 	}
-	if l.n+len(p) > l.max {
-		p = p[:l.max-l.n]
+	chunk := p
+	if len(chunk) > room {
+		chunk = chunk[:room]
 	}
-	n, err := l.w.Write(p)
+	n, err := l.w.Write(chunk)
 	l.n += n
-	return len(p), err
+	if err != nil {
+		return n, err
+	}
+	if n < len(chunk) {
+		return n, io.ErrShortWrite
+	}
+	return origLen, nil
 }
 
 // saveMemory menambahkan memory ke state tersimpan proyek tujuan.
+// Penulisan memakai UpdateState (load-modify-save di bawah lock store)
+// bila terpasang, agar tidak menimpa perubahan frontend yang bersamaan;
+// jalur LoadState+SaveState hanya cadangan untuk pemakaian/test lama.
 func (s *Server) saveMemory(args map[string]any) (string, error) {
 	content := strings.TrimSpace(argStr(args, "content"))
 	if content == "" {
 		return "", errors.New("content memory kosong")
 	}
-	if s.LoadState == nil || s.SaveState == nil {
+	if s.UpdateState == nil && (s.LoadState == nil || s.SaveState == nil) {
 		return "", errors.New("penyimpanan state tidak tersedia")
 	}
 	project, err := s.resolveProject(args)
 	if err != nil {
 		return "", err
 	}
-	raw, err := s.LoadState()
+	id, err := randomHex(8)
 	if err != nil {
 		return "", err
 	}
-	if raw == "" {
-		return "", errors.New("state belum ada; buka aplikasi dan buat proyek dulu")
-	}
-	var state map[string]any
-	if err := json.Unmarshal([]byte(raw), &state); err != nil {
-		return "", fmt.Errorf("state tidak valid: %w", err)
-	}
-	// Cari id proyek dari path (atau argumen projectId).
-	projectID := argStr(args, "projectId")
-	if projects, ok := state["projects"].([]any); ok {
-		for _, item := range projects {
-			p, _ := item.(map[string]any)
-			if p == nil {
-				continue
-			}
-			if path, _ := p["path"].(string); filepath.Clean(path) == project {
-				projectID, _ = p["id"].(string)
-			}
-		}
-	}
-	if projectID == "" {
-		return "", errors.New("proyek tidak ditemukan di state")
-	}
-	perProject, _ := state["perProject"].(map[string]any)
-	if perProject == nil {
-		perProject = map[string]any{}
-		state["perProject"] = perProject
-	}
-	pp, _ := perProject[projectID].(map[string]any)
-	if pp == nil {
-		pp = map[string]any{}
-		perProject[projectID] = pp
-	}
-	memories, _ := pp["memories"].([]any)
-	id, _ := randomHex(8)
 	kind := argStr(args, "kind")
 	if kind == "" {
 		kind = "note"
 	}
-	memories = append(memories, map[string]any{
-		"id": id, "kind": kind, "content": content,
-		"pinned": false, "disabled": false, "promoted": false,
-		"source": "mcp", "createdAt": time.Now().UnixMilli(),
-		"lastUsedAt": 0, "uses": 0,
-	})
-	pp["memories"] = memories
-	updated, err := json.Marshal(state)
-	if err != nil {
-		return "", err
+	mutate := func(raw string) (string, error) {
+		if raw == "" {
+			return "", errors.New("state belum ada; buka aplikasi dan buat proyek dulu")
+		}
+		var state map[string]any
+		if err := json.Unmarshal([]byte(raw), &state); err != nil {
+			return "", fmt.Errorf("state tidak valid: %w", err)
+		}
+		// Cari id proyek dari path (atau argumen projectId).
+		projectID := argStr(args, "projectId")
+		if projects, ok := state["projects"].([]any); ok {
+			for _, item := range projects {
+				p, _ := item.(map[string]any)
+				if p == nil {
+					continue
+				}
+				if path, _ := p["path"].(string); filepath.Clean(path) == project {
+					projectID, _ = p["id"].(string)
+				}
+			}
+		}
+		if projectID == "" {
+			return "", errors.New("proyek tidak ditemukan di state")
+		}
+		perProject, _ := state["perProject"].(map[string]any)
+		if perProject == nil {
+			perProject = map[string]any{}
+			state["perProject"] = perProject
+		}
+		pp, _ := perProject[projectID].(map[string]any)
+		if pp == nil {
+			pp = map[string]any{}
+			perProject[projectID] = pp
+		}
+		memories, _ := pp["memories"].([]any)
+		memories = append(memories, map[string]any{
+			"id": id, "kind": kind, "content": content,
+			"pinned": false, "disabled": false, "promoted": false,
+			"source": "mcp", "createdAt": time.Now().UnixMilli(),
+			"lastUsedAt": 0, "uses": 0,
+		})
+		pp["memories"] = memories
+		updated, err := json.Marshal(state)
+		if err != nil {
+			return "", err
+		}
+		return string(updated), nil
 	}
-	if err := s.SaveState(string(updated)); err != nil {
-		return "", err
+	if s.UpdateState != nil {
+		if err := s.UpdateState(mutate); err != nil {
+			return "", err
+		}
+	} else {
+		raw, err := s.LoadState()
+		if err != nil {
+			return "", err
+		}
+		updated, err := mutate(raw)
+		if err != nil {
+			return "", err
+		}
+		if err := s.SaveState(updated); err != nil {
+			return "", err
+		}
 	}
 	return "OK: memory tersimpan (" + id + ")", nil
 }

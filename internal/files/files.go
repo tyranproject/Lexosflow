@@ -21,6 +21,16 @@ const MaxReadBytes = 1 << 20
 // MaxSearchResults adalah batas hasil SearchFiles.
 const MaxSearchResults = 200
 
+// MaxWriteBytes adalah batas WriteFile (10 MB); editor membaca maks 1 MB,
+// batas ini mencegah penulisan tak sengaja yang sangat besar lewat MCP/UI.
+const MaxWriteBytes = 10 << 20
+
+// Batas duplicate folder agar tidak memenuhi disk tanpa sengaja.
+const (
+	maxDuplicateBytes = 512 << 20
+	maxDuplicateFiles = 10000
+)
+
 var hiddenDirs = map[string]bool{"node_modules": true, ".git": true}
 
 // Entry adalah satu baris listing direktori.
@@ -179,6 +189,9 @@ func ReadFile(projectPath, rel string) (*FileContent, error) {
 
 // WriteFile menulis file teks, membuat folder induk bila perlu.
 func WriteFile(projectPath, rel, content string) error {
+	if len(content) > MaxWriteBytes {
+		return fmt.Errorf("isi file terlalu besar: %d byte (maks %d)", len(content), MaxWriteBytes)
+	}
 	target, err := Guard(projectPath, rel)
 	if err != nil {
 		return err
@@ -267,18 +280,39 @@ func FileOp(op, projectPath, rel, rel2 string) error {
 		if err != nil {
 			return err
 		}
-		return copyPath(target, dest)
+		return copyPath(root, target, dest)
 	default:
 		return fmt.Errorf("operasi file tidak dikenal: %q", op)
 	}
 }
 
-func copyPath(src, dest string) error {
+// copyPath menyalin file/folder untuk duplicate. Symlink TIDAK diikuti:
+// symlink di dalam folder yang diduplikat dilewati (tidak menyalin isi dari
+// luar proyek), dan symlink sebagai sumber utama hanya boleh menunjuk ke
+// dalam proyek. Total ukuran/jumlah file dibatasi.
+func copyPath(root, src, dest string) error {
+	if li, err := os.Lstat(src); err == nil && li.Mode()&fs.ModeSymlink != 0 {
+		evalSrc, err := filepath.EvalSymlinks(src)
+		if err != nil {
+			return err
+		}
+		evalRoot := root
+		if r, err := filepath.EvalSymlinks(root); err == nil {
+			evalRoot = r
+		}
+		if evalSrc != evalRoot && !strings.HasPrefix(evalSrc, evalRoot+string(filepath.Separator)) {
+			return errors.New("symlink menunjuk keluar folder proyek; duplicate ditolak")
+		}
+		src = evalSrc
+	}
 	info, err := os.Stat(src)
 	if err != nil {
 		return err
 	}
 	if !info.IsDir() {
+		if info.Size() > maxDuplicateBytes {
+			return fmt.Errorf("file terlalu besar untuk diduplikat: %d byte (maks %d)", info.Size(), maxDuplicateBytes)
+		}
 		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 			return err
 		}
@@ -288,6 +322,8 @@ func copyPath(src, dest string) error {
 		}
 		return os.WriteFile(dest, data, info.Mode().Perm())
 	}
+	var totalBytes int64
+	fileCount := 0
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -303,8 +339,28 @@ func copyPath(src, dest string) error {
 		if d.IsDir() {
 			return os.MkdirAll(out, 0o755)
 		}
+		// Jangan ikuti symlink (file maupun folder): isinya bisa berada
+		// di luar proyek.
+		if d.Type()&fs.ModeSymlink != 0 {
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		fileCount++
+		totalBytes += fi.Size()
+		if fileCount > maxDuplicateFiles || totalBytes > maxDuplicateBytes {
+			return fmt.Errorf("folder terlalu besar untuk diduplikat (maks %d file / %d byte)", maxDuplicateFiles, maxDuplicateBytes)
+		}
 		data, err := os.ReadFile(path)
 		if err != nil {
+			return err
+		}
+		if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 			return err
 		}
 		return os.WriteFile(out, data, 0o644)
@@ -313,6 +369,8 @@ func copyPath(src, dest string) error {
 
 // SearchFiles mencari nama file (mode "name") atau isi teks (mode "content"),
 // maks 200 hasil, mengabaikan node_modules/.git dan file biner/besar.
+// Symlink tidak diikuti/dibaca, jadi pencarian tidak pernah membaca isi
+// file di luar proyek lewat tautan.
 func SearchFiles(projectPath, query, mode string) ([]SearchHit, error) {
 	if strings.TrimSpace(query) == "" {
 		return []SearchHit{}, nil
@@ -337,6 +395,10 @@ func SearchFiles(projectPath, query, mode string) ([]SearchHit, error) {
 			if hiddenDirs[d.Name()] && path != root {
 				return fs.SkipDir
 			}
+			return nil
+		}
+		// Lewati symlink dan file non-reguler: jangan baca keluar proyek.
+		if d.Type()&fs.ModeSymlink != 0 || !d.Type().IsRegular() {
 			return nil
 		}
 		rel := relOf(root, path)

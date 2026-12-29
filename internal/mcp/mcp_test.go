@@ -221,3 +221,209 @@ func TestMCPApprovalRejected(t *testing.T) {
 		t.Fatal("Decide id tidak dikenal harus error")
 	}
 }
+
+func TestMCPBlocklistBawaan(t *testing.T) {
+	project := t.TempDir()
+	for name, content := range map[string]string{
+		".env":           "API_KEY=rahasia-env\n",
+		".env.local":     "TOKEN=rahasia2\n",
+		"kunci.pem":      "-----BEGIN-----\n",
+		"sertifikat.key": "kunci\n",
+		"id_rsa":         "kunci privat\n",
+		"id_rsa.pub":     "kunci publik\n",
+		"biasa.txt":      "isi biasa rahasia-env disebut di sini\n",
+	} {
+		if err := os.WriteFile(filepath.Join(project, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv := NewServer()
+	srv.approvalTimeout = 5 * time.Second
+	srv.OnApproval = func(payload string) {
+		var p struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal([]byte(payload), &p)
+		go func() { _ = srv.Decide(p.ID, true) }()
+	}
+	res, err := srv.Start(Config{Port: 0, AllowedProjects: []string{project}, DeveloperMode: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	for _, name := range []string{".env", ".env.local", "kunci.pem", "sertifikat.key", "id_rsa", "id_rsa.pub"} {
+		read := toolCall(t, res.URL, res.Token, "read_file", map[string]any{"path": name})
+		if !read.Result.IsError || !strings.Contains(textOf(read), "blocklist") {
+			t.Errorf("read_file %s harus ditolak blocklist bawaan: %s", name, textOf(read))
+		}
+		write := toolCall(t, res.URL, res.Token, "write_file", map[string]any{"path": name, "content": "x"})
+		if !write.Result.IsError || !strings.Contains(textOf(write), "blocklist") {
+			t.Errorf("write_file %s harus ditolak blocklist bawaan: %s", name, textOf(write))
+		}
+	}
+	// Isi .env tidak bocor lewat search_code / list_files.
+	search := toolCall(t, res.URL, res.Token, "search_code", map[string]any{"query": "rahasia-env"})
+	if strings.Contains(textOf(search), ".env") {
+		t.Errorf("search_code membocorkan .env: %s", textOf(search))
+	}
+	list := toolCall(t, res.URL, res.Token, "list_files", map[string]any{"path": "."})
+	for _, name := range []string{".env", "kunci.pem", "id_rsa"} {
+		if strings.Contains(textOf(list), name) {
+			t.Errorf("list_files menampilkan %s: %s", name, textOf(list))
+		}
+	}
+	// run_command menyebut file sensitif juga ditolak.
+	cmd := toolCall(t, res.URL, res.Token, "run_command", map[string]any{"command": "cat .env"})
+	if !cmd.Result.IsError || !strings.Contains(textOf(cmd), "blocklist") {
+		t.Errorf("run_command cat .env harus ditolak: %s", textOf(cmd))
+	}
+	// File biasa tetap bisa dibaca/ditulis, termasuk isi yang menyebut .env.
+	read := toolCall(t, res.URL, res.Token, "read_file", map[string]any{"path": "biasa.txt"})
+	if read.Result.IsError {
+		t.Errorf("read_file biasa.txt gagal: %s", textOf(read))
+	}
+	write := toolCall(t, res.URL, res.Token, "write_file", map[string]any{
+		"path": "catatan.txt", "content": "jangan commit .env ya\n"})
+	if write.Result.IsError {
+		t.Errorf("write_file isi menyebut .env tidak boleh terblokir: %s", textOf(write))
+	}
+}
+
+func TestMCPApprovalPratinjauIsi(t *testing.T) {
+	project := t.TempDir()
+	if err := os.WriteFile(filepath.Join(project, "lama.txt"), []byte("isi lama untuk dihapus\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var details []string
+	srv := NewServer()
+	srv.approvalTimeout = 5 * time.Second
+	srv.OnApproval = func(payload string) {
+		var p struct {
+			ID     string `json:"id"`
+			Detail string `json:"detail"`
+		}
+		_ = json.Unmarshal([]byte(payload), &p)
+		mu.Lock()
+		details = append(details, p.Detail)
+		mu.Unlock()
+		go func() { _ = srv.Decide(p.ID, true) }()
+	}
+	res, err := srv.Start(Config{Port: 0, AllowedProjects: []string{project}, DeveloperMode: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	toolCall(t, res.URL, res.Token, "write_file", map[string]any{
+		"path": "baru.txt", "content": "isi baru yang harus terlihat\n"})
+	toolCall(t, res.URL, res.Token, "edit_file", map[string]any{
+		"path": "baru.txt", "oldText": "isi baru", "newText": "isi suntingan"})
+	toolCall(t, res.URL, res.Token, "delete_file", map[string]any{"path": "lama.txt"})
+	mu.Lock()
+	defer mu.Unlock()
+	if len(details) != 3 {
+		t.Fatalf("detail approval = %d, mau 3: %v", len(details), details)
+	}
+	if !strings.Contains(details[0], "isi baru yang harus terlihat") {
+		t.Errorf("pratinjau write_file tidak memuat isi: %q", details[0])
+	}
+	if !strings.Contains(details[1], "isi baru") || !strings.Contains(details[1], "isi suntingan") {
+		t.Errorf("pratinjau edit_file tidak memuat lama->baru: %q", details[1])
+	}
+	if !strings.Contains(details[2], "isi lama untuk dihapus") {
+		t.Errorf("pratinjau delete_file tidak memuat isi saat ini: %q", details[2])
+	}
+	// Audit tidak boleh memuat isi file (hanya detail pendek).
+	for _, e := range srv.Audit() {
+		if strings.Contains(e.Detail, "isi baru yang harus terlihat") {
+			t.Errorf("audit membocorkan isi file: %+v", e)
+		}
+	}
+	// Pratinjau panjang dipotong dengan penanda.
+	long := truncatePreview(strings.Repeat("a", 5000), approvalPreviewChars)
+	if !strings.Contains(long, "terpotong") || len([]rune(long)) > approvalPreviewChars+100 {
+		t.Errorf("truncatePreview tidak membatasi: %d rune", len([]rune(long)))
+	}
+}
+
+func TestLimitedWriterKontrak(t *testing.T) {
+	var buf bytes.Buffer
+	lw := &limitedWriter{w: &buf, max: 5}
+	n, err := lw.Write([]byte("1234567890"))
+	if n != 10 || err != nil {
+		t.Fatalf("Write = %d, %v; mau 10, nil", n, err)
+	}
+	if buf.String() != "12345" {
+		t.Fatalf("isi = %q, mau 12345", buf.String())
+	}
+	n, err = lw.Write([]byte("lagi"))
+	if n != 4 || err != nil || buf.String() != "12345" {
+		t.Fatalf("Write setelah penuh = %d, %v, isi %q", n, err, buf.String())
+	}
+}
+
+func TestMCPAuthGagalTidakMembanjiriAudit(t *testing.T) {
+	project := t.TempDir()
+	srv := NewServer()
+	res, err := srv.Start(Config{Port: 0, AllowedProjects: []string{project}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	for i := 0; i < 20; i++ {
+		code, _ := call(t, res.URL, "token-salah", "tools/list", nil)
+		if code != http.StatusUnauthorized {
+			t.Fatalf("auth salah HTTP %d, mau 401", code)
+		}
+	}
+	authEntries := 0
+	for _, e := range srv.Audit() {
+		if e.Tool == "auth" {
+			authEntries++
+		}
+	}
+	if authEntries != 1 {
+		t.Fatalf("entri audit auth = %d, mau 1 (diringkas per menit)", authEntries)
+	}
+}
+
+func TestMCPSaveMemoryLewatUpdateState(t *testing.T) {
+	project := t.TempDir()
+	state := fmt.Sprintf(`{"version":2,"projects":[{"id":"p1","name":"Uji","path":%q}],"perProject":{"p1":{"memories":[]}}}`, project)
+	var mu sync.Mutex
+	srv := NewServer()
+	srv.approvalTimeout = 5 * time.Second
+	srv.OnApproval = func(payload string) {
+		var p struct {
+			ID string `json:"id"`
+		}
+		_ = json.Unmarshal([]byte(payload), &p)
+		go func() { _ = srv.Decide(p.ID, true) }()
+	}
+	srv.LoadState = func() (string, error) { mu.Lock(); defer mu.Unlock(); return state, nil }
+	// UpdateState meniru store.Update: load-modify-save di bawah satu lock.
+	srv.UpdateState = func(fn func(current string) (string, error)) error {
+		mu.Lock()
+		defer mu.Unlock()
+		next, err := fn(state)
+		if err != nil {
+			return err
+		}
+		state = next
+		return nil
+	}
+	res, err := srv.Start(Config{Port: 0, AllowedProjects: []string{project}, DeveloperMode: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Stop()
+	save := toolCall(t, res.URL, res.Token, "save_memory", map[string]any{"content": "memory via update"})
+	if save.Result.IsError {
+		t.Fatalf("save_memory via UpdateState gagal: %s", textOf(save))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !strings.Contains(state, "memory via update") {
+		t.Fatalf("memory tidak masuk state: %s", state)
+	}
+}

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Plus, Search, Trash2, Pencil, Send, Square, Lightbulb, ListPlus, Paperclip, X, Brain, ShieldCheck, Minimize2 } from 'lucide-react';
+import { Plus, Search, Trash2, Pencil, Send, Square, Lightbulb, ListPlus, Paperclip, X, Brain, ShieldCheck, Minimize2, Undo2 } from 'lucide-react';
 import { useApp } from '../ctx';
 import { bridge, type ChatEvent, type ProcEvent, type SearchHit } from '../bridge';
 import {
@@ -25,6 +25,9 @@ export default function Chat() {
   const [sessionQuery, setSessionQuery] = useState('');
   const [drafts, setDrafts] = useState<{ title: string; checked: boolean }[] | null>(null);
   const [cliStatus, setCliStatus] = useState<Record<string, string>>({});
+  const [compactPreview, setCompactPreview] = useState<{ sessionId: string; oldCount: number; summary: string } | null>(null);
+  const [compactUndo, setCompactUndo] = useState<{ sessionId: string; messages: Message[] } | null>(null);
+  const stoppedIds = useRef<Set<string>>(new Set());
   const stopRef = useRef<{ id: string; kind: 'chat' | 'harness' } | null>(null);
   const threadRef = useRef<HTMLDivElement>(null);
 
@@ -102,10 +105,19 @@ export default function Chat() {
 
   const stop = async () => {
     const cur = stopRef.current;
-    if (cur?.kind === 'harness') { try { await bridge.killProcess(cur.id); } catch { /* abaikan */ } }
+    if (!cur) { setBusy(false); return; }
+    stoppedIds.current.add(cur.id);
     stopRef.current = null;
     setBusy(false);
-    notify(cur?.kind === 'harness' ? 'Proses harness dihentikan.' : 'Stream chat diabaikan (proses di server mungkin tetap berjalan).');
+    try {
+      if (cur.kind === 'harness') await bridge.killProcess(cur.id);
+      else await bridge.cancelChat();
+      notify(cur.kind === 'harness'
+        ? 'Proses harness dihentikan.'
+        : 'Permintaan chat dibatalkan; jawaban parsial yang sudah masuk dipertahankan.');
+    } catch (e) {
+      notify(`Gagal menghentikan ${cur.kind === 'harness' ? 'proses harness' : 'permintaan chat'}: ${(e as Error).message}`);
+    }
   };
 
   const send = async () => {
@@ -136,14 +148,16 @@ export default function Chat() {
     try {
       if (harness !== 'builtin') {
         const template = state.settings.templates[harness as 'claude' | 'opencode' | 'pi'] ?? harness;
+        // Prompt ditampilkan PENUH di modal (bisa di-scroll), tidak dipotong.
         const ok = await approve('Jalankan harness eksternal?',
-          `Template: ${template}\nFolder kerja: ${project.path}\n\nPrompt:\n${fullPrompt.slice(0, 1500)}`);
+          `Template: ${template}\nFolder kerja: ${project.path}\n\nPrompt lengkap (${fullPrompt.length} karakter):\n${fullPrompt}`);
         if (!ok) { patchMsg(replyId, (m) => { m.content = 'Ditolak pengguna — harness tidak dijalankan.'; }); return; }
         const id = uid();
         stopRef.current = { id, kind: 'harness' };
         patchMsg(replyId, (m) => { m.content = ''; });
         const off = bridge.onEvent(`harness:${id}`, (data) => {
           const ev = data as ProcEvent;
+          if (stoppedIds.current.has(id)) { off(); return; }
           if (stopRef.current?.id !== id) { off(); return; }
           if (ev.type === 'exit') { off(); stopRef.current = null; setBusy(false); patchMsg(replyId, (m) => { m.content += `\n\n[harness selesai, exit ${ev.exit ?? 0}]`; }); }
           else if (ev.data) patchMsg(replyId, (m) => { m.content += ev.data + '\n'; });
@@ -155,21 +169,41 @@ export default function Chat() {
         const id = uid();
         stopRef.current = { id, kind: 'chat' };
         patchMsg(replyId, (m) => { m.content = ''; });
+        let errorReported = false;
+        const reportStreamError = (message: string) => {
+          if (errorReported || stoppedIds.current.has(id)) return;
+          errorReported = true;
+          // Jawaban parsial dipertahankan; error jadi pesan sistem terpisah.
+          patchSession((sess) => {
+            const reply = sess.messages.find((m) => m.id === replyId);
+            if (reply && !reply.content.trim()) reply.content = '(tidak ada jawaban)';
+            sess.messages.push({ id: uid(), role: 'system', content: `Error streaming: ${message}`, ts: now() });
+          });
+        };
         const off = bridge.onEvent(`chat:${id}`, (data) => {
           const ev = data as ChatEvent;
+          if (stoppedIds.current.has(id)) { off(); return; }
           if (stopRef.current?.id !== id) { off(); return; }
           if (ev.type === 'chunk' && ev.data) patchMsg(replyId, (m) => { m.content += ev.data; });
-          if (ev.type === 'error') patchMsg(replyId, (m) => { m.content += `\n\n[error: ${ev.data ?? 'stream gagal'}]`; });
+          if (ev.type === 'error') reportStreamError(ev.data ?? 'stream gagal');
           if (ev.type === 'done' || ev.type === 'error') { off(); }
         });
         const history = session.messages.slice(-20).map((m) => ({ role: m.role, content: m.content }));
-        const final = await bridge.chatComplete({
-          id, baseURL: state.settings.baseURL, model: state.settings.model,
-          messages: [{ role: 'system', content: systemCtx }, ...history,
-            { role: 'user', content: attachments.length ? `${attachments.map((a) => `--- ${a.rel} ---\n${a.content}`).join('\n\n')}\n\n${text}` : text }],
-        });
-        if (stopRef.current?.id === id) patchMsg(replyId, (m) => { if (!m.content.trim() || m.content === '…') m.content = final; });
-        off();
+        try {
+          const final = await bridge.chatComplete({
+            id, baseURL: state.settings.baseURL,
+            // Model per sesi dipakai sungguhan; kosong = fallback model Settings.
+            model: session.model.trim() || state.settings.model,
+            messages: [{ role: 'system', content: systemCtx }, ...history,
+              { role: 'user', content: attachments.length ? `${attachments.map((a) => `--- ${a.rel} ---\n${a.content}`).join('\n\n')}\n\n${text}` : text }],
+          });
+          if (!stoppedIds.current.has(id) && stopRef.current?.id === id) {
+            patchMsg(replyId, (m) => { if (!m.content.trim() || m.content === '…') m.content = final; });
+          }
+        } catch (e) {
+          if (!stoppedIds.current.has(id)) reportStreamError((e as Error).message);
+          else patchMsg(replyId, (m) => { if (!m.content.trim() || m.content === '…') m.content = '(dihentikan sebelum ada jawaban)'; });
+        } finally { off(); }
       } else {
         await new Promise((r) => setTimeout(r, 350));
         const answer = (brainstorm ? '**Brainstorm** — rencana awal:\n\n' : '') +
@@ -177,7 +211,15 @@ export default function Chat() {
         patchMsg(replyId, (m) => { m.content = answer; });
       }
     } catch (e) {
-      patchMsg(replyId, (m) => { m.content = `Gagal: ${(e as Error).message}`; });
+      // Error tidak menimpa jawaban parsial yang sudah masuk.
+      patchSession((sess) => {
+        const reply = sess.messages.find((m) => m.id === replyId);
+        if (reply && reply.content.trim() && reply.content !== '…') {
+          sess.messages.push({ id: uid(), role: 'system', content: `Error: ${(e as Error).message}`, ts: now() });
+        } else if (reply) {
+          reply.content = `Gagal: ${(e as Error).message}`;
+        }
+      });
     } finally {
       if (stopRef.current?.kind !== 'harness') { stopRef.current = null; setBusy(false); }
     }
@@ -201,14 +243,36 @@ export default function Chat() {
     navigate('board');
   };
 
+  const compactSummary = (messages: Message[]): string => messages
+    .map((m) => `- ${m.role === 'user' ? 'Pengguna' : m.role === 'assistant' ? 'Asisten' : 'Sistem'}: ${m.content.replace(/\s+/g, ' ').slice(0, 140)}`)
+    .join('\n');
   const compact = () => {
     if (session.messages.length < 4) { notify('Sesi masih pendek, belum perlu di-compact.'); return; }
-    patchSession((s) => {
-      const old = s.messages.slice(0, -2);
-      const summary = old.map((m) => `- ${m.role === 'user' ? 'Pengguna' : m.role === 'assistant' ? 'Asisten' : 'Sistem'}: ${m.content.replace(/\s+/g, ' ').slice(0, 140)}`).join('\n');
-      s.messages = [{ id: uid(), role: 'system', content: `Ringkasan ${old.length} pesan lama (compact lokal):\n${summary}`, ts: now() }, ...s.messages.slice(-2)];
+    const old = session.messages.slice(0, -2);
+    setCompactPreview({ sessionId: session.id, oldCount: old.length, summary: compactSummary(old) });
+  };
+  const confirmCompact = () => {
+    if (!compactPreview) return;
+    const backup = structuredClone(session.messages) as Message[];
+    patchSession((sess) => {
+      const old = sess.messages.slice(0, -2);
+      sess.messages = [
+        { id: uid(), role: 'system', content: `Ringkasan ${old.length} pesan lama (compact lokal):\n${compactSummary(old)}`, ts: now() },
+        ...sess.messages.slice(-2),
+      ];
     });
-    notify('Sesi di-compact: pesan lama diringkas jadi satu pesan sistem.');
+    setCompactUndo({ sessionId: session.id, messages: backup });
+    setCompactPreview(null);
+    notify('Sesi di-compact. Tombol Urungkan compact tersedia bila ingin kembali.');
+  };
+  const undoCompact = () => {
+    if (!compactUndo) return;
+    update((d) => {
+      const sess = d.perProject[project.id].sessions.find((x) => x.id === compactUndo.sessionId);
+      if (sess) sess.messages = structuredClone(compactUndo.messages) as Message[];
+    });
+    setCompactUndo(null);
+    notify('Compact diurungkan; pesan asli dipulihkan.');
   };
 
   const filteredSessions = per.sessions.filter((s) => s.title.toLowerCase().includes(sessionQuery.toLowerCase())
@@ -221,15 +285,22 @@ export default function Chat() {
         <div className="row-between"><strong>Sesi</strong>
           <button className="btn btn-small" onClick={newSession}><Plus size={14} /> Baru</button></div>
         <div className="search-box"><Search size={14} />
-          <input placeholder="Cari sesi / pesan…" value={sessionQuery} onChange={(e) => setSessionQuery(e.target.value)} /></div>
+          <input aria-label="Cari sesi atau pesan" placeholder="Cari sesi / pesan…" value={sessionQuery} onChange={(e) => setSessionQuery(e.target.value)} /></div>
         <div className="session-list">
           {filteredSessions.map((s) => (
             <div key={s.id} className={`session-item${s.id === session.id ? ' active' : ''}`}
+              role="button" tabIndex={0} aria-label={`Buka sesi ${s.title}`}
+              onKeyDown={(e) => {
+                if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
+                  e.preventDefault();
+                  update((d) => { d.perProject[project.id].activeSessionId = s.id; });
+                }
+              }}
               onClick={() => update((d) => { d.perProject[project.id].activeSessionId = s.id; })}>
               <span className="session-title">{s.title}</span>
               <span className="session-actions">
-                <button className="icon-btn" title="Rename" onClick={(e) => { e.stopPropagation(); renameSession(s); }}><Pencil size={13} /></button>
-                <button className="icon-btn" title="Hapus sesi" onClick={(e) => { e.stopPropagation(); void deleteSession(s); }}><Trash2 size={13} /></button>
+                <button className="icon-btn" title="Rename" aria-label={`Rename sesi ${s.title}`} onClick={(e) => { e.stopPropagation(); renameSession(s); }}><Pencil size={13} /></button>
+                <button className="icon-btn" title="Hapus sesi" aria-label={`Hapus sesi ${s.title}`} onClick={(e) => { e.stopPropagation(); void deleteSession(s); }}><Trash2 size={13} /></button>
               </span>
             </div>
           ))}
@@ -239,6 +310,9 @@ export default function Chat() {
           <p><Brain size={13} /> House rules aktif: <strong>{rules.length}</strong></p>
           <p>Usage sesi (perkiraan): <strong>±{usage} token</strong></p>
           <button className="btn btn-small" onClick={compact}><Minimize2 size={13} /> Compact session</button>
+          {compactUndo && compactUndo.sessionId === session.id && (
+            <button className="btn btn-small" onClick={undoCompact}><Undo2 size={13} /> Urungkan compact</button>
+          )}
         </div>
       </aside>
 
@@ -248,9 +322,17 @@ export default function Chat() {
             {HARNESSES.map((h) => <option key={h.id} value={h.id}>{h.label}</option>)}
           </select>
           {session.harness !== 'builtin' && <span className="hint">{cliStatus[session.harness] ?? 'status CLI belum dicek — ganti harness untuk mendeteksi'}</span>}
-          {session.harness === 'builtin' && (hasKey
-            ? <Badge tone="ok">API key tersimpan · {state.settings.model}</Badge>
-            : <Badge tone="warn">Mode lokal (belum ada API key)</Badge>)}
+          {session.harness === 'builtin' && (
+            <>
+              <input className="inline-input" aria-label="Model sesi ini (kosong = model Settings)"
+                placeholder={`Model sesi (kosong = ${state.settings.model})`}
+                value={session.model}
+                onChange={(e) => patchSession((sess) => { sess.model = e.target.value; })} />
+              {hasKey
+                ? <Badge tone="ok">API key tersimpan · model dipakai: {session.model.trim() || state.settings.model}{session.model.trim() ? ' (model sesi)' : ' (model Settings)'}</Badge>
+                : <Badge tone="warn">Mode lokal (belum ada API key)</Badge>}
+            </>
+          )}
           <span className="spacer" />
           <button className={`btn btn-small${brainstorm ? ' btn-accent' : ''}`} onClick={() => setBrainstorm(!brainstorm)}>
             <Lightbulb size={14} /> Brainstorm {brainstorm ? 'on' : 'off'}</button>
@@ -301,7 +383,7 @@ export default function Chat() {
               {mentionHits.map((h) => <button key={h.rel} onClick={() => void pickMention(h.rel)}>@{h.rel}</button>)}
             </div>
           )}
-          <textarea rows={3} value={input} placeholder="Tulis pesan… (@file untuk konteks, Enter kirim, Shift+Enter baris baru)"
+          <textarea rows={3} value={input} aria-label="Tulis pesan chat" placeholder="Tulis pesan… (@file untuk konteks, Enter kirim, Shift+Enter baris baru)"
             onChange={(e) => void onInputChange(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send(); } }} />
           {busy
@@ -310,13 +392,27 @@ export default function Chat() {
         </div>
       </section>
 
+      {compactPreview && (
+        <Modal title="Preview compact session" onClose={() => setCompactPreview(null)} wide>
+          <p>
+            {compactPreview.oldCount} pesan lama akan diganti satu pesan ringkasan berikut;
+            2 pesan terakhir dipertahankan apa adanya. Salinan pesan asli disimpan untuk Urungkan.
+          </p>
+          <pre className="log-box approval-scroll">{compactPreview.summary}</pre>
+          <div className="row-end">
+            <button className="btn" onClick={() => setCompactPreview(null)}>Batal</button>
+            <button className="btn btn-accent" onClick={confirmCompact}>Compact sekarang</button>
+          </div>
+        </Modal>
+      )}
+
       {drafts && (
         <Modal title="Review draft task" onClose={() => setDrafts(null)} wide>
           <p className="hint">Centang dan edit draft sebelum masuk Backlog. Tidak ada yang masuk tanpa persetujuan Anda di layar ini.</p>
           {drafts.map((d, i) => (
             <div key={i} className="row">
-              <input type="checkbox" checked={d.checked} onChange={(e) => setDrafts(drafts.map((x, j) => j === i ? { ...x, checked: e.target.checked } : x))} />
-              <input className="grow" value={d.title} onChange={(e) => setDrafts(drafts.map((x, j) => j === i ? { ...x, title: e.target.value } : x))} />
+              <input type="checkbox" aria-label={`Sertakan draft: ${d.title}`} checked={d.checked} onChange={(e) => setDrafts(drafts.map((x, j) => j === i ? { ...x, checked: e.target.checked } : x))} />
+              <input className="grow" aria-label="Judul draft task" value={d.title} onChange={(e) => setDrafts(drafts.map((x, j) => j === i ? { ...x, title: e.target.value } : x))} />
             </div>
           ))}
           <div className="row-end">

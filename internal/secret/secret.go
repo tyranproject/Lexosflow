@@ -75,10 +75,23 @@ func (s *Store) Set(name, value string) error {
 		tmp.Close()
 		return err
 	}
+	// fsync sebelum rename agar blob tidak kosong/rusak bila mati listrik
+	// tepat setelah rename.
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tmpName, s.path(name))
+	if err := os.Rename(tmpName, s.path(name)); err != nil {
+		return err
+	}
+	if d, err := os.Open(s.dir); err == nil {
+		_ = d.Sync() // best-effort; Windows tidak mendukung fsync direktori
+		_ = d.Close()
+	}
+	return nil
 }
 
 // Has melaporkan apakah secret dengan nama itu tersimpan.

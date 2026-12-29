@@ -3,9 +3,9 @@
 ;
 ; Kompilasi (dari folder proyek):
 ;   makensis installer\Lexosflow.nsi
-; Hasil bawaan: build\bin\Lexosflow-Setup-2.0.4.exe
+; Hasil bawaan: build\bin\Lexosflow-Setup-2.1.0.exe
 ; Lokasi hasil dan exe sumber bisa ditimpa saat kompilasi, contoh:
-;   makensis /DOUTFILE=C:\hasil\Lexosflow-Setup-2.0.4.exe installer\Lexosflow.nsi
+;   makensis /DOUTFILE=C:\hasil\Lexosflow-Setup-2.1.0.exe installer\Lexosflow.nsi
 ;
 ; Prinsip data: installer ini TIDAK PERNAH menyentuh %AppData%\Lexosflow
 ; (data workspace, pengaturan, API key terenkripsi). Install, upgrade, dan
@@ -15,10 +15,11 @@
 Unicode True
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
+!include "WordFunc.nsh" ; ${VersionCompare} untuk cek downgrade
 
 !define APPNAME "Lexosflow"
-!define APPVERSION "2.0.4"
-!define PUBLISHER "Lexosflow"
+!define APPVERSION "2.1.0"
+!define PUBLISHER "Argih (tyranproject)"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lexosflow"
 !define APP_KEY "Software\Lexosflow"
 
@@ -44,13 +45,13 @@ ShowUninstDetails show
 !define MUI_UNICON "..\build\windows\icon.ico"
 
 ; --- Info versi file installer ----------------------------------------------
-VIProductVersion "2.0.4.0"
+VIProductVersion "2.1.0.0"
 VIAddVersionKey "ProductName" "Lexosflow"
-VIAddVersionKey "CompanyName" "Lexosflow"
+VIAddVersionKey "CompanyName" "Argih (tyranproject)"
 VIAddVersionKey "FileDescription" "Lexosflow Setup"
-VIAddVersionKey "FileVersion" "2.0.4.0"
-VIAddVersionKey "ProductVersion" "2.0.4.0"
-VIAddVersionKey "LegalCopyright" "Lexosflow"
+VIAddVersionKey "FileVersion" "2.1.0.0"
+VIAddVersionKey "ProductVersion" "2.1.0.0"
+VIAddVersionKey "LegalCopyright" "Copyright 2026 Argih (tyranproject)"
 
 ; --- Teks halaman (Bahasa Indonesia) -----------------------------------------
 !define MUI_WELCOMEPAGE_TITLE "Selamat datang di pemasangan Lexosflow"
@@ -62,6 +63,7 @@ VIAddVersionKey "LegalCopyright" "Lexosflow"
 !define MUI_ABORTWARNING
 
 !insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "..\LICENSE"
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
 !insertmacro MUI_PAGE_FINISH
@@ -130,8 +132,28 @@ Function CheckWebView2
   ${EndIf}
 FunctionEnd
 
+; Peringatkan bila versi terpasang (registry DisplayVersion) lebih baru
+; daripada installer ini, supaya downgrade tidak terjadi diam-diam.
+; Data di %AppData%\Lexosflow tidak disentuh dalam kedua pilihan.
+Function CheckDowngrade
+  ReadRegStr $2 HKCU "${UNINSTALL_KEY}" "DisplayVersion"
+  ${If} $2 == ""
+    Return ; belum terpasang — bukan downgrade
+  ${EndIf}
+  ${VersionCompare} $2 "${APPVERSION}" $3
+  ; $3: 0 = sama, 1 = terpasang lebih baru, 2 = installer lebih baru
+  ${If} $3 == 1
+    ${If} ${Silent}
+      Abort "Versi terpasang ($2) lebih baru daripada installer ini (${APPVERSION}). Pemasangan senyap dibatalkan agar tidak downgrade diam-diam."
+    ${EndIf}
+    MessageBox MB_YESNO|MB_ICONEXCLAMATION "Versi Lexosflow yang terpasang ($2) lebih baru daripada installer ini (${APPVERSION}).$\r$\n$\r$\nMelanjutkan berarti menurunkan versi (downgrade). Data kamu di %AppData%\Lexosflow tidak dihapus, tetapi versi lama mungkin tidak memahami data dari versi baru.$\r$\n$\r$\nTetap lanjutkan downgrade?" IDYES +2
+    Abort "Pemasangan dibatalkan: versi terpasang lebih baru."
+  ${EndIf}
+FunctionEnd
+
 Function .onInit
   SetShellVarContext current
+  Call CheckDowngrade
   Call EnsureAppClosed
 FunctionEnd
 
