@@ -1,11 +1,13 @@
+/// <reference types="vite/client" />
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import logoUrl from './assets/logo.png';
 import {
   MessageSquare, KanbanSquare, List, FolderTree, TerminalSquare, Brain, Puzzle, Settings as SettingsIcon,
   Search, ChevronDown, PanelLeftClose, PanelLeftOpen, Plus, Trash2, FolderOpen, Sparkles, HeartHandshake, Sun, Moon,
 } from 'lucide-react';
 import { bridge, type AppInfo } from './bridge';
 import {
-  demoState, emptyState, emptyPerProject, normalizeState, uid, EXT_META,
+  demoState, emptyState, emptyPerProject, normalizeState, uid, EXT_META, activeModel,
   type AppState, type ExtId, type View,
 } from './state';
 import { Ctx, type AppCtx } from './ctx';
@@ -382,21 +384,18 @@ export default function App() {
           <div className="preview-banner">Mode pratinjau browser — data contoh, operasi OS disimulasikan. Di aplikasi Wails banner ini tidak ada dan operasi berjalan nyata.</div>
         )}
         <header className="topbar">
-          <div className="logo"><span className="logo-mark">L</span> Lexosflow</div>
+          <div className="logo"><img className="logo-img" src={logoUrl} alt="Lexosflow" width={28} height={28} /> Lexosflow</div>
           <button className="btn btn-small" onClick={() => setProjectMenu(true)}>
             <FolderOpen size={14} /> {project ? project.name : 'Pilih proyek'} <ChevronDown size={13} />
           </button>
-          <button className="btn btn-small" onClick={() => navigate('files')}>Files</button>
           <button className="search-trigger" aria-label="Pencarian file proyek aktif"
             onClick={() => { setSearchIndex(0); setSearchOpen(true); }}>
             <Search size={14} /> Cari file proyek aktif, task, pesan… <kbd>Ctrl+P</kbd>
           </button>
           <span className="spacer" />
-          <select aria-label="Harness" value={state.settings.harness}
-            onChange={(e) => update((d) => { d.settings.harness = e.target.value; })}>
-            <option value="builtin">Built-in</option><option value="claude">Claude Code</option>
-            <option value="opencode">OpenCode</option><option value="pi">Pi</option>
-          </select>
+          {/* Tanpa tombol Files (ada di sidebar) dan tanpa pemilih harness
+              duplikat: harness hanya diubah di Settings, model aktif hanya
+              dari settings.model (badge di bawah = composer = pengiriman). */}
           <span className={`save-status${saveStatus === 'error' ? ' save-status-error' : ''}`}
             role="status" aria-live="polite" title={saveError || undefined}>
             {saveStatus === 'saving' ? 'Menyimpan…' : saveStatus === 'error' ? 'Gagal menyimpan' : saveStatus === 'saved' ? 'Tersimpan' : ''}
@@ -410,11 +409,13 @@ export default function App() {
             onClick={() => update((d) => { d.settings.theme = d.settings.theme === 'dark' ? 'light' : 'dark'; })}>
             {state.settings.theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
           </button>
-          <Badge tone={hasKey ? 'ok' : 'warn'}>
-            {hasKey
-              ? `API${state.settings.providerName ? ` · ${state.settings.providerName}` : ''} · ${state.settings.model}${bridge.isPreview() ? ' [simulasi]' : ''}`
-              : 'Mode lokal'}
-          </Badge>
+          <span title="Model aktif — nilai yang sama persis dengan pemilih model di composer chat dan yang dipakai mengirim pesan. Ubah di composer atau Settings.">
+            <Badge tone={hasKey ? 'ok' : 'warn'}>
+              {hasKey
+                ? `API${state.settings.providerName ? ` · ${state.settings.providerName}` : ''} · ${activeModel(state.settings) || '(model kosong)'}${bridge.isPreview() ? ' [simulasi]' : ''}`
+                : `Mode lokal · model: ${activeModel(state.settings) || '(kosong)'}`}
+            </Badge>
+          </span>
           {state.settings.extensionsEnabled.companion && (
             <button className="btn btn-small" title="Companion" onClick={() => navigate('companion')}><HeartHandshake size={14} /> Companion</button>
           )}

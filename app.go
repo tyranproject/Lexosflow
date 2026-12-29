@@ -30,7 +30,7 @@ import (
 )
 
 // Version adalah versi aplikasi Lexosflow.
-const Version = "2.1.1"
+const Version = "2.2.0"
 
 // App adalah binding Wails (window.go.main.App). Semua method bertukar JSON
 // string sesuai CONTRACT.md; kegagalan dikembalikan sebagai error.
@@ -580,7 +580,11 @@ func (a *App) RunHarness(id, template, prompt, cwd string) error {
 
 // ChatComplete memanggil provider OpenAI-compatible dengan streaming SSE.
 // API key diambil dari secret store nama "provider" di Go, tidak pernah dari
-// frontend. Event "chat:<id>" payload {type:"chunk"|"done"|"error", data?}.
+// frontend. Event "chat:<id>" payload {type:"chunk"|"done"|"error", data?};
+// hasil return adalah teks jawaban polos (bukan JSON). v2.2.0: reqJSON boleh
+// memuat "effort":"low|medium|high" dan "images":[dataURI,...]; bila effort
+// ditolak provider lalu diulangi tanpa effort, event done memuat field
+// tambahan "note" berisi catatan retry (frontend lama mengabaikannya).
 func (a *App) ChatComplete(reqJSON string) (string, error) {
 	if err := a.ready(); err != nil {
 		return "", err
@@ -621,14 +625,19 @@ func (a *App) ChatComplete(reqJSON string) (string, error) {
 		a.chatMu.Unlock()
 		cancel()
 	}()
-	answer, err := a.chat.Complete(ctx, req, apiKey, func(chunk string) {
+	answer, note, err := a.chat.CompleteDetailed(ctx, req, apiKey, func(chunk string) {
 		emitChat("chunk", chunk)
 	})
 	if err != nil {
 		emitChat("error", err.Error())
 		return "", err
 	}
-	emitChat("done", "")
+	if note != "" {
+		payload, _ := json.Marshal(map[string]any{"type": "done", "data": "", "note": note})
+		a.emit("chat:"+req.ID, string(payload))
+	} else {
+		emitChat("done", "")
+	}
 	return answer, nil
 }
 
@@ -678,6 +687,31 @@ func (a *App) TestConnection(baseURL, model string) (string, error) {
 		return jsonString(chat.TestResult{OK: false, Message: "Gagal membaca API key tersimpan: " + err.Error()})
 	}
 	res := a.chat.TestConnection(context.Background(), baseURL, model, apiKey)
+	return jsonString(res)
+}
+
+// GenerateImage membuat gambar lewat POST {baseURL}/images/generations
+// (v2.2.0). reqJSON {baseURL, model, prompt}; API key dari secret store nama
+// "provider", tidak pernah dari frontend. Hasil JSON selalu
+// {"ok":true,"image":"data:image/png;base64,..."|url} atau
+// {"ok":false,"message":"..."} — kegagalan provider/validasi dilaporkan
+// ok=false + pesan jelas, bukan error binding.
+func (a *App) GenerateImage(reqJSON string) (string, error) {
+	fail := func(msg string) (string, error) {
+		return jsonString(chat.ImageResult{OK: false, Message: msg})
+	}
+	if err := a.ready(); err != nil {
+		return fail("Penyimpanan aplikasi belum siap: " + err.Error())
+	}
+	var req chat.ImageRequest
+	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
+		return fail("Permintaan gambar tidak valid: " + err.Error())
+	}
+	apiKey, err := a.secrets.Get("provider")
+	if err != nil {
+		return fail("Gagal membaca API key tersimpan: " + err.Error())
+	}
+	res := a.chat.GenerateImage(context.Background(), req, apiKey)
 	return jsonString(res)
 }
 

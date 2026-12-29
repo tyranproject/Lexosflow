@@ -46,6 +46,10 @@ export function FileOp(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['FileOp'](arg1, arg2, arg3, arg4);
 }
 
+export function GenerateImage(arg1) {
+  return window['go']['main']['App']['GenerateImage'](arg1);
+}
+
 export function GetState() {
   return window['go']['main']['App']['GetState']();
 }

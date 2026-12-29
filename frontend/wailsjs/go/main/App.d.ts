@@ -23,6 +23,8 @@ export function ExportState():Promise<string>;
 
 export function FileOp(arg1:string,arg2:string,arg3:string,arg4:string):Promise<void>;
 
+export function GenerateImage(arg1:string):Promise<string>;
+
 export function GetState():Promise<string>;
 
 export function Git(arg1:string,arg2:string,arg3:boolean):Promise<string>;

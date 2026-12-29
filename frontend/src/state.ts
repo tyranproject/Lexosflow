@@ -7,7 +7,11 @@ export interface Attachment { rel: string; content: string }
 export interface Message {
   id: string; role: 'user' | 'assistant' | 'system'; content: string; ts: number;
   attachments?: Attachment[]; memoriesUsed?: string[];
+  /** Gambar terlampir / hasil pembuatan gambar: data URI data:image/... saja. */
+  images?: string[];
 }
+/** Level usaha (effort) chat: dikirim ke backend sebagai field "effort". */
+export type Effort = 'low' | 'medium' | 'high';
 export interface Session { id: string; title: string; harness: string; model: string; messages: Message[] }
 export interface Task {
   id: string; ticket: string; title: string; description: string; status: TaskStatus;
@@ -38,7 +42,16 @@ export interface PerProject {
 export interface Project { id: string; name: string; path: string; sample?: boolean }
 export interface Settings {
   providerName: string; theme: 'dark' | 'light';
+  /**
+   * SATU-SATUNYA sumber kebenaran model aktif: badge header, pemilih model
+   * di composer chat, Settings, dan model yang dipakai mengirim pesan
+   * semuanya membaca/menulis field ini (lihat activeModel). Session.model
+   * hanya cermin lama untuk kompatibilitas, tidak pernah dipakai mengirim.
+   * Begitu pula harness: hanya settings.harness yang berlaku; diubah di
+   * Settings, ditampilkan sebagai badge di chat (tanpa pemilih duplikat).
+   */
   baseURL: string; model: string; harness: string;
+  effort: Effort;
   templates: { claude: string; opencode: string; pi: string };
   approvals: boolean; accent: string; density: 'nyaman' | 'rapat';
   extensionsEnabled: Record<ExtId, boolean>;
@@ -74,7 +87,7 @@ export function defaultSettings(): Settings {
   return {
     providerName: '', theme: 'dark',
     baseURL: 'https://api.openai.com/v1', model: 'gpt-4o-mini',
-    harness: 'builtin',
+    harness: 'builtin', effort: 'medium',
     templates: { claude: 'claude -p {prompt}', opencode: 'opencode run {prompt}', pi: 'pi -p {prompt}' },
     approvals: true, accent: '#7c9aff', density: 'nyaman',
     extensionsEnabled: { prd: false, vibe: false, uicraft: false, design: false, rewrite: false, notion: false, companion: false },
@@ -84,6 +97,24 @@ export function defaultSettings(): Settings {
 }
 export function emptyState(): AppState {
   return { version: 2, projects: [], activeProjectId: '', perProject: {}, settings: defaultSettings() };
+}
+
+/**
+ * Model aktif tunggal. Badge header, composer chat, dan pengiriman pesan
+ * WAJIB memakai nilai ini agar tidak pernah ada dua model berbeda.
+ */
+export function activeModel(settings: Settings): string {
+  return settings.model.trim();
+}
+
+export const HARNESSES: { id: string; label: string }[] = [
+  { id: 'builtin', label: 'Built-in (API)' },
+  { id: 'claude', label: 'Claude Code' },
+  { id: 'opencode', label: 'OpenCode' },
+  { id: 'pi', label: 'Pi' },
+];
+export function harnessLabel(id: string): string {
+  return HARNESSES.find((h) => h.id === id)?.label ?? id;
 }
 
 /* ---------- Validasi/normalisasi ketat (state disk & impor) ---------- */
@@ -140,9 +171,16 @@ function normalizeMessage(raw: unknown): Message | null {
         .filter((a) => typeof a.rel === 'string' && typeof a.content === 'string')
         .map((a) => ({ rel: a.rel as string, content: a.content as string }))
     : undefined;
+  // Gambar pesan hanya diterima sebagai data URI gambar raster yang wajar
+  // ukurannya; URL lain (http/javascript/dll) dibuang saat normalisasi.
+  const images = Array.isArray(raw.images)
+    ? raw.images.filter((x): x is string => typeof x === 'string'
+        && /^data:image\/(png|jpeg|jpg|gif|webp|svg\+xml)[;,]/i.test(x) && x.length <= 8_000_000).slice(0, 4)
+    : [];
   return {
     id: asStr(raw.id) || uid(), role, content: raw.content, ts: asNum(raw.ts),
     ...(attachments?.length ? { attachments } : {}),
+    ...(images.length ? { images } : {}),
     ...(Array.isArray(raw.memoriesUsed) ? { memoriesUsed: asStrArr(raw.memoriesUsed) } : {}),
   };
 }
@@ -217,6 +255,7 @@ function normalizeSettings(raw: unknown): Settings {
     baseURL: asStr(raw.baseURL, d.baseURL) || d.baseURL,
     model: asStr(raw.model, d.model) || d.model,
     harness: asStr(raw.harness, d.harness) || d.harness,
+    effort: raw.effort === 'low' || raw.effort === 'high' ? raw.effort : 'medium',
     templates: {
       claude: asStr(tpl.claude, d.templates.claude),
       opencode: asStr(tpl.opencode, d.templates.opencode),
@@ -423,6 +462,7 @@ export function demoState(): AppState {
     messages: [
       { id: uid(), role: 'user', content: 'Bantu pecah fitur checkout jadi task yang bisa dikerjakan satu per satu.', ts: t - 3600000 },
       { id: uid(), role: 'assistant', content: 'Usulan pecahan task:\n1. Form alamat pengiriman dengan validasi\n2. Hitung ongkir per zona\n3. Integrasi payment gateway sandbox\n4. Halaman konfirmasi pesanan\n5. Tes end-to-end alur checkout\n\nKlik **Create Task** untuk memasukkannya ke Backlog setelah review.', ts: t - 3500000, memoriesUsed: ['Checkout memakai payment gateway sandbox dulu sebelum produksi'] },
+      { id: uid(), role: 'assistant', content: 'Contoh pratinjau SVG dan blok kode [simulasi]:\n\n```svg\n<svg xmlns="http://www.w3.org/2000/svg" width="220" height="90" viewBox="0 0 220 90"><rect width="220" height="90" rx="12" fill="#2a3350"/><circle cx="45" cy="45" r="22" fill="#7c9aff"/><text x="80" y="52" font-family="sans-serif" font-size="16" fill="#ffffff">Lexosflow</text></svg>\n```\n\n```ts\nconst tarif: Record<string, number> = { A: 9000, B: 14000, C: 22000 };\nexport const ongkir = (kg: number, zona: string) => Math.ceil(kg) * (tarif[zona] ?? 9000);\n```', ts: t - 3400000 },
     ],
   };
   const mkTask = (partial: Partial<Task>, i: number): Task => ({

@@ -19,7 +19,7 @@ kamu percaya sumber file-nya.
 
 ## Versi installer (Windows)
 
-Selain portable, ada `Lexosflow-Setup-2.1.1.exe` — installer per-user
+Selain portable, ada `Lexosflow-Setup-2.2.0.exe` — installer per-user
 **tanpa hak administrator** yang memasang Lexosflow ke
 `%LOCALAPPDATA%\Programs\Lexosflow`, membuat shortcut Desktop dan Start
 Menu, dan mendaftarkan entri uninstall di *Settings → Installed apps*.
@@ -49,7 +49,7 @@ Soal data — ini yang terpenting:
 - Installer memeriksa keberadaan Microsoft Edge WebView2 Runtime; bila
   belum ada, ia memberi tahu dan menawarkan membuka halaman unduh resmi
   Microsoft — ia tidak mengunduh apa pun secara diam-diam.
-- Instalasi senyap juga bisa: `Lexosflow-Setup-2.1.1.exe /S`.
+- Instalasi senyap juga bisa: `Lexosflow-Setup-2.2.0.exe /S`.
 
 Membangun ulang installer dari kode sumber: pasang
 [NSIS](https://nsis.sourceforge.io/Download) (pastikan `makensis` ada di
@@ -59,7 +59,7 @@ PATH), pastikan `build\bin\Lexosflow.exe` sudah ada (lihat
 
 ```powershell
 makensis installer\Lexosflow.nsi
-# hasil: build\bin\Lexosflow-Setup-2.1.1.exe
+# hasil: build\bin\Lexosflow-Setup-2.2.0.exe
 ```
 
 ## Membangun dari kode sumber (Windows)
@@ -95,17 +95,26 @@ dikenal.
 
 ## Fitur per menu
 
-- **Top bar** — project switcher, tombol Files, pencarian **Ctrl+P**
-  (file/task/pesan/memory proyek aktif), pilihan harness, ikon
-  matahari/bulan untuk tema terang/gelap (pilihan tersimpan), Settings.
+- **Top bar** — logo Lexosflow, project switcher, pencarian **Ctrl+P**
+  (file/task/pesan/memory proyek aktif), badge model aktif (sama persis
+  dengan model di composer chat), ikon matahari/bulan untuk tema
+  terang/gelap (pilihan tersimpan), Settings. Menu Files ada di sidebar.
 - **Projects** — tambah folder (Browse/ketik path/buat folder), switch, edit
   nama, hapus dari daftar (folder di disk tidak dihapus), proyek contoh
   nyata berlabel [Contoh]. State tiap proyek terpisah.
 - **Chat** — sesi per proyek, mention `@file` dengan konteks isi file,
-  Brainstorm → Create Task (review draft sebelum masuk Backlog), ganti
-  harness (Built-in BYOK / Claude Code / OpenCode / Pi) tanpa kehilangan
-  konteks, indikator house rules & memory terpakai, compact session.
-  Tanpa API key: mode lokal berbasis aturan, dilabeli jujur.
+  Brainstorm → Create Task (review draft sebelum masuk Backlog), harness
+  satu sumber di Settings (Built-in BYOK / Claude Code / OpenCode / Pi),
+  indikator house rules & memory terpakai, compact session. Composer ala
+  AI coding: tombol Plus untuk upload file teks (maks 200KB/file) dan
+  gambar (maks 4, tiap maks 5MB, terkirim sebagai konteks vision),
+  pemilih model dari provider tersimpan + Refresh + ketik manual, level
+  bekerja Low/Medium/High (reasoning_effort bila provider mendukung),
+  dan mode **Buat gambar** lewat endpoint `/images/generations` provider
+  (perlu model pendukung; gagal dilaporkan jelas). Blok kode SVG dari
+  agent dirender jadi gambar aman + unduh/simpan ke proyek; blok kode
+  punya tombol salin/unduh. Tanpa API key: mode lokal berbasis aturan,
+  dilabeli jujur.
 - **Board / List** — kolom Backlog → Queue → In Progress → Waiting
   Approval → Done → Archived, drag-drop, New Task lengkap (prioritas
   P1–P3, acceptance criteria, agent context, nomor tiket), preflight untuk
@@ -129,7 +138,8 @@ dikenal.
   **Refresh** yang mengambil daftar model dari provider (endpoint `/models`
   OpenAI-compatible) menjadi pilihan dropdown; isian manual tetap bisa
   diketik bila provider tidak mendukung daftar model. Tes koneksi asli,
-  preset OpenAI/DeepSeek/Ollama, template harness CLI + deteksi CLI,
+  preset sekali klik 9Router/OpenRouter/Gemini/OpenAI/Groq/Ollama/LM
+  Studio/Kustom, template harness CLI + deteksi CLI,
   persetujuan, tema terang/gelap + warna aksen + kepadatan, MCP server
   lokal, panel **Update** dan panel **Laporan Bug & Saran** yang terpisah,
   ekspor/impor workspace, reset. Diagnostik pada laporan bug (versi, OS,

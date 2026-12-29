@@ -1,6 +1,13 @@
 // Package chat memanggil API AI OpenAI-compatible:
-// POST {baseURL}/chat/completions (stream SSE) dan GET {baseURL}/models.
+// POST {baseURL}/chat/completions (stream SSE), GET {baseURL}/models, dan
+// POST {baseURL}/images/generations (GenerateImage, v2.2.0).
 // API key diambil pemanggil dari secret store; paket ini tidak menyimpannya.
+//
+// v2.2.0: Request menerima effort ("low"|"medium"|"high" -> reasoning_effort;
+// bila provider menolaknya dengan HTTP 400 yang menyebut
+// reasoning_effort/parameter, permintaan diulangi sekali tanpa effort dan
+// CompleteDetailed mengembalikan catatan retry) dan images (data URI gambar
+// yang ditempel sebagai content parts image_url pada pesan user terakhir).
 //
 // Keamanan (v2.1.0):
 //   - Base URL wajib https, kecuali host lokal (localhost/127.0.0.1/::1,
@@ -17,6 +24,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -42,6 +50,29 @@ type Request struct {
 	Model       string    `json:"model"`
 	Messages    []Message `json:"messages"`
 	Temperature *float64  `json:"temperature,omitempty"`
+	// Effort opsional (v2.2.0): "low", "medium", atau "high"; dikirim
+	// sebagai reasoning_effort. Kosong = tidak dikirim.
+	Effort string `json:"effort,omitempty"`
+	// Images opsional (v2.2.0): data URI gambar (maks 4, tiap maks ~5 MB,
+	// png/jpeg/webp/gif) yang ditempel ke pesan user terakhir sebagai
+	// content parts image_url.
+	Images []string `json:"images,omitempty"`
+}
+
+// ImageRequest adalah permintaan GenerateImage dari frontend.
+type ImageRequest struct {
+	BaseURL string `json:"baseURL"`
+	Model   string `json:"model"`
+	Prompt  string `json:"prompt"`
+}
+
+// ImageResult adalah hasil GenerateImage: kontrak binding frontend
+// {"ok":true,"image":"data:image/png;base64,..."|url} atau
+// {"ok":false,"message":"..."}.
+type ImageResult struct {
+	OK      bool   `json:"ok"`
+	Image   string `json:"image,omitempty"`
+	Message string `json:"message,omitempty"`
 }
 
 // TestResult adalah hasil TestConnection.
@@ -70,6 +101,13 @@ const (
 	minTemperature    = 0.0
 	maxTemperature    = 2.0
 	maxRedirects      = 5
+
+	// v2.2.0: gambar lampiran chat dan generate gambar.
+	maxImages             = 4
+	maxImageDataURIBytes  = 5 << 20  // ~5 MB per data URI gambar
+	maxImageResponseBytes = 24 << 20 // respons images/generations (b64 besar)
+	maxPromptBytes        = 32 << 10 // prompt generate gambar
+	imageTimeout          = 2 * time.Minute
 )
 
 // Client adalah klien API AI; HTTP bisa diganti untuk test.
@@ -195,30 +233,207 @@ func validateRequest(req Request) error {
 			return fmt.Errorf("temperature harus antara %.1f dan %.1f", minTemperature, maxTemperature)
 		}
 	}
+	if _, err := normalizeEffort(req.Effort); err != nil {
+		return err
+	}
+	return validateImages(req)
+}
+
+// normalizeEffort memeriksa effort: kosong berarti tidak dikirim; nilai
+// valid hanya low/medium/high (huruf besar/kecil dan spasi tepi ditoleransi).
+func normalizeEffort(effort string) (string, error) {
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	switch effort {
+	case "", "low", "medium", "high":
+		return effort, nil
+	default:
+		return "", fmt.Errorf("effort tidak valid: %q (pilih low, medium, atau high)", effort)
+	}
+}
+
+// imageDataURIPrefixes adalah format gambar lampiran yang diterima.
+var imageDataURIPrefixes = []string{
+	"data:image/png;base64,",
+	"data:image/jpeg;base64,",
+	"data:image/webp;base64,",
+	"data:image/gif;base64,",
+}
+
+// validateImages membatasi gambar lampiran chat (v2.2.0): maks 4 gambar,
+// tiap data URI maks ~5 MB, hanya png/jpeg/webp/gif base64 yang benar-benar
+// bisa di-decode, dan harus ada pesan user untuk menempelkannya.
+func validateImages(req Request) error {
+	if len(req.Images) == 0 {
+		return nil
+	}
+	if len(req.Images) > maxImages {
+		return fmt.Errorf("terlalu banyak gambar lampiran: %d (maks %d gambar)", len(req.Images), maxImages)
+	}
+	hasUser := false
+	for _, m := range req.Messages {
+		if m.Role == "user" {
+			hasUser = true
+			break
+		}
+	}
+	if !hasUser {
+		return errors.New("gambar lampiran membutuhkan pesan user; tulis pesan dulu baru lampirkan gambar")
+	}
+	for i, img := range req.Images {
+		img = strings.TrimSpace(img)
+		if len(img) > maxImageDataURIBytes {
+			return fmt.Errorf("gambar lampiran ke-%d terlalu besar (maks ~5 MB per gambar); perkecil atau kompres gambarnya", i+1)
+		}
+		payload := ""
+		for _, prefix := range imageDataURIPrefixes {
+			if strings.HasPrefix(img, prefix) {
+				payload = strings.TrimPrefix(img, prefix)
+				break
+			}
+		}
+		if payload == "" {
+			return fmt.Errorf("gambar lampiran ke-%d tidak valid: harus data URI gambar png, jpeg, webp, atau gif (data:image/...;base64,...)", i+1)
+		}
+		if _, err := base64.StdEncoding.DecodeString(payload); err != nil {
+			return fmt.Errorf("gambar lampiran ke-%d rusak: isi base64 tidak bisa dibaca", i+1)
+		}
+	}
 	return nil
+}
+
+// wireMessage adalah bentuk pesan yang dikirim ke provider; Content string
+// biasa, atau []contentPart untuk pesan user terakhir bergambar.
+type wireMessage struct {
+	Role    string `json:"role"`
+	Content any    `json:"content"`
+}
+
+type contentPart struct {
+	Type     string         `json:"type"`
+	Text     string         `json:"text,omitempty"`
+	ImageURL *imageURLValue `json:"image_url,omitempty"`
+}
+
+type imageURLValue struct {
+	URL string `json:"url"`
+}
+
+// buildWireMessages mengubah pesan frontend menjadi bentuk provider. Bila
+// ada gambar, pesan user TERAKHIR menjadi content parts
+// [{type:text,...},{type:image_url,image_url:{url:dataURI}},...]; bagian
+// teks dilewati bila kosong agar provider yang menolak teks kosong tetap
+// menerima gambarnya. Pesan lain tetap string seperti sebelumnya.
+func buildWireMessages(req Request) []wireMessage {
+	lastUser := -1
+	if len(req.Images) > 0 {
+		for i := len(req.Messages) - 1; i >= 0; i-- {
+			if req.Messages[i].Role == "user" {
+				lastUser = i
+				break
+			}
+		}
+	}
+	out := make([]wireMessage, len(req.Messages))
+	for i, m := range req.Messages {
+		if i != lastUser {
+			out[i] = wireMessage{Role: m.Role, Content: m.Content}
+			continue
+		}
+		parts := make([]contentPart, 0, len(req.Images)+1)
+		if m.Content != "" {
+			parts = append(parts, contentPart{Type: "text", Text: m.Content})
+		}
+		for _, img := range req.Images {
+			parts = append(parts, contentPart{
+				Type:     "image_url",
+				ImageURL: &imageURLValue{URL: strings.TrimSpace(img)},
+			})
+		}
+		out[i] = wireMessage{Role: m.Role, Content: parts}
+	}
+	return out
+}
+
+// redactSecret membuang API key dari cuplikan respons provider bila provider
+// menggemakannya di pesan error, agar key tidak bocor ke frontend/log.
+func redactSecret(s, apiKey string) string {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" {
+		return s
+	}
+	return strings.ReplaceAll(s, apiKey, "***")
+}
+
+// providerError adalah penolakan HTTP dari provider; snippet sudah
+// dibersihkan dari API key. Dipakai CompleteDetailed untuk memutuskan
+// retry tanpa reasoning_effort.
+type providerError struct {
+	status  int
+	snippet string
+}
+
+func (e *providerError) Error() string {
+	if e.snippet == "" {
+		return fmt.Sprintf("provider menolak (HTTP %d)", e.status)
+	}
+	return fmt.Sprintf("provider menolak (HTTP %d): %s", e.status, e.snippet)
 }
 
 // Complete menjalankan chat streaming; onChunk dipanggil per potongan teks.
 // Mengembalikan jawaban final utuh. Membatalkan ctx menghentikan permintaan
 // ke provider; error yang dikembalikan membungkus ctx.Err().
 func (c *Client) Complete(ctx context.Context, req Request, apiKey string, onChunk func(string)) (string, error) {
+	text, _, err := c.CompleteDetailed(ctx, req, apiKey, onChunk)
+	return text, err
+}
+
+// CompleteDetailed seperti Complete, ditambah catatan (note) untuk frontend:
+// terisi bila effort ditolak provider (HTTP 400 menyebut
+// reasoning_effort/parameter) lalu permintaan diulangi SEKALI tanpa
+// reasoning_effort. Retry aman dari chunk ganda karena penolakan HTTP
+// terjadi sebelum streaming dimulai.
+func (c *Client) CompleteDetailed(ctx context.Context, req Request, apiKey string, onChunk func(string)) (string, string, error) {
 	base, err := validateBaseURL(req.BaseURL)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err := validateRequest(req); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if strings.TrimSpace(apiKey) == "" && !isLocalBase(base) {
-		return "", errors.New("API key belum diatur; isi di Settings → Providers")
+		return "", "", errors.New("API key belum diatur; isi di Settings → Providers")
 	}
+	effort, _ := normalizeEffort(req.Effort) // sudah divalidasi validateRequest
+	text, err := c.completeOnce(ctx, base, req, apiKey, effort, onChunk)
+	if err == nil || effort == "" {
+		return text, "", err
+	}
+	var perr *providerError
+	if !errors.As(err, &perr) || perr.status != http.StatusBadRequest {
+		return text, "", err
+	}
+	snippet := strings.ToLower(perr.snippet)
+	if !strings.Contains(snippet, "reasoning_effort") && !strings.Contains(snippet, "parameter") {
+		return text, "", err
+	}
+	note := "Provider tidak mendukung reasoning_effort untuk model ini; jawaban dibuat tanpa effort."
+	text, err = c.completeOnce(ctx, base, req, apiKey, "", onChunk)
+	return text, note, err
+}
+
+// completeOnce menjalankan satu permintaan /chat/completions; effort kosong
+// berarti reasoning_effort tidak dikirim.
+func (c *Client) completeOnce(ctx context.Context, base string, req Request, apiKey, effort string, onChunk func(string)) (string, error) {
 	body := map[string]any{
 		"model":    req.Model,
-		"messages": req.Messages,
+		"messages": buildWireMessages(req),
 		"stream":   true,
 	}
 	if req.Temperature != nil {
 		body["temperature"] = *req.Temperature
+	}
+	if effort != "" {
+		body["reasoning_effort"] = effort
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
@@ -245,7 +460,10 @@ func (c *Client) Complete(ctx context.Context, req Request, apiKey string, onChu
 		if rerr != nil {
 			return "", fmt.Errorf("provider menolak (HTTP %d) dan isi respons gagal dibaca: %w", resp.StatusCode, rerr)
 		}
-		return "", fmt.Errorf("provider menolak (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return "", &providerError{
+			status:  resp.StatusCode,
+			snippet: redactSecret(strings.TrimSpace(string(snippet)), apiKey),
+		}
 	}
 	// Sebagian provider mengabaikan stream dan membalas JSON biasa.
 	if strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
@@ -395,7 +613,7 @@ func (c *Client) ListModels(ctx context.Context, baseURL, apiKey string) ModelsR
 		return fail("Gagal membaca respons daftar model dari provider: " + err.Error())
 	}
 	if resp.StatusCode != http.StatusOK {
-		snippet := strings.TrimSpace(string(data))
+		snippet := redactSecret(strings.TrimSpace(string(data)), apiKey)
 		if len(snippet) > 300 {
 			snippet = snippet[:300]
 		}
@@ -440,4 +658,107 @@ func (c *Client) TestConnection(ctx context.Context, baseURL, model, apiKey stri
 		}
 	}
 	return TestResult{OK: true, Message: msg, Models: res.Models}
+}
+
+// GenerateImage memanggil POST {baseURL}/images/generations (v2.2.0) dengan
+// API key tersimpan dan header yang sama seperti chat (termasuk kebijakan
+// redirect aman dan kewajiban https kecuali lokal). Hasil selalu
+// ImageResult: ok=true + image (data URI png dari b64_json, atau url dari
+// provider), atau ok=false + pesan bahasa Indonesia yang jelas (status HTTP
+// + cuplikan aman tanpa API key). Timeout 2 menit; respons dibatasi
+// maxImageResponseBytes.
+func (c *Client) GenerateImage(ctx context.Context, req ImageRequest, apiKey string) ImageResult {
+	fail := func(msg string) ImageResult {
+		return ImageResult{OK: false, Message: msg}
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		return fail("Model gambar belum diisi. Isi nama model gambar di Settings → Providers (mis. model image provider Anda), lalu coba lagi.")
+	}
+	if len(model) > maxModelNameBytes {
+		return fail(fmt.Sprintf("Nama model gambar terlalu panjang (maks %d karakter).", maxModelNameBytes))
+	}
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt == "" {
+		return fail("Prompt gambar kosong. Tulis deskripsi gambar yang ingin dibuat.")
+	}
+	if len(prompt) > maxPromptBytes {
+		return fail(fmt.Sprintf("Prompt gambar terlalu panjang (maks %d byte); persingkat deskripsinya.", maxPromptBytes))
+	}
+	base, err := validateBaseURL(req.BaseURL)
+	if err != nil {
+		return fail(err.Error())
+	}
+	if strings.TrimSpace(apiKey) == "" && !isLocalBase(base) {
+		return fail("API key belum diatur; isi di Settings → Providers")
+	}
+	payload, err := json.Marshal(map[string]any{
+		"model":  model,
+		"prompt": prompt,
+		"n":      1,
+	})
+	if err != nil {
+		return fail("Permintaan gambar tidak bisa disusun: " + err.Error())
+	}
+	ctx, cancel := context.WithTimeout(ctx, imageTimeout)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/images/generations", bytes.NewReader(payload))
+	if err != nil {
+		return fail("Base URL provider tidak bisa dipakai: " + err.Error())
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	setAuthHeaders(httpReq.Header, apiKey)
+	httpReq.Header.Set("Accept", "application/json")
+	resp, err := c.httpClient().Do(httpReq)
+	if err != nil {
+		if ctx.Err() != nil {
+			return fail("Membuat gambar dibatalkan atau kehabisan waktu (2 menit). Periksa koneksi dan Base URL, lalu coba lagi.")
+		}
+		return fail("Tidak bisa menghubungi provider untuk membuat gambar: " + redactSecret(err.Error(), apiKey))
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageResponseBytes+1))
+	if err != nil {
+		if ctx.Err() != nil {
+			return fail("Membuat gambar dibatalkan atau kehabisan waktu (2 menit). Periksa koneksi dan Base URL, lalu coba lagi.")
+		}
+		return fail("Gagal membaca respons gambar dari provider: " + err.Error())
+	}
+	if len(data) > maxImageResponseBytes {
+		return fail(fmt.Sprintf("Respons gambar dari provider terlalu besar (maks %d MB).", maxImageResponseBytes>>20))
+	}
+	if resp.StatusCode != http.StatusOK {
+		snippet := redactSecret(strings.TrimSpace(string(data)), apiKey)
+		if len(snippet) > 300 {
+			snippet = snippet[:300]
+		}
+		if snippet == "" {
+			return fail(fmt.Sprintf("Provider menolak permintaan gambar (HTTP %d). Periksa Base URL, API key, dan nama model gambar.", resp.StatusCode))
+		}
+		return fail(fmt.Sprintf("Provider menolak permintaan gambar (HTTP %d): %s", resp.StatusCode, snippet))
+	}
+	var parsed struct {
+		Data []struct {
+			B64JSON string `json:"b64_json"`
+			URL     string `json:"url"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil || len(parsed.Data) == 0 {
+		return fail("Respons gambar dari provider tidak dikenali (bukan format OpenAI-compatible data[0].b64_json/url). Periksa apakah model ini memang model gambar.")
+	}
+	first := parsed.Data[0]
+	if b64 := strings.TrimSpace(first.B64JSON); b64 != "" {
+		if _, err := base64.StdEncoding.DecodeString(b64); err != nil {
+			return fail("Provider mengembalikan data gambar (b64_json) yang rusak dan tidak bisa dibaca.")
+		}
+		return ImageResult{OK: true, Image: "data:image/png;base64," + b64}
+	}
+	if imgURL := strings.TrimSpace(first.URL); imgURL != "" {
+		u, err := url.Parse(imgURL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "data") {
+			return fail("Provider mengembalikan URL gambar yang tidak valid.")
+		}
+		return ImageResult{OK: true, Image: imgURL}
+	}
+	return fail("Provider tidak mengembalikan gambar (data kosong). Periksa apakah model ini memang model gambar.")
 }

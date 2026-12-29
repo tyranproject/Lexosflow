@@ -7,7 +7,7 @@ export interface DirEntry { name: string; rel: string; isDir: boolean; size: num
 export interface SearchHit { rel: string; line?: number; preview?: string }
 export interface GitResult { stdout: string; stderr: string; exit: number }
 export interface ProcEvent { type: 'stdout' | 'stderr' | 'exit'; data?: string; exit?: number }
-export interface ChatEvent { type: 'chunk' | 'done' | 'error'; data?: string }
+export interface ChatEvent { type: 'chunk' | 'done' | 'error'; data?: string; note?: string }
 export interface AnalyzeFinding { line: number; severity: string; rule: string; message: string; fix?: string }
 export interface McpAudit { time: string; tool: string; detail: string; ok: boolean }
 
@@ -121,7 +121,7 @@ export const bridge = {
 
   async appInfo(): Promise<AppInfo> {
     if (isWails()) return parse(await app().AppInfo(), {} as AppInfo);
-    return { version: '2.1.1-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
+    return { version: '2.2.0-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
       shells: [{ id: 'bash', label: 'bash (simulasi)', available: true }, { id: 'powershell', label: 'PowerShell (simulasi)', available: true }, { id: 'cmd', label: 'CMD (simulasi)', available: false }] };
   },
   async getState(): Promise<string> {
@@ -230,10 +230,23 @@ export const bridge = {
     const t = demoTimers.get(id);
     if (t) { clearInterval(t); demoTimers.delete(id); }
   },
-  async chatComplete(req: { id: string; baseURL: string; model: string; messages: { role: string; content: string }[] }): Promise<string> {
+  /**
+   * Kontrak backend ChatComplete (reqJSON): { id, baseURL, model, messages,
+   * effort: "low"|"medium"|"high", images: [dataURI, ...] }.
+   * effort/images opsional agar pemanggil lama (Board) tetap valid.
+   */
+  async chatComplete(req: {
+    id: string; baseURL: string; model: string;
+    messages: { role: string; content: string }[];
+    effort?: string; images?: string[];
+  }): Promise<string> {
     if (isWails()) return String((await app().ChatComplete(JSON.stringify(req))) ?? '');
     const last = req.messages[req.messages.length - 1]?.content ?? '';
-    const answer = `[Simulasi pratinjau — model ${req.model}] Menjawab: "${last.slice(0, 100)}". Di aplikasi Wails, jawaban ini datang dari provider yang Anda atur di Settings dengan API key dari secret store.`;
+    const extra = [
+      req.effort ? `effort=${req.effort}` : '',
+      req.images?.length ? `${req.images.length} gambar terlampir` : '',
+    ].filter(Boolean).join(', ');
+    const answer = `[Simulasi pratinjau — model ${req.model}${extra ? `, ${extra}` : ''}] Menjawab: "${last.slice(0, 100)}". Di aplikasi Wails, jawaban ini datang dari provider yang Anda atur di Settings dengan API key dari secret store.`;
     const words = answer.split(' ');
     demoActiveChatId = req.id;
     for (let i = 0; i < words.length; i += 6) {
@@ -331,11 +344,45 @@ export const bridge = {
     if (isWails()) return parse(await app().CheckUpdate(url), { ok: false, message: 'Tidak ada respons', updateAvailable: false });
     if (!url) return { ok: false, message: '[simulasi] URL update kosong — pemeriksaan nonaktif di pratinjau.', updateAvailable: false };
     await delay(300);
-    return { ok: true, latest: '2.1.1', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
+    return { ok: true, latest: '2.2.0', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
   },
   async listModels(baseURL: string): Promise<{ ok: boolean; models: string[]; message: string }> {
     if (isWails()) return parse(await app().ListModels(baseURL), { ok: false, models: [] as string[], message: 'Tidak ada respons' });
     return { ok: false, models: [], message: '[simulasi] daftar model tidak tersedia di pratinjau' };
+  },
+  /**
+   * Buat gambar dari prompt lewat binding Go GenerateImage(baseURL, model, prompt).
+   * Mengembalikan data URI gambar (atau URL http/https bila backend memberi URL).
+   * Memakai model aktif apa adanya: provider/model harus mendukung pembuatan
+   * gambar, kalau tidak backend mengembalikan error yang diteruskan ke chat.
+   */
+  async generateImage(baseURL: string, model: string, prompt: string): Promise<string> {
+    if (isWails()) {
+      const raw = await app().GenerateImage(JSON.stringify({ baseURL, model, prompt }));
+      const s = typeof raw === 'string' ? raw.trim() : '';
+      if (/^data:image\//i.test(s) || /^https?:\/\//i.test(s)) return s;
+      // Terima juga JSON { dataURI | url | image | b64_json | base64 }.
+      const obj = parse<Record<string, unknown>>(raw, {});
+      if (obj.ok === false && typeof obj.message === 'string' && obj.message) throw new Error(obj.message);
+      for (const k of ['dataURI', 'dataUri', 'url', 'image']) {
+        const v = obj[k];
+        if (typeof v === 'string' && (/^data:image\//i.test(v) || /^https?:\/\//i.test(v))) return v;
+      }
+      for (const k of ['b64_json', 'base64']) {
+        const v = obj[k];
+        if (typeof v === 'string' && v.length > 100) return `data:image/png;base64,${v}`;
+      }
+      // String base64 polos dari backend dianggap PNG.
+      if (s.length > 100 && /^[A-Za-z0-9+/=\s]+$/.test(s)) return `data:image/png;base64,${s.replace(/\s+/g, '')}`;
+      throw new Error('Backend tidak mengembalikan gambar yang dikenal (bukan data URI/URL/base64).');
+    }
+    await delay(500);
+    const esc = prompt.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').slice(0, 90);
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360">`
+      + `<rect width="640" height="360" fill="#2a3350"/><circle cx="320" cy="140" r="56" fill="#7c9aff"/>`
+      + `<text x="320" y="245" text-anchor="middle" font-family="sans-serif" font-size="20" fill="#ffffff">[simulasi] gambar pratinjau</text>`
+      + `<text x="320" y="280" text-anchor="middle" font-family="sans-serif" font-size="14" fill="#c9d4f2">model ${model.replace(/[<>&]/g, '')}: ${esc}</text></svg>`;
+    return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
   },
   async cancelChat(): Promise<void> {
     if (isWails()) { await app().CancelChat(); return; }

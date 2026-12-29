@@ -28,7 +28,7 @@ if errorlevel 1 (
   exit /b 1
 )
 echo.
-echo [OK] Selesai: build\bin\Lexosflow-Setup-2.1.1.exe
+echo [OK] Selesai: build\bin\Lexosflow-Setup-2.2.0.exe
 echo Catatan: installer ini belum ditandatangani digital, Windows SmartScreen mungkin memberi peringatan.
 start "" explorer "build\bin"
 pause

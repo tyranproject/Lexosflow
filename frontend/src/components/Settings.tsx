@@ -5,11 +5,56 @@ import { bridge, type McpAudit } from '../bridge';
 import { normalizeState, emptyState } from '../state';
 import { Badge, Field, Toggle } from './ui';
 
-const PRESETS = [
-  { label: 'OpenAI', baseURL: 'https://api.openai.com/v1', model: 'gpt-4o-mini' },
-  { label: 'DeepSeek', baseURL: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
-  { label: 'Ollama lokal', baseURL: 'http://localhost:11434/v1', model: 'llama3.1' },
+type ProviderPreset = {
+  label: string;
+  /** Nama yang diisi ke form; null untuk Kustom (tidak mengubah isian). */
+  providerName: string | null;
+  baseURL: string | null;
+  /** Base URL setara lain yang tetap dikenali sebagai preset ini. */
+  aliases?: string[];
+  note: string;
+  needsKey: boolean;
+};
+/** Preset hanya mengisi Nama Provider + Base URL. API key tidak pernah
+ *  ditanam, diubah, atau dihapus oleh preset. */
+const PRESETS: ProviderPreset[] = [
+  {
+    label: '9Router', providerName: '9Router', baseURL: 'http://localhost:20128/v1',
+    aliases: ['http://127.0.0.1:20128/v1'], needsKey: true,
+    note: 'API key diambil dari dashboard 9Router. Bila localhost gagal, coba http://127.0.0.1:20128/v1.',
+  },
+  {
+    label: 'OpenRouter', providerName: 'OpenRouter', baseURL: 'https://openrouter.ai/api/v1',
+    needsKey: true, note: 'API key diambil dari dashboard OpenRouter.',
+  },
+  {
+    label: 'Gemini', providerName: 'Gemini', baseURL: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    needsKey: true, note: 'API key diambil dari Google AI Studio.',
+  },
+  {
+    label: 'OpenAI', providerName: 'OpenAI', baseURL: 'https://api.openai.com/v1',
+    needsKey: true, note: 'API key diambil dari platform OpenAI.',
+  },
+  {
+    label: 'Groq', providerName: 'Groq', baseURL: 'https://api.groq.com/openai/v1',
+    needsKey: true, note: 'API key diambil dari console Groq.',
+  },
+  {
+    label: 'Ollama lokal', providerName: 'Ollama lokal', baseURL: 'http://localhost:11434/v1',
+    aliases: ['http://127.0.0.1:11434/v1'], needsKey: false,
+    note: 'Jalankan Ollama di komputer ini dulu; API key biasanya tidak diperlukan.',
+  },
+  {
+    label: 'LM Studio', providerName: 'LM Studio', baseURL: 'http://localhost:1234/v1',
+    aliases: ['http://127.0.0.1:1234/v1'], needsKey: false,
+    note: 'Jalankan server lokal LM Studio dulu; API key biasanya tidak diperlukan.',
+  },
+  {
+    label: 'Kustom', providerName: null, baseURL: null, needsKey: true,
+    note: 'Isi Nama Provider dan Base URL manual; memilih Kustom tidak mengubah isian saat ini.',
+  },
 ];
+const normalizeBaseURL = (url: string) => url.trim().toLowerCase().replace(/\/+$/, '');
 const SHORTCUTS: [string, string][] = [
   ['Ctrl+P', 'Pencarian proyek aktif (file, task, pesan, memory)'],
   ['Ctrl+S', 'Simpan file terbuka di Files'],
@@ -36,6 +81,8 @@ export default function Settings() {
   const [blocklistText, setBlocklistText] = useState(s.mcp.blocklist.join('\n'));
   const [updateResult, setUpdateResult] = useState('');
   const [updateAvailable, setUpdateAvailable] = useState(false);
+  const [presetMsg, setPresetMsg] = useState('');
+  const [customChosen, setCustomChosen] = useState(false);
   const [feedbackCat, setFeedbackCat] = useState('Bug');
   const [feedbackText, setFeedbackText] = useState('');
   const [includeDiag, setIncludeDiag] = useState(true);
@@ -54,6 +101,33 @@ export default function Settings() {
 
   const set = (fn: (d: typeof state) => void) => update(fn);
   const providerLabel = s.providerName.trim() || 'provider';
+
+  /** Preset terpilih terdeteksi dari Base URL saat ini; bila tidak ada yang
+   *  cocok (atau Kustom baru diklik), yang terpilih adalah Kustom. */
+  const detectedPreset = PRESETS.find((p) => p.baseURL !== null
+    && [p.baseURL, ...(p.aliases ?? [])].some((u) => normalizeBaseURL(u) === normalizeBaseURL(s.baseURL)));
+  const activePreset = customChosen || !detectedPreset
+    ? PRESETS[PRESETS.length - 1]
+    : detectedPreset;
+
+  /** Sekali klik: isi Nama + Base URL saja. Model, API key tersimpan, dan
+   *  key yang sedang diketik tidak disentuh. Kustom tidak mengubah apa pun. */
+  const applyPreset = (p: ProviderPreset) => {
+    if (p.providerName === null || p.baseURL === null) {
+      setCustomChosen(true);
+      setPresetMsg('Mode Kustom: isian tidak diubah. Sesuaikan Nama Provider dan Base URL manual, lalu isi API key dan klik Refresh pada Model.');
+      return;
+    }
+    setCustomChosen(false);
+    set((d) => { d.settings.providerName = p.providerName as string; d.settings.baseURL = p.baseURL as string; });
+    // Daftar model & hasil tes provider sebelumnya tidak berlaku lagi.
+    setModels([]);
+    setModelMsg('');
+    setTestResult('');
+    setPresetMsg(p.needsKey
+      ? `Preset ${p.label} terisi. Langkah berikutnya: isi API key, lalu klik Refresh pada Model untuk memilih model.`
+      : `Preset ${p.label} terisi. Langkah berikutnya: klik Refresh pada Model untuk memilih model (isi API key hanya bila provider memintanya).`);
+  };
 
   /** Key yang baru diketik disimpan aman dulu (backend hanya memakai key
    *  dari secret store). Mengembalikan true bila ada key baru yang disimpan. */
@@ -190,17 +264,22 @@ export default function Settings() {
       <section className="panel">
         <h3>Provider (harness bawaan)</h3>
         <div className="row-wrap">
-          <span className="hint">Preset pengisi form:</span>
+          <span className="hint">Preset provider (sekali klik, hanya mengisi Nama + Base URL):</span>
           {PRESETS.map((p) => (
-            <button key={p.label} className="btn btn-small" onClick={() => set((d) => { d.settings.providerName = p.label; d.settings.baseURL = p.baseURL; d.settings.model = p.model; })}>{p.label}</button>
+            <button key={p.label} type="button" aria-pressed={activePreset.label === p.label}
+              title={p.baseURL ?? 'Tidak mengubah isian'}
+              className={`btn btn-small${activePreset.label === p.label ? ' btn-accent' : ''}`}
+              onClick={() => applyPreset(p)}>{p.label}</button>
           ))}
         </div>
+        <p className="hint">{activePreset.note}</p>
+        {presetMsg && <p className="hint">{presetMsg}</p>}
         <div className="grid-2">
           <Field label="Nama Provider">
-            <input value={s.providerName} placeholder="mis. OpenAI, DeepSeek, Ollama lokal"
+            <input value={s.providerName} placeholder="mis. 9Router, OpenRouter, Gemini, Ollama lokal"
               onChange={(e) => set((d) => { d.settings.providerName = e.target.value; })} />
           </Field>
-          <Field label="Base URL (OpenAI-compatible)"><input value={s.baseURL} onChange={(e) => set((d) => { d.settings.baseURL = e.target.value; })} /></Field>
+          <Field label="Base URL (OpenAI-compatible)"><input value={s.baseURL} onChange={(e) => { setCustomChosen(false); set((d) => { d.settings.baseURL = e.target.value; }); }} /></Field>
           <Field label="Model" hint={modelMsg || 'Ketik manual, atau klik Refresh untuk mengambil daftar model dari provider.'}>
             <div className="row">
               <input className="grow" value={s.model} list="model-list" aria-label="Model"
