@@ -21,6 +21,8 @@ export function EnsureSampleProject():Promise<string>;
 
 export function ExportState():Promise<string>;
 
+export function ExtractFile(arg1:string,arg2:string):Promise<string>;
+
 export function FileOp(arg1:string,arg2:string,arg3:string,arg4:string):Promise<void>;
 
 export function GenerateImage(arg1:string):Promise<string>;
@@ -37,7 +39,7 @@ export function KillProcess(arg1:string):Promise<void>;
 
 export function ListDir(arg1:string,arg2:string):Promise<string>;
 
-export function ListModels(arg1:string):Promise<string>;
+export function ListModels(arg1:string,arg2:string):Promise<string>;
 
 export function MCPAudit():Promise<string>;
 
@@ -48,6 +50,8 @@ export function MCPStart(arg1:string):Promise<string>;
 export function MCPStatus():Promise<string>;
 
 export function MCPStop():Promise<void>;
+
+export function MigrateLegacySecret(arg1:string):Promise<void>;
 
 export function OpenReleasePage():Promise<void>;
 
@@ -71,6 +75,6 @@ export function SetSecret(arg1:string,arg2:string):Promise<void>;
 
 export function StartProcess(arg1:string,arg2:string,arg3:string,arg4:string,arg5:string):Promise<void>;
 
-export function TestConnection(arg1:string,arg2:string):Promise<string>;
+export function TestConnection(arg1:string,arg2:string,arg3:string):Promise<string>;
 
 export function WriteFile(arg1:string,arg2:string,arg3:string):Promise<void>;

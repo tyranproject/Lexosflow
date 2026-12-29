@@ -21,6 +21,11 @@ const Backend = backendName
 
 var nameRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
 
+// providerNameRe adalah nama secret API key per profil provider
+// (v2.3.0): "provider:<profileId>" dengan profileId huruf/angka/-/_
+// maks 64 karakter. Bentuk lain yang memuat ":" tetap ditolak.
+var providerNameRe = regexp.MustCompile(`^provider:[A-Za-z0-9_-]{1,64}$`)
+
 // Store menyimpan blob secret terenkripsi, satu file per nama.
 type Store struct {
 	dir string // <dataDir>/secrets
@@ -39,14 +44,19 @@ func New(dataDir string) (*Store, error) {
 }
 
 func validateName(name string) error {
-	if !nameRe.MatchString(name) || strings.Contains(name, "..") {
+	if strings.Contains(name, "..") ||
+		(!nameRe.MatchString(name) && !providerNameRe.MatchString(name)) {
 		return fmt.Errorf("nama secret tidak valid: %q", name)
 	}
 	return nil
 }
 
 func (s *Store) path(name string) string {
-	return filepath.Join(s.dir, name+".bin")
+	// ":" pada nama "provider:<id>" ilegal sebagai nama file Windows,
+	// jadi di-encode persen ("%3A"). Nama lama tanpa ":" tidak berubah
+	// (mis. "provider" tetap provider.bin) dan "%" tidak pernah lolos
+	// validateName, sehingga encoding ini tidak bisa bertabrakan.
+	return filepath.Join(s.dir, strings.ReplaceAll(name, ":", "%3A")+".bin")
 }
 
 // Set mengenkripsi dan menyimpan nilai secret (file 0600, tulis atomik).

@@ -4,12 +4,14 @@ import logoUrl from './assets/logo.png';
 import {
   MessageSquare, KanbanSquare, List, FolderTree, TerminalSquare, Brain, Puzzle, Settings as SettingsIcon,
   Search, ChevronDown, PanelLeftClose, PanelLeftOpen, Plus, Trash2, FolderOpen, Sparkles, HeartHandshake, Sun, Moon,
+  RefreshCw, ExternalLink,
 } from 'lucide-react';
 import { bridge, type AppInfo } from './bridge';
 import {
-  demoState, emptyState, emptyPerProject, normalizeState, uid, EXT_META, activeModel,
+  demoState, emptyState, emptyPerProject, normalizeState, uid, EXT_META, activeModel, activeProvider,
   type AppState, type ExtId, type View,
 } from './state';
+import { t, type Lang } from './i18n';
 import { Ctx, type AppCtx } from './ctx';
 import { Modal, Field, Badge } from './components/ui';
 import Chat from './components/Chat';
@@ -20,17 +22,17 @@ import Memory from './components/Memory';
 import Extensions from './components/Extensions';
 import Settings from './components/Settings';
 
-const NAV: { id: View; label: string; icon: React.ReactNode }[] = [
-  { id: 'chat', label: 'Chat', icon: <MessageSquare size={17} /> },
-  { id: 'board', label: 'Board', icon: <KanbanSquare size={17} /> },
-  { id: 'list', label: 'List', icon: <List size={17} /> },
-  { id: 'files', label: 'Files', icon: <FolderTree size={17} /> },
-  { id: 'terminal', label: 'Terminal', icon: <TerminalSquare size={17} /> },
+const NAV: { id: View; labelKey: string; icon: React.ReactNode }[] = [
+  { id: 'chat', labelKey: 'nav.chat', icon: <MessageSquare size={17} /> },
+  { id: 'board', labelKey: 'nav.board', icon: <KanbanSquare size={17} /> },
+  { id: 'list', labelKey: 'nav.list', icon: <List size={17} /> },
+  { id: 'files', labelKey: 'nav.files', icon: <FolderTree size={17} /> },
+  { id: 'terminal', labelKey: 'nav.terminal', icon: <TerminalSquare size={17} /> },
 ];
-const NAV_ADVANCED: { id: View; label: string; icon: React.ReactNode }[] = [
-  { id: 'memory', label: 'Memory', icon: <Brain size={17} /> },
-  { id: 'extensions', label: 'Extensions', icon: <Puzzle size={17} /> },
-  { id: 'settings', label: 'Settings', icon: <SettingsIcon size={17} /> },
+const NAV_ADVANCED: { id: View; labelKey: string; icon: React.ReactNode }[] = [
+  { id: 'memory', labelKey: 'nav.memory', icon: <Brain size={17} /> },
+  { id: 'extensions', labelKey: 'nav.extensions', icon: <Puzzle size={17} /> },
+  { id: 'settings', labelKey: 'nav.settings', icon: <SettingsIcon size={17} /> },
 ];
 
 interface ApprovalReq { id: string; title: string; detail: string; resolve: (v: boolean) => void }
@@ -63,6 +65,11 @@ export default function App() {
   const [searchError, setSearchError] = useState('');
   const [searchLoading, setSearchLoading] = useState(false);
   const [searchIndex, setSearchIndex] = useState(0);
+  const [updateStatus, setUpdateStatus] = useState<
+    { kind: 'idle' | 'checking' | 'latest' | 'available' | 'error'; latest?: string; message?: string }
+  >({ kind: 'idle' });
+  // Bahasa antarmuka dari settings.language (default Indonesia).
+  const lang: Lang = state?.settings.language === 'en' ? 'en' : 'id';
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const latestRef = useRef<AppState | null>(null);
   const canSaveRef = useRef(false); // false selama gagal baca: autosave dilarang menimpa data lama
@@ -85,7 +92,7 @@ export default function App() {
       } else {
         let parsed: AppState | null = null;
         try { parsed = normalizeState(JSON.parse(raw) as unknown); } catch { parsed = null; }
-        if (!parsed) throw new Error('State tersimpan rusak, tidak valid, atau versinya tidak dikenal aplikasi ini.');
+        if (!parsed) throw new Error(t('id', 'recovery.corrupt'));
         canSaveRef.current = true;
         setState(parsed);
         setLoadStatus('ready');
@@ -93,7 +100,7 @@ export default function App() {
     } catch (e) {
       // Gagal baca: JANGAN autosave sebelum pengguna memilih di layar pemulihan.
       canSaveRef.current = false;
-      setLoadError((e as Error).message || 'Gagal membaca state tersimpan.');
+      setLoadError((e as Error).message || t('id', 'recovery.readFailed'));
       setLoadStatus('recovery');
       return;
     }
@@ -131,10 +138,10 @@ export default function App() {
         // Error tidak ditelan: indikator gagal + toast, revisi belum dianggap tersimpan.
         setSaveStatus('error');
         setSaveError((e as Error).message);
-        setToast(`Gagal menyimpan state: ${(e as Error).message}`);
+        setToast(t(lang, 'app.saveStateFailed', { message: (e as Error).message }));
       }
     });
-  }, []);
+  }, [lang]);
 
   const flushSave = useCallback(() => {
     if (saveTimer.current) { clearTimeout(saveTimer.current); saveTimer.current = null; }
@@ -192,9 +199,16 @@ export default function App() {
     setVisited((s) => new Set(s).add(key));
   }, []);
 
+  const activeProviderId = state?.settings.activeProviderId ?? '';
   const refreshHasKey = useCallback(async () => {
-    try { setHasKey(await bridge.hasSecret('provider')); } catch { /* abaikan */ }
-  }, []);
+    try {
+      // Key profil aktif dulu, fallback secret lama (migrasi v2.2.0).
+      const perProfile = activeProviderId
+        ? await bridge.hasSecret(`provider:${activeProviderId}`) : false;
+      setHasKey(perProfile || await bridge.hasSecret('provider'));
+    } catch { /* abaikan */ }
+  }, [activeProviderId]);
+  useEffect(() => { void refreshHasKey(); }, [refreshHasKey]);
 
   /* Event persetujuan MCP dari backend */
   useEffect(() => bridge.onEvent('mcp:approval', (data) => {
@@ -204,15 +218,15 @@ export default function App() {
     const parts: string[] = [];
     if (typeof d.detail === 'string' && d.detail) parts.push(d.detail);
     if (typeof d.message === 'string' && d.message && d.message !== d.detail) parts.push(d.message);
-    if (typeof d.preview === 'string' && d.preview) parts.push(`Pratinjau isi:\n${d.preview}`);
-    if (d.args !== undefined) parts.push(`Argumen:\n${JSON.stringify(d.args, null, 2)}`);
+    if (typeof d.preview === 'string' && d.preview) parts.push(`${t(lang, 'mcp.preview')}\n${d.preview}`);
+    if (d.args !== undefined) parts.push(`${t(lang, 'mcp.args')}\n${JSON.stringify(d.args, null, 2)}`);
     if (!parts.length) parts.push(JSON.stringify(d, null, 2));
     // Detail ditampilkan PENUH (modal bisa di-scroll), tidak dipotong.
     const detail = parts.join('\n\n');
-    void approve(`Permintaan MCP: ${tool}`, `${detail}\n\nClient MCP meminta operasi tulis. Setujui hanya bila Anda mengenali permintaan ini.`)
+    void approve(t(lang, 'mcp.requestTitle', { tool }), `${detail}\n\n${t(lang, 'mcp.confirm')}`)
       .then((ok) => bridge.mcpDecide(id, ok))
       .catch(() => undefined);
-  }), [approve]);
+  }), [approve, lang]);
 
   /* Shortcut global */
   useEffect(() => {
@@ -275,12 +289,12 @@ export default function App() {
     if (!(await confirmProjectSwitch())) return;
     const id = uid();
     update((d) => {
-      d.projects.push({ id, name: name || path.split(/[\\/]/).filter(Boolean).pop() || 'Proyek', path, sample });
+      d.projects.push({ id, name: name || path.split(/[\\/]/).filter(Boolean).pop() || t(lang, 'projects.defaultName'), path, sample });
       d.perProject[id] = emptyPerProject();
       d.activeProjectId = id;
     });
-    notify(`Proyek ditambahkan: ${path}`);
-  }, [update, notify, confirmProjectSwitch]);
+    notify(t(lang, 'app.projectAdded', { path }));
+  }, [update, notify, confirmProjectSwitch, lang]);
 
   const ctx: AppCtx | null = useMemo(() => {
     if (!state) return null;
@@ -288,7 +302,7 @@ export default function App() {
       state, project, per, view, navigate, update,
       replaceState: (s) => {
         const normalized = normalizeState(s);
-        if (!normalized) { notify('State pengganti tidak valid; state saat ini dipertahankan.'); return; }
+        if (!normalized) { notify(t(lang, 'app.invalidReplacementState')); return; }
         canSaveRef.current = true;
         setState(normalized);
       },
@@ -306,37 +320,56 @@ export default function App() {
         });
       },
     };
-  }, [state, project, per, view, navigate, update, approve, notify, hasKey, refreshHasKey, appInfo, openFileRequest, chatContext]);
+  }, [state, project, per, view, navigate, update, approve, notify, hasKey, refreshHasKey, appInfo, openFileRequest, chatContext, lang]);
+
+  /* Periksa update lewat bridge yang sama dengan Pengaturan (URL tertanam
+     di backend, argumen kosong). Hasil ditampilkan di bawah sidebar. */
+  const checkForUpdate = async () => {
+    if (updateStatus.kind === 'checking') return;
+    setUpdateStatus({ kind: 'checking' });
+    try {
+      const r = await bridge.checkUpdate('');
+      if (r.updateAvailable) setUpdateStatus({ kind: 'available', latest: r.latest, message: r.message });
+      else if (r.ok) setUpdateStatus({ kind: 'latest', latest: r.latest, message: r.message });
+      else setUpdateStatus({ kind: 'error', latest: r.latest, message: r.message });
+    } catch (e) {
+      setUpdateStatus({ kind: 'error', message: (e as Error).message });
+    }
+  };
+  const openRelease = async () => {
+    try { await bridge.openReleasePage(); }
+    catch (e) { notify(t(lang, 'update.openFailed', { message: (e as Error).message })); }
+  };
 
   if (loadStatus === 'recovery') {
     return (
       <div className="recovery-screen" role="alert">
-        <h2>State tersimpan gagal dibaca</h2>
+        <h2>{t(lang, 'recovery.title')}</h2>
         <p>
-          Lexosflow tidak bisa membaca data tersimpan Anda, jadi <strong>penyimpanan otomatis
-          dihentikan</strong> agar data lama tidak tertimpa state kosong.
-          {bridge.isWails()
-            ? ' File state yang korup sudah dikarantina backend; data lama tidak dihapus oleh layar ini.'
-            : ' [simulasi] Di pratinjau, data contoh di localStorage tidak diubah oleh layar ini.'}
+          {t(lang, 'recovery.bodyA')}<strong>{t(lang, 'recovery.bodyStrong')}</strong>{t(lang, 'recovery.bodyB')}
+          {bridge.isWails() ? t(lang, 'recovery.quarantined') : t(lang, 'recovery.previewNote')}
         </p>
         <pre className="pre-wrap approval-scroll">{loadError}</pre>
         <p className="hint">
-          <strong>Coba lagi</strong> membaca ulang state (mis. setelah file diperbaiki).
-          <strong> Mulai baru</strong> memulai dari state kosong dan baru setelah itu autosave
-          berjalan lagi menimpa state lama.
+          <strong>{t(lang, 'recovery.retry')}</strong>{t(lang, 'recovery.hintA')}
+          <strong>{t(lang, 'recovery.startFresh')}</strong>{t(lang, 'recovery.hintB')}
         </p>
         <div className="row-wrap">
-          <button className="btn btn-accent" onClick={() => void loadInitial()}>Coba lagi</button>
-          <button className="btn btn-danger" onClick={startFresh}>Mulai baru</button>
+          <button className="btn btn-accent" onClick={() => void loadInitial()}>{t(lang, 'recovery.retry')}</button>
+          <button className="btn btn-danger" onClick={startFresh}>{t(lang, 'recovery.startFresh')}</button>
         </div>
       </div>
     );
   }
-  if (!state || !ctx) return <div className="loading">Memuat Lexosflow…</div>;
+  if (!state || !ctx) return <div className="loading">{t(lang, 'app.loadingApp')}</div>;
 
   const accent = state.settings.accent;
   const densityClass = state.settings.density === 'rapat' ? 'density-rapat' : '';
   const enabledExts = EXT_META.filter((e) => state.settings.extensionsEnabled[e.id]);
+  // Provider+model aktif: profil aktif bila ada, cermin lama sebagai cadangan.
+  const profile = activeProvider(state.settings);
+  const providerDisplay = profile?.name?.trim() || state.settings.providerName.trim() || 'API';
+  const modelDisplay = (profile?.model ?? '').trim() || activeModel(state.settings) || t(lang, 'common.emptyModel');
   const searchResults = (() => {
     const q = searchQ.toLowerCase();
     if (!per || !q) return { tasks: [], messages: [], memories: [] };
@@ -381,16 +414,16 @@ export default function App() {
     <Ctx.Provider value={ctx}>
       <div className={`app ${densityClass}`} style={{ ['--accent' as string]: accent }}>
         {bridge.isPreview() && (
-          <div className="preview-banner">Mode pratinjau browser — data contoh, operasi OS disimulasikan. Di aplikasi Wails banner ini tidak ada dan operasi berjalan nyata.</div>
+          <div className="preview-banner">{t(lang, 'app.previewBanner')}</div>
         )}
         <header className="topbar">
           <div className="logo"><img className="logo-img" src={logoUrl} alt="Lexosflow" width={28} height={28} /> Lexosflow</div>
           <button className="btn btn-small" onClick={() => setProjectMenu(true)}>
-            <FolderOpen size={14} /> {project ? project.name : 'Pilih proyek'} <ChevronDown size={13} />
+            <FolderOpen size={14} /> {project ? project.name : t(lang, 'app.chooseProject')} <ChevronDown size={13} />
           </button>
-          <button className="search-trigger" aria-label="Pencarian file proyek aktif"
+          <button className="search-trigger" aria-label={t(lang, 'app.searchTriggerLabel')}
             onClick={() => { setSearchIndex(0); setSearchOpen(true); }}>
-            <Search size={14} /> Cari file proyek aktif, task, pesan… <kbd>Ctrl+P</kbd>
+            <Search size={14} /> {t(lang, 'app.searchTrigger')} <kbd>Ctrl+P</kbd>
           </button>
           <span className="spacer" />
           {/* Tanpa tombol Files (ada di sidebar) dan tanpa pemilih harness
@@ -398,69 +431,100 @@ export default function App() {
               dari settings.model (badge di bawah = composer = pengiriman). */}
           <span className={`save-status${saveStatus === 'error' ? ' save-status-error' : ''}`}
             role="status" aria-live="polite" title={saveError || undefined}>
-            {saveStatus === 'saving' ? 'Menyimpan…' : saveStatus === 'error' ? 'Gagal menyimpan' : saveStatus === 'saved' ? 'Tersimpan' : ''}
+            {saveStatus === 'saving' ? t(lang, 'app.saving') : saveStatus === 'error' ? t(lang, 'app.saveFailed') : saveStatus === 'saved' ? t(lang, 'app.saved') : ''}
           </span>
           {saveStatus === 'error' && (
-            <button className="btn btn-small" onClick={flushSave}>Coba simpan lagi</button>
+            <button className="btn btn-small" onClick={flushSave}>{t(lang, 'app.retrySave')}</button>
           )}
           <button className="icon-btn"
-            aria-label={state.settings.theme === 'dark' ? 'Beralih ke tema terang' : 'Beralih ke tema gelap'}
-            title={state.settings.theme === 'dark' ? 'Tema terang' : 'Tema gelap'}
+            aria-label={state.settings.theme === 'dark' ? t(lang, 'app.themeToLight') : t(lang, 'app.themeToDark')}
+            title={state.settings.theme === 'dark' ? t(lang, 'app.themeLight') : t(lang, 'app.themeDark')}
             onClick={() => update((d) => { d.settings.theme = d.settings.theme === 'dark' ? 'light' : 'dark'; })}>
             {state.settings.theme === 'dark' ? <Sun size={17} /> : <Moon size={17} />}
           </button>
-          <span title="Model aktif — nilai yang sama persis dengan pemilih model di composer chat dan yang dipakai mengirim pesan. Ubah di composer atau Settings.">
+          <div className="lang-switch" role="group" aria-label={t(lang, 'app.language')}>
+            {(['id', 'en'] as Lang[]).map((l) => (
+              <button key={l} aria-pressed={lang === l} className={lang === l ? 'active' : ''}
+                title={t(lang, 'app.language')}
+                onClick={() => update((d) => { d.settings.language = l; })}>
+                {l.toUpperCase()}
+              </button>
+            ))}
+          </div>
+          <span title={t(lang, 'app.modelBadgeTitle')}>
             <Badge tone={hasKey ? 'ok' : 'warn'}>
               {hasKey
-                ? `API${state.settings.providerName ? ` · ${state.settings.providerName}` : ''} · ${activeModel(state.settings) || '(model kosong)'}${bridge.isPreview() ? ' [simulasi]' : ''}`
-                : `Mode lokal · model: ${activeModel(state.settings) || '(kosong)'}`}
+                ? `${providerDisplay} · ${modelDisplay}${bridge.isPreview() ? ` ${t(lang, 'common.simulation')}` : ''}`
+                : t(lang, 'app.localModeModel', { provider: providerDisplay, model: modelDisplay })}
             </Badge>
           </span>
           {state.settings.extensionsEnabled.companion && (
-            <button className="btn btn-small" title="Companion" onClick={() => navigate('companion')}><HeartHandshake size={14} /> Companion</button>
+            <button className="btn btn-small" title={t(lang, 'nav.companion')} onClick={() => navigate('companion')}><HeartHandshake size={14} /> {t(lang, 'nav.companion')}</button>
           )}
-          <button className="icon-btn" title="Settings" aria-label="Buka Settings" onClick={() => navigate('settings')}><SettingsIcon size={17} /></button>
+          <button className="icon-btn" title={t(lang, 'nav.settings')} aria-label={t(lang, 'app.openSettings')} onClick={() => navigate('settings')}><SettingsIcon size={17} /></button>
         </header>
 
         <div className="shell">
           <nav className={`sidebar${rail ? ' rail' : ''}`}>
-            <button className="nav-item" onClick={() => setRail(!rail)} aria-label={rail ? 'Perluas sidebar' : 'Lipat sidebar ke rail'} title={rail ? 'Perluas sidebar' : 'Lipat ke rail'}>
-              {rail ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}{!rail && <span>Lipat</span>}
+            <button className="nav-item" onClick={() => setRail(!rail)} aria-label={rail ? t(lang, 'nav.expandSidebar') : t(lang, 'nav.collapseSidebar')} title={rail ? t(lang, 'nav.expandSidebar') : t(lang, 'nav.collapseSidebar')}>
+              {rail ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}{!rail && <span>{t(lang, 'nav.collapse')}</span>}
             </button>
             {NAV.map((n) => (
-              <button key={n.id} className={`nav-item${view === n.id ? ' active' : ''}`} title={n.label} aria-label={n.label} onClick={() => navigate(n.id)}>
-                {n.icon}{!rail && <span>{n.label}</span>}
+              <button key={n.id} className={`nav-item${view === n.id ? ' active' : ''}`} title={t(lang, n.labelKey)} aria-label={t(lang, n.labelKey)} onClick={() => navigate(n.id)}>
+                {n.icon}{!rail && <span>{t(lang, n.labelKey)}</span>}
               </button>
             ))}
-            {!rail && <p className="nav-section">Advanced</p>}
+            {!rail && <p className="nav-section">{t(lang, 'nav.advanced')}</p>}
             {NAV_ADVANCED.map((n) => (
-              <button key={n.id} className={`nav-item${view === n.id ? ' active' : ''}`} title={n.label} aria-label={n.label} onClick={() => navigate(n.id)}>
-                {n.icon}{!rail && <span>{n.label}</span>}
+              <button key={n.id} className={`nav-item${view === n.id ? ' active' : ''}`} title={t(lang, n.labelKey)} aria-label={t(lang, n.labelKey)} onClick={() => navigate(n.id)}>
+                {n.icon}{!rail && <span>{t(lang, n.labelKey)}</span>}
               </button>
             ))}
-            {enabledExts.length > 0 && !rail && <p className="nav-section">Ekstensi aktif</p>}
+            {enabledExts.length > 0 && !rail && <p className="nav-section">{t(lang, 'nav.activeExtensions')}</p>}
             {enabledExts.map((e) => (
               <button key={e.id} className={`nav-item${view === e.id ? ' active' : ''}`} title={e.label} aria-label={e.label} onClick={() => navigate(e.id)}>
                 <Sparkles size={16} />{!rail && <span>{e.label}</span>}
               </button>
             ))}
+            <div className="sidebar-update">
+              <button className="nav-item" onClick={() => void checkForUpdate()}
+                disabled={updateStatus.kind === 'checking'}
+                title={t(lang, 'update.check')} aria-label={t(lang, 'update.check')}>
+                <RefreshCw size={16} className={updateStatus.kind === 'checking' ? 'spin' : ''} />
+                {!rail && <span>{updateStatus.kind === 'checking' ? t(lang, 'update.checking') : t(lang, 'update.check')}</span>}
+              </button>
+              {!rail && updateStatus.kind !== 'idle' && updateStatus.kind !== 'checking' && (
+                <p className={`sidebar-update-msg${updateStatus.kind === 'error' ? ' sidebar-update-error' : ''}`} role="status">
+                  {updateStatus.kind === 'latest'
+                    ? (updateStatus.latest ? t(lang, 'update.latestVersion', { version: updateStatus.latest }) : t(lang, 'update.latest'))
+                    : updateStatus.kind === 'available'
+                      ? (updateStatus.latest ? t(lang, 'update.available', { version: updateStatus.latest }) : t(lang, 'update.availableNoVersion'))
+                      : t(lang, 'update.failed', { message: updateStatus.message ?? '' })}
+                </p>
+              )}
+              {!rail && updateStatus.kind === 'available' && (
+                <button className="btn btn-small btn-accent sidebar-update-open" onClick={() => void openRelease()}>
+                  <ExternalLink size={13} /> {t(lang, 'update.openRelease')}
+                </button>
+              )}
+            </div>
             {!rail && project && <p className="sidebar-foot hint mono">{project.path}</p>}
           </nav>
 
           <main className="main">
             {!project && view !== 'settings' && view !== 'extensions' ? (
               <div className="onboarding">
-                <h2>Selamat datang di Lexosflow</h2>
-                <p>Tambahkan folder proyek untuk mulai: chat agen, board task, files, terminal, dan memory per proyek.</p>
+                <h2>{t(lang, 'onboarding.title')}</h2>
+                <p>{t(lang, 'onboarding.body')}</p>
                 <div className="row-wrap">
                   <button className="btn btn-accent" onClick={async () => {
                     const p = await bridge.pickFolder(); if (p) await addProject('', p);
-                  }}><FolderOpen size={15} /> Browse folder</button>
+                  }}><FolderOpen size={15} /> {t(lang, 'onboarding.browse')}</button>
                   <button className="btn" onClick={async () => {
                     const s = await bridge.ensureSampleProject();
                     if (s.path) await addProject(s.name, s.path, true);
-                  }}><Sparkles size={15} /> Buat proyek contoh</button>
-                  <button className="btn" onClick={() => setProjectMenu(true)}><Plus size={15} /> Ketik path / buat folder</button>
+                  }}><Sparkles size={15} /> {t(lang, 'onboarding.sample')}</button>
+                  <button className="btn" onClick={() => setProjectMenu(true)}><Plus size={15} /> {t(lang, 'onboarding.typePath')}</button>
                 </div>
               </div>
             ) : (
@@ -479,69 +543,68 @@ export default function App() {
           <Modal title={approvals[0].title} onClose={() => { approvals[0].resolve(false); setApprovals(approvals.slice(1)); }}>
             <pre className="pre-wrap approval-detail approval-scroll">{approvals[0].detail}</pre>
             <div className="row-end">
-              <button className="btn btn-danger" onClick={() => { approvals[0].resolve(false); setApprovals(approvals.slice(1)); }}>Reject</button>
-              <button className="btn btn-accent" onClick={() => { approvals[0].resolve(true); setApprovals(approvals.slice(1)); }}>Approve</button>
+              <button className="btn btn-danger" onClick={() => { approvals[0].resolve(false); setApprovals(approvals.slice(1)); }}>{t(lang, 'approval.reject')}</button>
+              <button className="btn btn-accent" onClick={() => { approvals[0].resolve(true); setApprovals(approvals.slice(1)); }}>{t(lang, 'approval.approve')}</button>
             </div>
           </Modal>
         )}
 
         {projectMenu && (
-          <Modal title="Proyek" onClose={() => setProjectMenu(false)} wide>
+          <Modal title={t(lang, 'projects.title')} onClose={() => setProjectMenu(false)} wide>
             {state.projects.map((p) => (
               <div key={p.id} className="row project-row">
                 <button className="link-btn grow" onClick={() => void switchProject(p.id)}>
-                  <strong>{p.name}</strong>{p.sample ? ' [Contoh]' : ''} <span className="hint mono">{p.path}</span>
-                  {p.id === state.activeProjectId && <Badge tone="ok">aktif</Badge>}
+                  <strong>{p.name}</strong>{p.sample ? ` ${t(lang, 'projects.sample')}` : ''} <span className="hint mono">{p.path}</span>
+                  {p.id === state.activeProjectId && <Badge tone="ok">{t(lang, 'projects.active')}</Badge>}
                 </button>
                 <button className="btn btn-small" onClick={() => {
-                  const name = window.prompt('Nama proyek', p.name);
+                  const name = window.prompt(t(lang, 'projects.renamePrompt'), p.name);
                   if (name?.trim()) update((d) => { const x = d.projects.find((y) => y.id === p.id); if (x) x.name = name.trim(); });
-                }}>Edit nama</button>
-                <button className="btn btn-small btn-danger" title="Hapus dari daftar saja — folder di disk tidak dihapus"
+                }}>{t(lang, 'projects.editName')}</button>
+                <button className="btn btn-small btn-danger" title={t(lang, 'projects.removeTitle')}
                   onClick={async () => {
                     if (p.id === state.activeProjectId && !(await confirmProjectSwitch())) return;
-                    if (!(await approve('Hapus dari daftar proyek?', `"${p.name}" dihapus dari daftar Lexosflow saja. Folder ${p.path} TIDAK dihapus dari disk.`))) return;
+                    if (!(await approve(t(lang, 'projects.removeConfirmTitle'), t(lang, 'projects.removeConfirmBody', { name: p.name, path: p.path })))) return;
                     update((d) => {
                       d.projects = d.projects.filter((x) => x.id !== p.id);
                       delete d.perProject[p.id];
                       if (d.activeProjectId === p.id) d.activeProjectId = d.projects[0]?.id ?? '';
                     });
-                  }}><Trash2 size={13} /> Hapus dari daftar</button>
+                  }}><Trash2 size={13} /> {t(lang, 'projects.removeFromList')}</button>
               </div>
             ))}
-            {!state.projects.length && <p className="hint">Belum ada proyek.</p>}
-            <p className="hint">Menghapus proyek hanya menghapusnya dari daftar — folder di disk tidak disentuh.</p>
-            <h4>Tambah proyek</h4>
+            {!state.projects.length && <p className="hint">{t(lang, 'projects.none')}</p>}
+            <p className="hint">{t(lang, 'projects.removeHint')}</p>
+            <h4>{t(lang, 'projects.add')}</h4>
             <div className="row-wrap">
               <button className="btn btn-small" onClick={async () => { const p = await bridge.pickFolder(); if (p) { await addProject('', p); setProjectMenu(false); } }}>
-                <FolderOpen size={14} /> Browse folder</button>
+                <FolderOpen size={14} /> {t(lang, 'onboarding.browse')}</button>
               <button className="btn btn-small" onClick={async () => {
                 const s = await bridge.ensureSampleProject();
                 if (s.path) { await addProject(s.name, s.path, true); setProjectMenu(false); }
-              }}><Sparkles size={14} /> Proyek contoh</button>
+              }}><Sparkles size={14} /> {t(lang, 'projects.sampleShort')}</button>
             </div>
-            <Field label="Path folder"><input className="mono" value={newPath} onChange={(e) => setNewPath(e.target.value)} placeholder="/home/anda/proyek atau C:\\Proyek\\app" /></Field>
-            <Field label="Nama (opsional)"><input value={newName} onChange={(e) => setNewName(e.target.value)} /></Field>
+            <Field label={t(lang, 'projects.pathLabel')}><input className="mono" value={newPath} onChange={(e) => setNewPath(e.target.value)} placeholder="/home/anda/proyek atau C:\\Proyek\\app" /></Field>
+            <Field label={t(lang, 'projects.nameLabel')}><input value={newName} onChange={(e) => setNewName(e.target.value)} /></Field>
             <div className="row-end">
               <button className="btn btn-small" disabled={!newPath.trim()} onClick={async () => {
                 try { await bridge.createFolder(newPath.trim()); await addProject(newName.trim(), newPath.trim()); setProjectMenu(false); }
-                catch (e) { notify(`Gagal membuat folder: ${(e as Error).message}`); }
-              }}>Buat folder + tambah</button>
+                catch (e) { notify(t(lang, 'projects.createFolderFailed', { message: (e as Error).message })); }
+              }}>{t(lang, 'projects.createAndAdd')}</button>
               <button className="btn btn-small btn-accent" disabled={!newPath.trim()} onClick={async () => { await addProject(newName.trim(), newPath.trim()); setProjectMenu(false); }}>
-                Tambah path ini</button>
+                {t(lang, 'projects.addPath')}</button>
             </div>
           </Modal>
         )}
 
         {searchOpen && (
-          <Modal title="Pencarian file proyek aktif" onClose={() => setSearchOpen(false)} wide>
+          <Modal title={t(lang, 'search.title')} onClose={() => setSearchOpen(false)} wide>
             <p className="hint">
-              File hanya dari proyek aktif{project ? ` (${project.name})` : ''}; task, pesan, dan memory juga dari proyek aktif.
-              Gunakan panah ↑/↓ lalu Enter.
-              {bridge.isPreview() ? ' [simulasi] hasil file dari data contoh pratinjau.' : ''}
+              {t(lang, 'search.hint', { project: project ? ` (${project.name})` : '' })}
+              {bridge.isPreview() ? t(lang, 'search.previewNote') : ''}
             </p>
-            <input autoFocus className="grow" aria-label="Pencarian file proyek aktif"
-              placeholder="Cari file proyek aktif, task, pesan, memory…" value={searchQ}
+            <input autoFocus className="grow" aria-label={t(lang, 'search.title')}
+              placeholder={t(lang, 'search.placeholder')} value={searchQ}
               onChange={(e) => { setSearchQ(e.target.value); setSearchIndex(0); }}
               onKeyDown={(e) => {
                 if (e.key === 'ArrowDown') {
@@ -555,17 +618,17 @@ export default function App() {
                   searchItems[activeSearchIndex]?.run();
                 }
               }} />
-            <h4>File proyek aktif</h4>
+            <h4>{t(lang, 'search.files')}</h4>
             {fileHits.map((rel, i) => (
               <button key={rel} className={searchItemClass(i)} aria-selected={i === activeSearchIndex}
                 onMouseEnter={() => setSearchIndex(i)}
                 onClick={() => { setSearchOpen(false); ctx.requestOpenFile(rel); }}>
                 <span className="mono">{rel}</span></button>
             ))}
-            {searchLoading && <p className="hint">Mencari file…</p>}
-            {!searchLoading && searchError && <p className="hint">Pencarian file gagal: {searchError}</p>}
-            {!searchLoading && !searchError && !fileHits.length && <p className="hint">Tidak ada file cocok di proyek aktif.</p>}
-            <h4>Task</h4>
+            {searchLoading && <p className="hint">{t(lang, 'search.searchingFiles')}</p>}
+            {!searchLoading && searchError && <p className="hint">{t(lang, 'search.filesFailed', { message: searchError })}</p>}
+            {!searchLoading && !searchError && !fileHits.length && <p className="hint">{t(lang, 'search.noFiles')}</p>}
+            <h4>{t(lang, 'search.tasks')}</h4>
             {searchResults.tasks.map((t, i) => {
               const idx = fileHits.length + i;
               return (
@@ -575,7 +638,7 @@ export default function App() {
                   {t.ticket} — {t.title} <span className="hint">({t.status})</span></button>
               );
             })}
-            <h4>Pesan chat</h4>
+            <h4>{t(lang, 'search.messages')}</h4>
             {searchResults.messages.map(({ session, msg }, i) => {
               const idx = fileHits.length + searchResults.tasks.length + i;
               return (
@@ -587,7 +650,7 @@ export default function App() {
                   }}><span className="hint">{session.title}:</span> {msg.content.slice(0, 110)}</button>
               );
             })}
-            <h4>Memory</h4>
+            <h4>{t(lang, 'search.memory')}</h4>
             {searchResults.memories.map((m, i) => {
               const idx = fileHits.length + searchResults.tasks.length + searchResults.messages.length + i;
               return (

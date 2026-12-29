@@ -21,6 +21,7 @@ import (
 
 	"lexosflow/internal/analyze"
 	"lexosflow/internal/chat"
+	"lexosflow/internal/extract"
 	"lexosflow/internal/files"
 	"lexosflow/internal/gitx"
 	"lexosflow/internal/mcp"
@@ -30,7 +31,7 @@ import (
 )
 
 // Version adalah versi aplikasi Lexosflow.
-const Version = "2.2.0"
+const Version = "2.3.0"
 
 // App adalah binding Wails (window.go.main.App). Semua method bertukar JSON
 // string sesuai CONTRACT.md; kegagalan dikembalikan sebagai error.
@@ -578,11 +579,40 @@ func (a *App) RunHarness(id, template, prompt, cwd string) error {
 
 // --- Chat AI & secret ---
 
+// providerKey mengambil API key profil provider dari secret store:
+// "provider:<profileId>" didahulukan, fallback legacy "provider" bila
+// kosong; profileID kosong (permintaan lama) memakai legacy saja.
+// Nilai key tidak pernah dikembalikan ke frontend.
+func (a *App) providerKey(profileID string) (string, error) {
+	return a.secrets.ProviderKey(profileID)
+}
+
+// MigrateLegacySecret menyalin API key legacy "provider" ke nama per
+// profil "provider:<profileID>" bila nama per profil masih kosong dan key
+// legacy ada (v2.3.0). Key legacy tidak dihapus; idempoten. profileID
+// divalidasi huruf/angka/-/_ maks 64 karakter.
+func (a *App) MigrateLegacySecret(profileID string) error {
+	if err := a.ready(); err != nil {
+		return err
+	}
+	return a.secrets.MigrateLegacyProviderSecret(profileID)
+}
+
+// ExtractFile mengekstrak teks file lampiran secara lokal (v2.3.0):
+// teks/kode, PDF, DOCX, XLSX, PPTX. base64Content maks ~14 MB (≈10 MB
+// file). Hasil JSON selalu {"ok":bool,"kind":string,"text":string,
+// "message":string}; format tak dikenal/rusak dilaporkan ok=false + pesan
+// jelas, bukan error binding.
+func (a *App) ExtractFile(name, base64Content string) (string, error) {
+	return jsonString(extract.Extract(name, base64Content))
+}
+
 // ChatComplete memanggil provider OpenAI-compatible dengan streaming SSE.
-// API key diambil dari secret store nama "provider" di Go, tidak pernah dari
-// frontend. Event "chat:<id>" payload {type:"chunk"|"done"|"error", data?};
-// hasil return adalah teks jawaban polos (bukan JSON). v2.2.0: reqJSON boleh
-// memuat "effort":"low|medium|high" dan "images":[dataURI,...]; bila effort
+// API key diambil dari secret store di Go (v2.3.0: "provider:<providerId>"
+// dengan fallback legacy "provider"), tidak pernah dari frontend. Event
+// "chat:<id>" payload {type:"chunk"|"done"|"error", data?}; hasil return
+// adalah teks jawaban polos (bukan JSON). v2.2.0: reqJSON boleh memuat
+// "effort":"low|medium|high" dan "images":[dataURI,...]; bila effort
 // ditolak provider lalu diulangi tanpa effort, event done memuat field
 // tambahan "note" berisi catatan retry (frontend lama mengabaikannya).
 func (a *App) ChatComplete(reqJSON string) (string, error) {
@@ -600,7 +630,7 @@ func (a *App) ChatComplete(reqJSON string) (string, error) {
 		payload, _ := json.Marshal(map[string]any{"type": typ, "data": data})
 		a.emit("chat:"+req.ID, string(payload))
 	}
-	apiKey, err := a.secrets.Get("provider")
+	apiKey, err := a.providerKey(req.ProviderID)
 	if err != nil {
 		emitChat("error", err.Error())
 		return "", err
@@ -658,18 +688,19 @@ func (a *App) CancelChat() error {
 }
 
 // ListModels mengambil daftar model provider (GET {baseURL}/models)
-// memakai API key tersimpan nama "provider". Hasil JSON selalu
+// memakai API key profil providerID (v2.3.0: "provider:<id>", fallback
+// legacy "provider"). Hasil JSON selalu
 // {"ok":bool,"models":[string],"message":string}; kegagalan provider
 // dilaporkan ok=false + pesan jelas, bukan error binding, agar frontend
 // tetap bisa menawarkan isian model manual.
-func (a *App) ListModels(baseURL string) (string, error) {
+func (a *App) ListModels(baseURL, providerID string) (string, error) {
 	fail := func(msg string) (string, error) {
 		return jsonString(chat.ModelsResult{OK: false, Models: []string{}, Message: msg})
 	}
 	if err := a.ready(); err != nil {
 		return fail("Penyimpanan aplikasi belum siap: " + err.Error())
 	}
-	apiKey, err := a.secrets.Get("provider")
+	apiKey, err := a.providerKey(providerID)
 	if err != nil {
 		return fail("Gagal membaca API key tersimpan: " + err.Error())
 	}
@@ -677,12 +708,13 @@ func (a *App) ListModels(baseURL string) (string, error) {
 	return jsonString(res)
 }
 
-// TestConnection memeriksa provider lewat GET /models memakai key tersimpan.
-func (a *App) TestConnection(baseURL, model string) (string, error) {
+// TestConnection memeriksa provider lewat GET /models memakai key profil
+// providerID (fallback legacy "provider").
+func (a *App) TestConnection(baseURL, model, providerID string) (string, error) {
 	if err := a.ready(); err != nil {
 		return "", err
 	}
-	apiKey, err := a.secrets.Get("provider")
+	apiKey, err := a.providerKey(providerID)
 	if err != nil {
 		return jsonString(chat.TestResult{OK: false, Message: "Gagal membaca API key tersimpan: " + err.Error()})
 	}
@@ -691,8 +723,9 @@ func (a *App) TestConnection(baseURL, model string) (string, error) {
 }
 
 // GenerateImage membuat gambar lewat POST {baseURL}/images/generations
-// (v2.2.0). reqJSON {baseURL, model, prompt}; API key dari secret store nama
-// "provider", tidak pernah dari frontend. Hasil JSON selalu
+// (v2.2.0). reqJSON {baseURL, model, prompt, providerId}; API key dari
+// secret store profil providerId (fallback legacy "provider"), tidak
+// pernah dari frontend. Hasil JSON selalu
 // {"ok":true,"image":"data:image/png;base64,..."|url} atau
 // {"ok":false,"message":"..."} — kegagalan provider/validasi dilaporkan
 // ok=false + pesan jelas, bukan error binding.
@@ -707,7 +740,7 @@ func (a *App) GenerateImage(reqJSON string) (string, error) {
 	if err := json.Unmarshal([]byte(reqJSON), &req); err != nil {
 		return fail("Permintaan gambar tidak valid: " + err.Error())
 	}
-	apiKey, err := a.secrets.Get("provider")
+	apiKey, err := a.providerKey(req.ProviderID)
 	if err != nil {
 		return fail("Gagal membaca API key tersimpan: " + err.Error())
 	}
@@ -716,6 +749,8 @@ func (a *App) GenerateImage(reqJSON string) (string, error) {
 }
 
 // SetSecret menyimpan secret terenkripsi; nilai tidak pernah dikembalikan.
+// Nama yang valid termasuk "provider" (legacy) dan "provider:<profileId>"
+// (v2.3.0); nama lain ber-":" ditolak secret store.
 func (a *App) SetSecret(name, value string) error {
 	if err := a.ready(); err != nil {
 		return err

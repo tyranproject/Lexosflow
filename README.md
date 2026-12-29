@@ -19,10 +19,12 @@ kamu percaya sumber file-nya.
 
 ## Versi installer (Windows)
 
-Selain portable, ada `Lexosflow-Setup-2.2.0.exe` — installer per-user
+Selain portable, ada `Lexosflow-Setup-2.3.0.exe` — installer per-user
 **tanpa hak administrator** yang memasang Lexosflow ke
 `%LOCALAPPDATA%\Programs\Lexosflow`, membuat shortcut Desktop dan Start
-Menu, dan mendaftarkan entri uninstall di *Settings → Installed apps*.
+Menu (ikon shortcut eksplisit memakai ikon final yang tertanam di
+`Lexosflow.exe`), dan mendaftarkan entri uninstall di *Settings →
+Installed apps*.
 Klik dua kali installer-nya dan ikuti halamannya (termasuk halaman
 lisensi Apache-2.0); folder tujuan boleh diganti. Publisher terdaftar
 sebagai Argih (tyranproject). Bila versi yang sudah terpasang lebih baru
@@ -49,7 +51,7 @@ Soal data — ini yang terpenting:
 - Installer memeriksa keberadaan Microsoft Edge WebView2 Runtime; bila
   belum ada, ia memberi tahu dan menawarkan membuka halaman unduh resmi
   Microsoft — ia tidak mengunduh apa pun secara diam-diam.
-- Instalasi senyap juga bisa: `Lexosflow-Setup-2.2.0.exe /S`.
+- Instalasi senyap juga bisa: `Lexosflow-Setup-2.3.0.exe /S`.
 
 Membangun ulang installer dari kode sumber: pasang
 [NSIS](https://nsis.sourceforge.io/Download) (pastikan `makensis` ada di
@@ -59,7 +61,7 @@ PATH), pastikan `build\bin\Lexosflow.exe` sudah ada (lihat
 
 ```powershell
 makensis installer\Lexosflow.nsi
-# hasil: build\bin\Lexosflow-Setup-2.2.0.exe
+# hasil: build\bin\Lexosflow-Setup-2.3.0.exe
 ```
 
 ## Membangun dari kode sumber (Windows)
@@ -95,10 +97,17 @@ dikenal.
 
 ## Fitur per menu
 
-- **Top bar** — logo Lexosflow, project switcher, pencarian **Ctrl+P**
-  (file/task/pesan/memory proyek aktif), badge model aktif (sama persis
-  dengan model di composer chat), ikon matahari/bulan untuk tema
-  terang/gelap (pilihan tersimpan), Settings. Menu Files ada di sidebar.
+- **Top bar & sidebar** — logo Lexosflow, project switcher, pencarian
+  **Ctrl+P** (file/task/pesan/memory proyek aktif), badge model aktif
+  (sama persis dengan model di composer chat), ikon matahari/bulan untuk
+  tema terang/gelap (pilihan tersimpan), pemilih bahasa antarmuka
+  **Indonesia/English** (pilihan tersimpan; seluruh teks antarmuka ikut
+  bahasa terpilih — isi chat/file dan pesan error dari provider tidak
+  diterjemahkan), Settings. Menu Files ada di sidebar, dan di bagian
+  bawah sidebar ada tombol **Periksa Update** (pemeriksaan manual yang
+  sama seperti panel Update di Settings; tidak mengunduh/memasang
+  otomatis, dan alamat pemeriksaannya tertanam di backend, tidak
+  ditampilkan).
 - **Projects** — tambah folder (Browse/ketik path/buat folder), switch, edit
   nama, hapus dari daftar (folder di disk tidak dihapus), proyek contoh
   nyata berlabel [Contoh]. State tiap proyek terpisah.
@@ -106,15 +115,27 @@ dikenal.
   Brainstorm → Create Task (review draft sebelum masuk Backlog), harness
   satu sumber di Settings (Built-in BYOK / Claude Code / OpenCode / Pi),
   indikator house rules & memory terpakai, compact session. Composer ala
-  AI coding: tombol Plus untuk upload file teks (maks 200KB/file) dan
-  gambar (maks 4, tiap maks 5MB, terkirim sebagai konteks vision),
-  pemilih model dari provider tersimpan + Refresh + ketik manual, level
-  bekerja Low/Medium/High (reasoning_effort bila provider mendukung),
-  dan mode **Buat gambar** lewat endpoint `/images/generations` provider
-  (perlu model pendukung; gagal dilaporkan jelas). Blok kode SVG dari
-  agent dirender jadi gambar aman + unduh/simpan ke proyek; blok kode
-  punya tombol salin/unduh. Tanpa API key: mode lokal berbasis aturan,
-  dilabeli jujur.
+  AI coding: tombol Plus untuk melampirkan **berkas format apa pun**
+  (maks 10 berkas, tiap maks 10MB). Gambar raster (PNG/JPEG/GIF/WebP,
+  maks 4, tiap maks 5MB) terkirim sebagai konteks vision. Berkas
+  non-gambar diekstrak isinya di backend menjadi teks konteks (dipotong
+  pada batas konteks ±200KB agar tidak membebani model, dan pemotongan
+  itu diberitahukan); berkas yang isinya tidak terbaca — misalnya biner,
+  terenkripsi, atau format yang tidak didukung ekstraktor — tetap
+  terlampir sebagai catatan nama + ukuran saja, dilabeli jujur di
+  composer dan di pesan, bukan pura-pura terbaca. Pemilih model dari
+  profil provider tersimpan + Refresh + ketik manual, level bekerja
+  Low/Medium/High (reasoning_effort bila provider mendukung), dan mode
+  **Buat gambar** lewat endpoint `/images/generations` provider (perlu
+  model pendukung; gagal dilaporkan jelas). Blok kode substansial dari
+  agent (≥8 baris, atau HTML/SVG/Markdown/dokumen) bisa dibuka di
+  **panel artefak** di kanan: daftar artefak sesi, pratinjau (HTML di
+  iframe sandbox tanpa eksekusi skrip, SVG sebagai gambar, Markdown
+  ter-render, kode sebagai teks), ubah judul/isi, unduh, atau simpan ke
+  folder proyek (menimpa file yang sudah ada selalu minta persetujuan).
+  Blok kode SVG juga dirender jadi gambar aman + unduh/simpan ke proyek;
+  blok kode punya tombol salin/unduh. Tanpa API key: mode lokal
+  berbasis aturan, dilabeli jujur.
 - **Board / List** — kolom Backlog → Queue → In Progress → Waiting
   Approval → Done → Archived, drag-drop, New Task lengkap (prioritas
   P1–P3, acceptance criteria, agent context, nomor tiket), preflight untuk
@@ -134,22 +155,31 @@ dikenal.
   canvas blok, Rewrite App (peta kemampuan folder referensi → draft task),
   Notion lokal (export Markdown, bukan sinkronisasi OAuth), Companion
   (status + pengingat approval, tanpa vision).
-- **Settings** — Nama Provider, Base URL, dan Model dengan tombol
-  **Refresh** yang mengambil daftar model dari provider (endpoint `/models`
-  OpenAI-compatible) menjadi pilihan dropdown; isian manual tetap bisa
-  diketik bila provider tidak mendukung daftar model. Tes koneksi asli,
-  preset sekali klik 9Router/OpenRouter/Gemini/OpenAI/Groq/Ollama/LM
-  Studio/Kustom, template harness CLI + deteksi CLI,
-  persetujuan, tema terang/gelap + warna aksen + kepadatan, MCP server
-  lokal, panel **Update** dan panel **Laporan Bug & Saran** yang terpisah,
-  ekspor/impor workspace, reset. Diagnostik pada laporan bug (versi, OS,
-  nama provider, Base URL, model, jumlah proyek — tanpa secret) bisa
-  dimatikan lewat kotak centang sebelum laporan disusun.
+- **Settings** — **multi-profil provider**: simpan banyak profil
+  (nama, Base URL, model, daftar model hasil Refresh, dan API key
+  masing-masing) lalu tandai satu sebagai **AKTIF** dengan tombol
+  **Pakai**; profil aktif itulah yang dipakai Chat/Board. Preset
+  9Router/OpenRouter/Gemini/OpenAI/Groq/Ollama/LM Studio/Kustom membuat
+  **profil baru** (tidak menimpa profil lama). Tiap profil bisa diubah,
+  di-**Refresh** daftar modelnya (endpoint `/models` OpenAI-compatible,
+  tersimpan per profil; isian manual tetap bisa diketik), dites
+  koneksinya, dan dihapus dengan konfirmasi (API key-nya ikut dihapus;
+  profil terakhir tidak bisa dihapus, dan bila profil aktif dihapus
+  profil aktif pindah ke profil lain). API key lama dari versi
+  sebelumnya dimigrasi otomatis ke profil aktif saat Settings dibuka.
+  Template harness CLI + deteksi CLI, persetujuan, bahasa antarmuka
+  Indonesia/English, tema terang/gelap + warna aksen + kepadatan, MCP
+  server lokal, panel **Update** dan panel **Laporan Bug & Saran** yang
+  terpisah, ekspor/impor workspace, reset. Diagnostik pada laporan bug
+  (versi, OS, nama provider aktif, Base URL, model, jumlah proyek —
+  tanpa secret) bisa dimatikan lewat kotak centang sebelum laporan
+  disusun.
 
 ## Keamanan
 
-- **API key tidak plaintext**: di Windows disimpan terenkripsi **DPAPI**
-  (terikat akun Windows-mu); tidak pernah ditampilkan lagi, tidak masuk
+- **API key tidak plaintext**: tiap profil provider punya API key sendiri
+  di secret store; di Windows disimpan terenkripsi **DPAPI** (terikat
+  akun Windows-mu); tidak pernah ditampilkan lagi, tidak masuk
   export/log. Di OS lain fallback AES-256-GCM file 0600.
 - Aksi berisiko (perintah dari task/harness, hapus file, commit/push/pull,
   checkout/revert/stash, tool MCP write) berhenti meminta persetujuan berisi
@@ -162,8 +192,9 @@ dikenal.
   aplikasi. Jangan meneruskan (tunnel) MCP ke internet tanpa memahami
   risikonya: token yang bocor berarti orang lain bisa menjalankan perintah.
 - Tanpa telemetry, tanpa CDN runtime; jaringan keluar hanya ke provider AI
-  pilihanmu dan, saat kamu menekan **Periksa update** di Settings, ke
-  alamat pemeriksaan update resmi yang tertanam di backend (tidak
+  pilihanmu dan, saat kamu menekan **Periksa Update** di sidebar atau
+  panel Update di Settings, ke alamat pemeriksaan update resmi yang
+  tertanam di backend (tidak
   ditampilkan dan tidak bisa diganti dari aplikasi). Pemeriksaan bersifat
   manual: Lexosflow tidak mengunduh atau memasang update secara otomatis;
   bila ada versi baru, tombol **Buka halaman release resmi** membuka
@@ -183,6 +214,13 @@ dikenal.
   Task dengan perintah menjalankan perintah asli setelah persetujuan.
 - Notion masih export Markdown lokal; Companion tanpa vision/klik layar.
 - Memory memakai skor kata kunci + decay lokal, bukan embedding model.
+- Ekstraksi lampiran bukan sulap: format biner/proprietary yang tidak
+  didukung, berkas terenkripsi/berpassword, dan PDF hasil scan (tanpa
+  lapisan teks/OCR) tidak terbaca isinya — berkas seperti itu hanya
+  terlampir sebagai catatan nama + ukuran. Isi yang terbaca pun
+  dipotong pada batas konteks (±200KB) dan pemotongannya diberitahukan.
+  Apakah model benar-benar "melihat" gambar juga tergantung dukungan
+  vision provider/model yang dipilih.
 - Exe dan installer belum ditandatangani digital; cek update hanya
   memeriksa versi secara manual, tidak mengunduh/memasang otomatis.
 - Perilaku khusus Windows (DPAPI, PowerShell/CMD, taskkill) terverifikasi
@@ -243,6 +281,15 @@ cd frontend; npm run build
   `cd "C:\Users\Kamu\Documents\AGENT CODE\lexosflow-wails"`.
 - **Harness CLI "tidak terpasang"** — pasang CLI-nya (Claude Code/OpenCode/
   Pi) dan pastikan ada di PATH; template perintah bisa diedit di Settings.
+- **Ikon Desktop/Start Menu masih ikon lama setelah update** — shortcut
+  yang dibuat installer sudah eksplisit menunjuk ikon final yang tertanam
+  di `Lexosflow.exe`, jadi ini hampir selalu cache ikon Windows. Coba
+  berurutan: (1) hapus shortcut lama di Desktop, lalu buat shortcut baru
+  dari `Lexosflow.exe` terpasang (atau jalankan ulang installer);
+  (2) restart Windows Explorer (Task Manager → Windows Explorer →
+  Restart); (3) jalankan `ie4uinit.exe -show` dari Run (Win+R) untuk
+  menyegarkan cache ikon; bila masih bandel, sign out lalu sign in lagi.
+  Langkah-langkah ini tidak menyentuh data di `%AppData%\Lexosflow`.
 
 ## Lisensi
 

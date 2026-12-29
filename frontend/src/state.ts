@@ -35,10 +35,24 @@ export interface ExtensionsState {
   notion: { lastExportAt?: number };
   companion: { reminders?: string[] };
 }
+/** Artefak hasil chat (kode/dokumen) yang disimpan per proyek (v2.3.0). */
+export interface Artifact {
+  id: string; title: string; lang: string; content: string;
+  sessionId: string; updatedAt: number;
+}
 export interface PerProject {
   sessions: Session[]; activeSessionId: string; tasks: Task[]; memories: Memory[];
   activity: Activity[]; terminalHistory: string[]; extensions: ExtensionsState;
+  artifacts: Artifact[];
 }
+/** Satu profil provider AI (v2.3.0). API key-nya di secret store backend
+ * dengan nama `provider:<id>` (lihat providerSecretName), bukan di state. */
+export interface ProviderProfile {
+  id: string; name: string; baseURL: string; model: string; models: string[];
+}
+/** Model yang baru dipakai (v2.3.0), urutan terbaru dulu. */
+export interface RecentModel { providerId: string; model: string; effort: Effort; ts: number }
+export type Language = 'id' | 'en';
 export interface Project { id: string; name: string; path: string; sample?: boolean }
 export interface Settings {
   providerName: string; theme: 'dark' | 'light';
@@ -52,6 +66,15 @@ export interface Settings {
    */
   baseURL: string; model: string; harness: string;
   effort: Effort;
+  /**
+   * Profil provider (v2.3.0): sumber kebenaran provider/model. Field lama
+   * providerName/baseURL/model di atas adalah CERMIN profil aktif untuk
+   * kompatibilitas komponen lama; setiap memilih profil/model wajib
+   * memanggil syncActiveMirror agar cermin tidak basi.
+   */
+  providers: ProviderProfile[]; activeProviderId: string;
+  language: Language;
+  recentModels: RecentModel[];
   templates: { claude: string; opencode: string; pi: string };
   approvals: boolean; accent: string; density: 'nyaman' | 'rapat';
   extensionsEnabled: Record<ExtId, boolean>;
@@ -81,13 +104,24 @@ export function emptyExtensions(): ExtensionsState {
 }
 export function emptyPerProject(): PerProject {
   const s: Session = { id: uid(), title: 'Sesi baru', harness: 'builtin', model: '', messages: [] };
-  return { sessions: [s], activeSessionId: s.id, tasks: [], memories: [], activity: [], terminalHistory: [], extensions: emptyExtensions() };
+  return { sessions: [s], activeSessionId: s.id, tasks: [], memories: [], activity: [], terminalHistory: [], extensions: emptyExtensions(), artifacts: [] };
+}
+/** Profil provider bawaan (OpenAI) untuk instalasi baru. */
+export function defaultProviderProfile(): ProviderProfile {
+  return {
+    id: 'p-openai', name: 'OpenAI',
+    baseURL: 'https://api.openai.com/v1', model: 'gpt-4o-mini',
+    models: ['gpt-4o-mini'],
+  };
 }
 export function defaultSettings(): Settings {
+  const profile = defaultProviderProfile();
   return {
-    providerName: '', theme: 'dark',
-    baseURL: 'https://api.openai.com/v1', model: 'gpt-4o-mini',
+    providerName: profile.name, theme: 'dark',
+    baseURL: profile.baseURL, model: profile.model,
     harness: 'builtin', effort: 'medium',
+    providers: [profile], activeProviderId: profile.id,
+    language: 'id', recentModels: [],
     templates: { claude: 'claude -p {prompt}', opencode: 'opencode run {prompt}', pi: 'pi -p {prompt}' },
     approvals: true, accent: '#7c9aff', density: 'nyaman',
     extensionsEnabled: { prd: false, vibe: false, uicraft: false, design: false, rewrite: false, notion: false, companion: false },
@@ -100,11 +134,58 @@ export function emptyState(): AppState {
 }
 
 /**
+ * Profil provider aktif (v2.3.0). Bila activeProviderId tidak menunjuk
+ * profil yang ada, profil pertama dipakai; bila providers kosong (state
+ * lama yang belum dinormalisasi), profil disintesis dari cermin lama.
+ */
+export function activeProvider(settings: Settings): ProviderProfile {
+  const providers = Array.isArray(settings.providers) ? settings.providers : [];
+  return providers.find((p) => p.id === settings.activeProviderId)
+    ?? providers[0]
+    ?? {
+      id: settings.activeProviderId || 'p-legacy',
+      name: settings.providerName, baseURL: settings.baseURL,
+      model: settings.model, models: settings.model ? [settings.model] : [],
+    };
+}
+
+/**
+ * Samakan cermin lama (providerName/baseURL/model) + activeProviderId
+ * dengan profil aktif. WAJIB dipanggil setiap selesai memilih profil atau
+ * mengubah model/baseURL/nama profil aktif pada draft settings, sebelum
+ * draft disimpan. Mengubah draft di tempat dan mengembalikannya.
+ */
+export function syncActiveMirror(settings: Settings): Settings {
+  const profile = activeProvider(settings);
+  settings.activeProviderId = profile.id;
+  settings.providerName = profile.name;
+  settings.baseURL = profile.baseURL;
+  settings.model = profile.model;
+  return settings;
+}
+
+/** Nama secret API key satu profil di backend: `provider:<id>`. */
+export function providerSecretName(profileId: string): string {
+  return `provider:${profileId}`;
+}
+
+/** Profil provider baru dengan id unik yang aman untuk nama secret. */
+export function newProviderProfile(partial: Partial<ProviderProfile> = {}): ProviderProfile {
+  return {
+    id: `p-${uid()}`.replace(/[^A-Za-z0-9_-]/g, '').slice(0, 64),
+    name: 'Provider baru', baseURL: '', model: '', models: [],
+    ...partial,
+  };
+}
+
+/**
  * Model aktif tunggal. Badge header, composer chat, dan pengiriman pesan
  * WAJIB memakai nilai ini agar tidak pernah ada dua model berbeda.
+ * Membaca profil aktif lebih dulu (sumber kebenaran v2.3.0), fallback ke
+ * cermin settings.model.
  */
 export function activeModel(settings: Settings): string {
-  return settings.model.trim();
+  return activeProvider(settings).model.trim() || settings.model.trim();
 }
 
 export const HARNESSES: { id: string; label: string }[] = [
@@ -240,6 +321,45 @@ function normalizeExtensions(raw: unknown): ExtensionsState {
   };
 }
 
+const PROFILE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** Validasi satu profil provider; null = profil rusak, dibuang. */
+function normalizeProviderProfile(raw: unknown): ProviderProfile | null {
+  if (!isObj(raw)) return null;
+  if (typeof raw.id !== 'string' || !PROFILE_ID_RE.test(raw.id)) return null;
+  if (typeof raw.baseURL !== 'string' || typeof raw.model !== 'string') return null;
+  const models = [...new Set(asStrArr(raw.models).map((m) => m.trim()).filter(Boolean))].slice(0, 500);
+  return {
+    id: raw.id,
+    name: asStr(raw.name).trim() || 'Provider',
+    baseURL: raw.baseURL,
+    model: raw.model,
+    models,
+  };
+}
+
+function normalizeRecentModels(raw: unknown): RecentModel[] {
+  if (!Array.isArray(raw)) return [];
+  const out: RecentModel[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!isObj(item)) continue;
+    const providerId = asStr(item.providerId);
+    const model = asStr(item.model).trim();
+    if (!PROFILE_ID_RE.test(providerId) || !model) continue;
+    const key = `${providerId}\n${model}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({
+      providerId, model,
+      effort: item.effort === 'low' || item.effort === 'high' ? item.effort : 'medium',
+      ts: asNum(item.ts),
+    });
+    if (out.length >= 12) break;
+  }
+  return out;
+}
+
 function normalizeSettings(raw: unknown): Settings {
   const d = defaultSettings();
   if (!isObj(raw)) return d;
@@ -249,13 +369,48 @@ function normalizeSettings(raw: unknown): Settings {
   const mcp = isObj(raw.mcp) ? raw.mcp : {};
   const extEnabled = { ...d.extensionsEnabled };
   for (const meta of EXT_META) extEnabled[meta.id] = asBool(ext[meta.id], d.extensionsEnabled[meta.id]);
-  return {
+
+  // Cermin lama (providerName/baseURL/model) dibaca lebih dulu: dipakai
+  // untuk migrasi state lama dan mengisi profil aktif yang kosong.
+  const mirror = {
     providerName: asStr(raw.providerName),
-    theme: raw.theme === 'light' ? 'light' : 'dark',
     baseURL: asStr(raw.baseURL, d.baseURL) || d.baseURL,
     model: asStr(raw.model, d.model) || d.model,
+  };
+  let providers: ProviderProfile[];
+  let activeProviderId: string;
+  if (Array.isArray(raw.providers)) {
+    const seen = new Set<string>();
+    providers = raw.providers
+      .map(normalizeProviderProfile)
+      .filter((p): p is ProviderProfile => !!p && !seen.has(p.id) && (seen.add(p.id), true));
+    if (!providers.length) {
+      // Semua profil rusak/kosong: buat profil default dari cermin.
+      providers = [{
+        id: 'p-default', name: mirror.providerName.trim() || 'Provider',
+        baseURL: mirror.baseURL, model: mirror.model,
+        models: mirror.model ? [mirror.model] : [],
+      }];
+    }
+    activeProviderId = providers.some((p) => p.id === raw.activeProviderId)
+      ? (raw.activeProviderId as string) : providers[0].id;
+  } else {
+    // State lama tanpa providers: satu profil legacy dari cermin.
+    providers = [{
+      id: 'p-legacy', name: mirror.providerName.trim() || 'Provider',
+      baseURL: mirror.baseURL, model: mirror.model,
+      models: mirror.model ? [mirror.model] : [],
+    }];
+    activeProviderId = 'p-legacy';
+  }
+  const settings: Settings = {
+    ...mirror,
+    theme: raw.theme === 'light' ? 'light' : 'dark',
     harness: asStr(raw.harness, d.harness) || d.harness,
     effort: raw.effort === 'low' || raw.effort === 'high' ? raw.effort : 'medium',
+    providers, activeProviderId,
+    language: raw.language === 'en' ? 'en' : 'id',
+    recentModels: normalizeRecentModels(raw.recentModels),
     templates: {
       claude: asStr(tpl.claude, d.templates.claude),
       opencode: asStr(tpl.opencode, d.templates.opencode),
@@ -273,6 +428,28 @@ function normalizeSettings(raw: unknown): Settings {
     },
     updateURL: asStr(raw.updateURL),
     vibeLevel: raw.vibeLevel === 'Guarded' || raw.vibeLevel === 'Strict' ? raw.vibeLevel : 'Nudge',
+  };
+  // Rekonsiliasi: profil aktif yang baseURL/model-nya kosong diisi dari
+  // cermin lama, model aktif dipastikan ada di daftar models profil, lalu
+  // cermin disamakan dengan profil aktif (profil = sumber kebenaran).
+  const active = activeProvider(settings);
+  if (!active.baseURL.trim()) active.baseURL = mirror.baseURL;
+  if (!active.model.trim()) active.model = mirror.model;
+  if (active.model && !active.models.includes(active.model)) {
+    active.models = [active.model, ...active.models].slice(0, 500);
+  }
+  return syncActiveMirror(settings);
+}
+
+function normalizeArtifact(raw: unknown): Artifact | null {
+  if (!isObj(raw) || typeof raw.content !== 'string') return null;
+  return {
+    id: asStr(raw.id) || uid(),
+    title: asStr(raw.title, 'Artefak') || 'Artefak',
+    lang: asStr(raw.lang),
+    content: raw.content.slice(0, 2_000_000),
+    sessionId: asStr(raw.sessionId),
+    updatedAt: asNum(raw.updatedAt),
   };
 }
 
@@ -333,6 +510,8 @@ export function normalizeState(raw: unknown): AppState | null {
       activity,
       terminalHistory: asStrArr(pp.terminalHistory),
       extensions: normalizeExtensions(pp.extensions),
+      artifacts: (Array.isArray(pp.artifacts) ? pp.artifacts : [])
+        .map(normalizeArtifact).filter((a): a is Artifact => !!a).slice(0, 200),
     };
   }
   return state;
@@ -494,6 +673,11 @@ export function demoState(): AppState {
     ],
     terminalHistory: ['npm test', 'git status'],
     extensions: emptyExtensions(),
+    artifacts: [{
+      id: 'art-demo-1', title: 'hitungOngkir.ts', lang: 'ts', sessionId: 's1',
+      updatedAt: t - 3400000,
+      content: "const tarif: Record<string, number> = { A: 9000, B: 14000, C: 22000 };\nexport const ongkir = (kg: number, zona: string) => Math.ceil(kg) * (tarif[zona] ?? 9000);\n",
+    }],
   };
   const per2 = emptyPerProject();
   const settings = defaultSettings();

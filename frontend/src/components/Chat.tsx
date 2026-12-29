@@ -1,31 +1,46 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus, Search, Trash2, Pencil, Square, Lightbulb, ListPlus, Paperclip, X, Brain,
-  ShieldCheck, Minimize2, Undo2, ArrowUp, RefreshCw, FileUp, ImagePlus, WandSparkles,
-  Copy, Download, Save, Check,
+  ShieldCheck, Minimize2, Undo2, ArrowUp, RefreshCw, FileUp, WandSparkles,
+  Copy, Download, Save, Check, ChevronDown, PanelRight, FileWarning,
 } from 'lucide-react';
 import { useApp } from '../ctx';
 import { bridge, type ChatEvent, type ProcEvent, type SearchHit } from '../bridge';
 import {
   uid, now, estimateTokens, houseRules, relevantMemories, localReply, splitDraftTasks,
-  newTask, activeModel, harnessLabel, hashString,
-  type Attachment, type Effort, type Message, type Session,
+  newTask, activeModel, activeProvider, harnessLabel, hashString,
+  type Artifact, type Attachment, type Effort, type Message, type ProviderProfile, type Session,
 } from '../state';
+import { t, type Lang } from '../i18n';
 import { Modal, Badge, Empty } from './ui';
 
-/* Batas lampiran composer (ditampilkan juga di UI):
-   file teks maks 200KB per file (maks 5 file), gambar maks 4, tiap maks 5MB. */
-const TEXT_FILE_MAX = 200 * 1024;
-const TEXT_FILE_MAX_COUNT = 5;
+/* Batas lampiran composer (ditampilkan juga di UI): semua format,
+   maks 10 berkas, tiap maks 10MB; gambar raster maks 4, tiap maks 5MB
+   (vision). Non-gambar diekstrak backend (extractFile); yang tidak
+   terbaca tetap terlampir sebagai catatan nama berkas saja. */
+const FILE_MAX_COUNT = 10;
+const FILE_MAX_BYTES = 10 * 1024 * 1024;
 const IMAGE_MAX_COUNT = 4;
 const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
-const EFFORTS: { id: Effort; label: string }[] = [
-  { id: 'low', label: 'Low' },
-  { id: 'medium', label: 'Medium' },
-  { id: 'high', label: 'High' },
-];
+const EXTRACT_TEXT_MAX = 200 * 1024; // batas konteks teks hasil ekstraksi/@file
+const EFFORTS: Effort[] = ['low', 'medium', 'high'];
+const RASTER_IMAGE = /^image\/(png|jpeg|gif|webp)$/;
 
 interface ImageChip { id: string; name: string; dataUri: string; size: number }
+/** Lampiran yang isinya tidak terbaca model: hanya nama+ukuran yang dikirim. */
+interface UnreadableChip { id: string; name: string; size: number; note: string }
+
+function fmtSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)}MB`;
+  return `${Math.max(1, Math.round(bytes / 1024))}KB`;
+}
+function providerInitial(name: string): string {
+  const clean = name.trim();
+  return clean ? clean.slice(0, 1).toUpperCase() : '?';
+}
+function effortLabel(lang: Lang, effort: Effort): string {
+  return t(lang, effort === 'low' ? 'picker.levelLow' : effort === 'high' ? 'picker.levelHigh' : 'picker.levelMedium');
+}
 
 /* ---------------- Render pesan aman (React nodes, tanpa innerHTML) ----------------
    Semua teks di-escape React. Gambar hanya http/https/data:image, tautan
@@ -33,16 +48,16 @@ interface ImageChip { id: string; name: string; dataUri: string; size: number }
 const SAFE_IMAGE_URL = /^(https?:\/\/|data:image\/(png|jpeg|jpg|gif|webp|svg\+xml)[;,])/i;
 const SAFE_LINK_URL = /^https?:\/\//i;
 
-function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
+function renderInline(text: string, keyPrefix: string, lang: Lang): React.ReactNode[] {
   const parts = text.split(/(!\[[^\]]*\]\([^)\s]+\)|\[[^\]]+\]\([^)\s]+\)|\*\*[^*]+\*\*|`[^`]+`)/g);
   return parts.map((part, i) => {
     const key = `${keyPrefix}-${i}`;
     const img = /^!\[([^\]]*)\]\(([^)\s]+)\)$/.exec(part);
     if (img) {
       if (!SAFE_IMAGE_URL.test(img[2])) {
-        return <span key={key} className="hint">[gambar ditolak: URL tidak aman{img[1] ? ` — ${img[1]}` : ''}]</span>;
+        return <span key={key} className="hint">{t(lang, 'code.imageRejected', { alt: img[1] ? ` — ${img[1]}` : '' })}</span>;
       }
-      return <img key={key} className="msg-img" src={img[2]} alt={img[1] || 'Gambar'} loading="lazy" referrerPolicy="no-referrer" />;
+      return <img key={key} className="msg-img" src={img[2]} alt={img[1] || t(lang, 'code.imageAlt')} loading="lazy" referrerPolicy="no-referrer" />;
     }
     const link = /^\[([^\]]+)\]\(([^)\s]+)\)$/.exec(part);
     if (link) {
@@ -55,17 +70,17 @@ function renderInline(text: string, keyPrefix: string): React.ReactNode[] {
   });
 }
 
-async function copyText(text: string, notify: (m: string) => void) {
+async function copyText(text: string, notify: (m: string) => void, okMsg: string, failMsg: string) {
   try {
     await navigator.clipboard.writeText(text);
-    notify('Kode disalin.');
+    notify(okMsg);
   } catch {
     const ta = document.createElement('textarea');
     ta.value = text;
     document.body.appendChild(ta);
     ta.select();
-    try { document.execCommand('copy'); notify('Kode disalin.'); }
-    catch { notify('Gagal menyalin kode.'); }
+    try { document.execCommand('copy'); notify(okMsg); }
+    catch { notify(failMsg); }
     ta.remove();
   }
 }
@@ -73,19 +88,39 @@ async function copyText(text: string, notify: (m: string) => void) {
 const CODE_EXT: Record<string, string> = {
   ts: 'ts', tsx: 'tsx', js: 'js', jsx: 'jsx', py: 'py', go: 'go', rs: 'rs', java: 'java',
   c: 'c', cpp: 'cpp', cs: 'cs', html: 'html', css: 'css', json: 'json', md: 'md',
-  sh: 'sh', bash: 'sh', sql: 'sql', yml: 'yml', yaml: 'yaml', toml: 'toml', xml: 'xml',
+  markdown: 'md', sh: 'sh', bash: 'sh', sql: 'sql', yml: 'yml', yaml: 'yaml', toml: 'toml',
+  xml: 'xml', svg: 'svg', txt: 'txt', text: 'txt',
 };
+const ARTIFACT_LANGS = new Set(['html', 'svg', 'md', 'markdown', 'txt', 'text', 'document', 'doc']);
+/** Blok substansial: >= 8 baris, atau bahasa dokumen/pratinjau (html/svg/md). */
+function isArtifactBlock(codeLang: string, code: string): boolean {
+  return code.split('\n').length >= 8 || ARTIFACT_LANGS.has(codeLang.toLowerCase());
+}
+function artifactTitle(codeLang: string, code: string, lang: Lang): string {
+  const heading = /^#{1,3}\s+(.+)$/m.exec(code)?.[1]?.trim();
+  if (heading) return heading.slice(0, 80);
+  const htmlTitle = /<title>([^<]+)<\/title>/i.exec(code)?.[1]?.trim();
+  if (htmlTitle) return htmlTitle.slice(0, 80);
+  return t(lang, 'artifact.untitled', { lang: (codeLang || 'txt').toUpperCase() });
+}
+/** Nama berkas aman dari judul artefak: tanpa path traversal/separator. */
+function artifactFileName(artifact: Artifact): string {
+  const ext = CODE_EXT[artifact.lang.toLowerCase()] ?? 'txt';
+  const slug = artifact.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
+  return `${slug || 'lexosflow-artefak'}.${ext}`;
+}
 
-function CodeBlock({ lang, code, projectPath, notify }: {
-  lang: string; code: string; projectPath: string; notify: (m: string) => void;
+function CodeBlock({ codeLang, code, projectPath, notify, lang, onOpenArtifact }: {
+  codeLang: string; code: string; projectPath: string; notify: (m: string) => void;
+  lang: Lang; onOpenArtifact?: (codeLang: string, code: string) => void;
 }) {
   const [savedTo, setSavedTo] = useState('');
-  const isSvg = lang.toLowerCase() === 'svg' && /<svg[\s>]/i.test(code);
+  const isSvg = codeLang.toLowerCase() === 'svg' && /<svg[\s>]/i.test(code);
   const download = async (name: string, content: string) => {
     try {
       const saved = await bridge.saveTextFile(name, content);
-      notify(saved ? `Unduhan disimpan: ${saved}` : 'Unduh dibatalkan.');
-    } catch (e) { notify(`Gagal mengunduh: ${(e as Error).message}`); }
+      notify(saved ? t(lang, 'code.downloadSaved', { name: saved }) : t(lang, 'code.downloadCancelled'));
+    } catch (e) { notify(t(lang, 'code.downloadFailed', { message: (e as Error).message })); }
   };
   const saveSvgToProject = async () => {
     // Nama aman dan deterministik dari isi: tidak ada path traversal.
@@ -93,32 +128,37 @@ function CodeBlock({ lang, code, projectPath, notify }: {
     try {
       await bridge.writeFile(projectPath, name, code);
       setSavedTo(name);
-      notify(`SVG disimpan ke proyek: ${name}${bridge.isPreview() ? ' [simulasi]' : ''}`);
-    } catch (e) { notify(`Gagal menyimpan SVG ke proyek: ${(e as Error).message}`); }
+      notify(`${t(lang, 'code.svgSaved', { name })}${bridge.isPreview() ? ` ${t(lang, 'common.simulation')}` : ''}`);
+    } catch (e) { notify(t(lang, 'code.svgSaveFailed', { message: (e as Error).message })); }
   };
   return (
     <div className="code-block">
       <div className="code-head">
-        <span className="code-lang">{lang || 'kode'}</span>
+        <span className="code-lang">{codeLang || t(lang, 'code.label')}</span>
         <span className="spacer" />
-        <button className="btn btn-small" onClick={() => void copyText(code, notify)}><Copy size={13} /> Salin</button>
+        {onOpenArtifact && isArtifactBlock(codeLang, code) && (
+          <button className="btn btn-small" onClick={() => onOpenArtifact(codeLang || 'txt', code)}>
+            <PanelRight size={13} /> {t(lang, 'artifact.open')}
+          </button>
+        )}
+        <button className="btn btn-small" onClick={() => void copyText(code, notify, t(lang, 'code.copied'), t(lang, 'code.copyFailed'))}><Copy size={13} /> {t(lang, 'common.copy')}</button>
         <button className="btn btn-small"
-          onClick={() => void download(isSvg ? 'lexosflow-gambar.svg' : `lexosflow-kode.${CODE_EXT[lang.toLowerCase()] ?? 'txt'}`, code)}>
-          <Download size={13} /> {isSvg ? 'Unduh .svg' : 'Unduh'}
+          onClick={() => void download(isSvg ? 'lexosflow-gambar.svg' : `lexosflow-kode.${CODE_EXT[codeLang.toLowerCase()] ?? 'txt'}`, code)}>
+          <Download size={13} /> {isSvg ? t(lang, 'code.downloadSvg') : t(lang, 'common.download')}
         </button>
         {isSvg && (
           <button className="btn btn-small" onClick={() => void saveSvgToProject()}>
-            {savedTo ? <Check size={13} /> : <Save size={13} />} Simpan ke proyek
+            {savedTo ? <Check size={13} /> : <Save size={13} />} {t(lang, 'code.saveToProject')}
           </button>
         )}
       </div>
       {isSvg && (
         <>
           {/* Pratinjau AMAN: SVG sebagai gambar data URI, bukan innerHTML. */}
-          <img className="svg-preview" alt="Pratinjau SVG"
+          <img className="svg-preview" alt={t(lang, 'code.svgPreviewAlt')}
             src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(code)}`} />
-          {savedTo && <p className="hint">Tersimpan di proyek sebagai <code>{savedTo}</code>{bridge.isPreview() ? ' [simulasi]' : ''}.</p>}
-          <details className="svg-code"><summary>Lihat kode SVG</summary>
+          {savedTo && <p className="hint">{t(lang, 'code.svgSavedAsA')}<code>{savedTo}</code>{bridge.isPreview() ? ` ${t(lang, 'common.simulation')}` : ''}.</p>}
+          <details className="svg-code"><summary>{t(lang, 'code.viewSvgCode')}</summary>
             <pre><code>{code}</code></pre>
           </details>
         </>
@@ -128,8 +168,9 @@ function CodeBlock({ lang, code, projectPath, notify }: {
   );
 }
 
-function MessageBody({ content, projectPath, notify }: {
-  content: string; projectPath: string; notify: (m: string) => void;
+function MessageBody({ content, projectPath, notify, lang, onOpenArtifact }: {
+  content: string; projectPath: string; notify: (m: string) => void; lang: Lang;
+  onOpenArtifact?: (codeLang: string, code: string) => void;
 }) {
   const blocks: React.ReactNode[] = [];
   const lines = content.split('\n');
@@ -143,14 +184,14 @@ function MessageBody({ content, projectPath, notify }: {
       i++;
       while (i < lines.length && !/^```\s*$/.test(lines[i])) { codeLines.push(lines[i]); i++; }
       i++; // lewati fence penutup (atau EOF saat streaming)
-      blocks.push(<CodeBlock key={key++} lang={fence[1]} code={codeLines.join('\n')} projectPath={projectPath} notify={notify} />);
+      blocks.push(<CodeBlock key={key++} codeLang={fence[1]} code={codeLines.join('\n')} projectPath={projectPath} notify={notify} lang={lang} onOpenArtifact={onOpenArtifact} />);
       continue;
     }
     if (!line.trim()) { i++; continue; }
     const heading = /^(#{1,4})\s+(.*)/.exec(line);
     if (heading) {
       const Tag = `h${heading[1].length}` as 'h1' | 'h2' | 'h3' | 'h4';
-      blocks.push(<Tag key={key++}>{renderInline(heading[2], `h${key}`)}</Tag>);
+      blocks.push(<Tag key={key++}>{renderInline(heading[2], `h${key}`, lang)}</Tag>);
       i++;
       continue;
     }
@@ -164,7 +205,7 @@ function MessageBody({ content, projectPath, notify }: {
       const ListTag = ordered ? 'ol' : 'ul';
       blocks.push(
         <ListTag key={key++}>
-          {items.map((item, j) => <li key={j}>{renderInline(item, `li${key}-${j}`)}</li>)}
+          {items.map((item, j) => <li key={j}>{renderInline(item, `li${key}-${j}`, lang)}</li>)}
         </ListTag>,
       );
       continue;
@@ -179,7 +220,7 @@ function MessageBody({ content, projectPath, notify }: {
     blocks.push(
       <p key={key++}>
         {para.map((l, j) => (
-          <span key={j}>{j > 0 && <br />}{renderInline(l, `p${key}-${j}`)}</span>
+          <span key={j}>{j > 0 && <br />}{renderInline(l, `p${key}-${j}`, lang)}</span>
         ))}
       </p>,
     );
@@ -187,89 +228,216 @@ function MessageBody({ content, projectPath, notify }: {
   return <div className="msg-body">{blocks}</div>;
 }
 
+/* ---------------- Panel artefak kanan (ala Claude) ----------------
+   Pratinjau aman: HTML di iframe sandbox="" (tanpa script/akses),
+   SVG sebagai <img data:>, Markdown dirender sebagai React nodes.
+   Tidak ada dangerouslySetInnerHTML untuk konten agent. */
+function ArtifactPanel({ lang, artifacts, artifact, projectPath, approve, notify, onSelect, onClose, onChange }: {
+  lang: Lang;
+  artifacts: Artifact[];
+  artifact: Artifact | null;
+  projectPath: string;
+  approve: (title: string, detail: string) => Promise<boolean>;
+  notify: (m: string) => void;
+  onSelect: (id: string) => void;
+  onClose: () => void;
+  onChange: (id: string, patch: Partial<Pick<Artifact, 'title' | 'content'>>) => void;
+}) {
+  const [tab, setTab] = useState<'preview' | 'edit'>('preview');
+  useEffect(() => {
+    if (!artifact) return;
+    const l = artifact.lang.toLowerCase();
+    setTab(['html', 'svg', 'md', 'markdown'].includes(l) ? 'preview' : 'edit');
+  }, [artifact?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const download = async () => {
+    if (!artifact) return;
+    try {
+      const saved = await bridge.saveTextFile(artifactFileName(artifact), artifact.content);
+      notify(saved ? t(lang, 'code.downloadSaved', { name: saved }) : t(lang, 'code.downloadCancelled'));
+    } catch (e) { notify(t(lang, 'code.downloadFailed', { message: (e as Error).message })); }
+  };
+  const saveToProject = async () => {
+    if (!artifact) return;
+    const name = artifactFileName(artifact);
+    try {
+      let exists = false;
+      try {
+        await bridge.readFile(projectPath, name);
+        exists = true;
+      } catch (e) {
+        const message = (e as Error).message;
+        // Hanya "tidak ditemukan" yang jelas berarti aman ditulis langsung;
+        // kegagalan lain = tidak yakin, minta persetujuan dulu.
+        if (!/tidak ditemukan|not found|no such file|does not exist/i.test(message)) {
+          if (!(await approve(t(lang, 'artifact.uncertainTitle'),
+            t(lang, 'artifact.uncertainBody', { name, message })))) return;
+        }
+      }
+      if (exists && !(await approve(t(lang, 'artifact.overwriteTitle'),
+        t(lang, 'artifact.overwriteBody', { name })))) return;
+      await bridge.writeFile(projectPath, name, artifact.content);
+      notify(`${t(lang, 'artifact.savedToProject', { name })}${bridge.isPreview() ? ` ${t(lang, 'common.simulation')}` : ''}`);
+    } catch (e) { notify(t(lang, 'artifact.saveFailed', { message: (e as Error).message })); }
+  };
+
+  const preview = () => {
+    if (!artifact) return null;
+    const l = artifact.lang.toLowerCase();
+    if (l === 'html') {
+      return <iframe className="artifact-frame" title={t(lang, 'artifact.htmlPreviewTitle')}
+        sandbox="" srcDoc={artifact.content} />;
+    }
+    if (l === 'svg' && /<svg[\s>]/i.test(artifact.content)) {
+      return <img className="artifact-svg" alt={t(lang, 'artifact.svgPreviewAlt')}
+        src={`data:image/svg+xml;charset=utf-8,${encodeURIComponent(artifact.content)}`} />;
+    }
+    if (l === 'md' || l === 'markdown') {
+      return <MessageBody content={artifact.content} projectPath={projectPath} notify={notify} lang={lang} />;
+    }
+    return <pre className="artifact-pre"><code>{artifact.content}</code></pre>;
+  };
+
+  return (
+    <aside className="artifact-panel" aria-label={t(lang, 'artifact.panelTitle')}>
+      <div className="artifact-head">
+        <strong>{t(lang, 'artifact.panelTitle')}</strong>
+        <span className="spacer" />
+        <button className="icon-btn" aria-label={t(lang, 'common.close')} title={t(lang, 'common.close')} onClick={onClose}>
+          <X size={16} />
+        </button>
+      </div>
+      <div className="artifact-list">
+        <p className="nav-section artifact-list-title">{t(lang, 'artifact.sessionList')}</p>
+        {artifacts.map((a) => (
+          <button key={a.id} className={`artifact-item${artifact?.id === a.id ? ' active' : ''}`}
+            onClick={() => onSelect(a.id)}>
+            <span className="artifact-item-title">{a.title}</span>
+            <span className="hint">{a.lang.toUpperCase()} · {t(lang, 'artifact.updated', {
+              time: new Date(a.updatedAt).toLocaleTimeString(lang === 'en' ? 'en-GB' : 'id-ID', { hour: '2-digit', minute: '2-digit' }),
+            })}</span>
+          </button>
+        ))}
+        {!artifacts.length && <p className="hint">{t(lang, 'artifact.none')}</p>}
+      </div>
+      {artifact && (
+        <div className="artifact-detail">
+          <input className="artifact-title" aria-label={t(lang, 'artifact.titleLabel')}
+            value={artifact.title}
+            onChange={(e) => onChange(artifact.id, { title: e.target.value })} />
+          <div className="artifact-actions">
+            <div className="effort-picker" role="group" aria-label={t(lang, 'artifact.panelTitle')}>
+              <button aria-pressed={tab === 'preview'} className={tab === 'preview' ? 'active' : ''}
+                onClick={() => setTab('preview')}>{t(lang, 'artifact.preview')}</button>
+              <button aria-pressed={tab === 'edit'} className={tab === 'edit' ? 'active' : ''}
+                onClick={() => setTab('edit')}>{t(lang, 'artifact.edit')}</button>
+            </div>
+            <span className="spacer" />
+            <button className="btn btn-small" onClick={() => void copyText(artifact.content, notify, t(lang, 'artifact.copied'), t(lang, 'artifact.copyFailed'))}>
+              <Copy size={13} /> {t(lang, 'artifact.copy')}</button>
+            <button className="btn btn-small" onClick={() => void download()}>
+              <Download size={13} /> {t(lang, 'artifact.download')}</button>
+            <button className="btn btn-small" onClick={() => void saveToProject()}>
+              <Save size={13} /> {t(lang, 'artifact.saveToProject')}</button>
+          </div>
+          {tab === 'preview'
+            ? <div className="artifact-preview">{preview()}</div>
+            : <textarea className="artifact-editor" aria-label={t(lang, 'artifact.editorLabel')}
+                value={artifact.content} spellCheck={false}
+                onChange={(e) => onChange(artifact.id, { content: e.target.value })} />}
+        </div>
+      )}
+    </aside>
+  );
+}
+
 /* ---------------- Chat ---------------- */
 
 export default function Chat() {
-  const { state, project, per, update, approve, notify, hasKey, navigate, chatContext, setChatContext, addActivity } = useApp();
+  const { state, project, per, update, approve, notify, hasKey, refreshHasKey, navigate, chatContext, setChatContext, addActivity } = useApp();
+  const lang: Lang = state.settings.language === 'en' ? 'en' : 'id';
   const [input, setInput] = useState('');
   const [chips, setChips] = useState<Attachment[]>([]);
   const [imageChips, setImageChips] = useState<ImageChip[]>([]);
+  const [fileChips, setFileChips] = useState<UnreadableChip[]>([]);
   const [mentionHits, setMentionHits] = useState<SearchHit[]>([]);
   const [brainstorm, setBrainstorm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [sessionQuery, setSessionQuery] = useState('');
   const [drafts, setDrafts] = useState<{ title: string; checked: boolean }[] | null>(null);
-  const [cliStatus, setCliStatus] = useState<Record<string, string>>({});
+  const [cliStatus, setCliStatus] = useState<Record<string, { found: boolean; path: string } | 'error'>>({});
   const [compactPreview, setCompactPreview] = useState<{ sessionId: string; oldCount: number; summary: string } | null>(null);
   const [compactUndo, setCompactUndo] = useState<{ sessionId: string; messages: Message[] } | null>(null);
   const [plusOpen, setPlusOpen] = useState(false);
   const [imageMode, setImageMode] = useState(false);
   const [composerMsg, setComposerMsg] = useState('');
-  const [models, setModels] = useState<string[]>([]);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [pickerQuery, setPickerQuery] = useState('');
+  const [customModel, setCustomModel] = useState('');
   const [modelMsg, setModelMsg] = useState('');
   const [modelLoading, setModelLoading] = useState(false);
+  const [artifactId, setArtifactId] = useState<string | null>(null);
+  const [artifactListOpen, setArtifactListOpen] = useState(false);
   const stoppedIds = useRef<Set<string>>(new Set());
   const stopRef = useRef<{ id: string; kind: 'chat' | 'harness' | 'image' } | null>(null);
   const threadRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
-  const imageInputRef = useRef<HTMLInputElement>(null);
-  const modelsLoadedForRef = useRef('');
+  const migratedRef = useRef(false);
 
   const session: Session | undefined = per?.sessions.find((s) => s.id === per.activeSessionId) ?? per?.sessions[0];
   const rules = useMemo(() => (per ? houseRules(per.memories) : []), [per]);
   const usage = useMemo(() => session ? session.messages.reduce((n, m) => n + estimateTokens(m.content), 0) : 0, [session]);
-  // Satu sumber kebenaran: model aktif & harness selalu dari settings.
-  const model = activeModel(state.settings);
+  // Satu sumber kebenaran: profil provider aktif (cermin lama sebagai cadangan
+  // runtime bila kontrak profil belum mendarat), harness dari settings.
+  const providers: ProviderProfile[] = state.settings.providers ?? [];
+  const profile: ProviderProfile | undefined =
+    activeProvider(state.settings)
+    ?? providers.find((p) => p.id === state.settings.activeProviderId)
+    ?? providers[0];
+  const providerId = profile?.id ?? state.settings.activeProviderId ?? '';
+  const providerName = profile?.name?.trim() || state.settings.providerName.trim() || 'API';
+  const baseURL = profile?.baseURL?.trim() || state.settings.baseURL;
+  const model = (profile?.model ?? '').trim() || activeModel(state.settings);
   const harness = state.settings.harness || 'builtin';
   const effort = state.settings.effort;
+  const recentModels = state.settings.recentModels ?? [];
+  const artifacts: Artifact[] = per?.artifacts ?? [];
+  const sessionArtifacts = session ? artifacts.filter((a) => a.sessionId === session.id) : [];
+  const selectedArtifact = sessionArtifacts.find((a) => a.id === artifactId) ?? null;
 
   useEffect(() => { threadRef.current?.scrollTo({ top: threadRef.current.scrollHeight }); }, [session?.messages.length, busy]);
   useEffect(() => {
     if (chatContext) {
       setChips((c) => [...c.filter((x) => x.rel !== chatContext.rel), chatContext]);
       setChatContext(null);
-      notify(`Konteks ${chatContext.rel} dilampirkan ke Chat.`);
+      notify(t(lang, 'chat.contextAttached', { rel: chatContext.rel }));
     }
-  }, [chatContext, setChatContext, notify]);
+  }, [chatContext, setChatContext, notify, lang]);
 
-  /* Status CLI harness aktif (harness diubah hanya di Settings). */
+  /* Migrasi secret lama ke profil aktif, sekali saat chat pertama dimuat
+     (idempoten di backend). Gagal migrasi tidak menghalangi chat. */
+  useEffect(() => {
+    if (migratedRef.current || !providerId) return;
+    migratedRef.current = true;
+    const migrate = (bridge as { migrateLegacySecret?: (profileId: string) => Promise<unknown> }).migrateLegacySecret;
+    if (typeof migrate === 'function') {
+      void migrate.call(bridge, providerId).then(() => refreshHasKey()).catch(() => undefined);
+    }
+  }, [providerId, refreshHasKey]);
+
+  /* Status CLI harness aktif (harness diubah hanya di Pengaturan). */
   useEffect(() => {
     if (harness === 'builtin' || cliStatus[harness]) return;
     let alive = true;
     bridge.detectCLI(harness)
-      .then((r) => { if (alive) setCliStatus((c) => ({ ...c, [harness]: r.found ? `terpasang: ${r.path}` : 'not installed — pasang CLI-nya lalu coba lagi' })); })
-      .catch(() => { if (alive) setCliStatus((c) => ({ ...c, [harness]: 'gagal mendeteksi CLI' })); });
+      .then((r) => { if (alive) setCliStatus((c) => ({ ...c, [harness]: r })); })
+      .catch(() => { if (alive) setCliStatus((c) => ({ ...c, [harness]: 'error' })); });
     return () => { alive = false; };
   }, [harness, cliStatus]);
 
-  /* Daftar model dari provider tersimpan (bridge ListModels yang sudah ada).
-     Gagal memuat hanya menampilkan pesan jelas; ketik manual tetap bisa. */
-  const refreshModels = useCallback(async () => {
-    setModelLoading(true);
-    try {
-      const r = await bridge.listModels(state.settings.baseURL);
-      if (r.ok && r.models.length) {
-        setModels(r.models);
-        setModelMsg(`${r.models.length} model dari provider — pilih dari daftar atau ketik manual.`);
-      } else {
-        setModels([]);
-        setModelMsg(`Daftar model gagal dimuat: ${r.message || 'provider tidak mengembalikan model'}. Ketik nama model manual tetap bisa.`);
-      }
-    } catch (e) {
-      setModels([]);
-      setModelMsg(`Daftar model gagal dimuat: ${(e as Error).message}. Ketik nama model manual tetap bisa.`);
-    } finally { setModelLoading(false); }
-  }, [state.settings.baseURL]);
-
-  useEffect(() => {
-    if (!hasKey) return;
-    const key = state.settings.baseURL;
-    if (modelsLoadedForRef.current === key) return;
-    modelsLoadedForRef.current = key;
-    void refreshModels();
-  }, [hasKey, state.settings.baseURL, refreshModels]);
-
-  if (!project || !per || !session) return <Empty title="Belum ada proyek aktif">Tambahkan proyek lewat pemilih proyek di bilah atas.</Empty>;
+  if (!project || !per || !session) {
+    return <Empty title={t(lang, 'chat.noProjectTitle')}>{t(lang, 'chat.noProjectBody')}</Empty>;
+  }
 
   const patchSession = (fn: (s: Session) => void) => update((d) => {
     const pp = d.perProject[project.id];
@@ -280,33 +448,105 @@ export default function Chat() {
   const patchMsg = (id: string, fn: (m: Message) => void) => patchSession((s) => {
     const m = s.messages.find((x) => x.id === id); if (m) fn(m);
   });
+  const isDefaultTitle = (title: string) => title === 'Sesi baru' || title === 'New session';
 
-  /** Ubah model aktif: menulis settings.model (badge header ikut berubah)
-      dan mencerminkannya ke session.model lama. Tidak ada nilai kedua. */
-  const setModel = (value: string) => update((d) => {
-    d.settings.model = value;
-    const s = d.perProject[project.id]?.sessions.find((x) => x.id === session.id);
-    if (s) s.model = value;
-  });
+  /** Catat model terakhir dipakai (maks 8, unik per provider+model). */
+  const recordRecent = (draft: typeof state, pid: string, usedModel: string) => {
+    if (!pid || !usedModel) return;
+    draft.settings.recentModels = [
+      { providerId: pid, model: usedModel, effort: draft.settings.effort, ts: now() },
+      ...(draft.settings.recentModels ?? []).filter((r) => !(r.providerId === pid && r.model === usedModel)),
+    ].slice(0, 8);
+  };
+
+  /** Pilih provider+model dari panel: profil aktif, model profil, cermin
+      lama (providerName/baseURL/model), dan recentModels ikut diperbarui. */
+  const selectModel = (pid: string, chosen: string, effortOverride?: Effort) => {
+    const clean = chosen.trim();
+    if (!clean) return;
+    update((d) => {
+      const prof = (d.settings.providers ?? []).find((p) => p.id === pid);
+      if (!prof) return;
+      prof.model = clean;
+      d.settings.activeProviderId = prof.id;
+      d.settings.providerName = prof.name;
+      d.settings.baseURL = prof.baseURL;
+      d.settings.model = clean;
+      if (effortOverride) d.settings.effort = effortOverride;
+      recordRecent(d, prof.id, clean);
+      const s = d.perProject[project.id]?.sessions.find((x) => x.id === session.id);
+      if (s) s.model = clean;
+    });
+    setPickerOpen(false);
+    setPickerQuery('');
+    setCustomModel('');
+  };
   const setEffort = (value: Effort) => update((d) => { d.settings.effort = value; });
+
+  /** Refresh daftar model profil aktif; tersimpan ke profile.models. */
+  const refreshModels = async () => {
+    if (!profile) { setModelMsg(t(lang, 'picker.noProviders')); return; }
+    setModelLoading(true);
+    try {
+      const r = await bridge.listModels(profile.baseURL, profile.id);
+      const models = [...new Set((r.models ?? []).map((m) => m.trim()).filter(Boolean))];
+      if (r.ok && models.length) {
+        update((d) => {
+          const prof = (d.settings.providers ?? []).find((p) => p.id === profile.id);
+          if (prof) prof.models = models;
+        });
+        setModelMsg(t(lang, 'picker.refreshed', { count: models.length, provider: profile.name }));
+      } else {
+        setModelMsg(t(lang, 'picker.refreshFailed', {
+          provider: profile.name,
+          message: r.message || t(lang, 'picker.noMatch'),
+        }));
+      }
+    } catch (e) {
+      setModelMsg(t(lang, 'picker.refreshFailed', { provider: profile.name, message: (e as Error).message }));
+    } finally { setModelLoading(false); }
+  };
 
   const newSession = () => update((d) => {
     const pp = d.perProject[project.id];
-    const s: Session = { id: uid(), title: 'Sesi baru', harness: d.settings.harness, model: d.settings.model, messages: [] };
+    const s: Session = { id: uid(), title: t(lang, 'chat.newSessionTitle'), harness: d.settings.harness, model, messages: [] };
     pp.sessions.unshift(s); pp.activeSessionId = s.id;
   });
   const renameSession = (s: Session) => {
-    const title = window.prompt('Judul sesi', s.title);
+    const title = window.prompt(t(lang, 'chat.renamePrompt'), s.title);
     if (title?.trim()) update((d) => { const x = d.perProject[project.id].sessions.find((y) => y.id === s.id); if (x) x.title = title.trim(); });
   };
   const deleteSession = async (s: Session) => {
-    if (!(await approve('Hapus sesi chat?', `Sesi "${s.title}" (${s.messages.length} pesan) akan dihapus dari proyek ini.`))) return;
+    if (!(await approve(t(lang, 'chat.deleteSessionTitle'),
+      t(lang, 'chat.deleteSessionBody', { title: s.title, count: s.messages.length })))) return;
     update((d) => {
       const pp = d.perProject[project.id];
       pp.sessions = pp.sessions.filter((x) => x.id !== s.id);
-      if (!pp.sessions.length) pp.sessions.push({ id: uid(), title: 'Sesi baru', harness: d.settings.harness, model: d.settings.model, messages: [] });
+      pp.artifacts = (pp.artifacts ?? []).filter((a) => a.sessionId !== s.id);
+      if (!pp.sessions.length) pp.sessions.push({ id: uid(), title: t(lang, 'chat.newSessionTitle'), harness: d.settings.harness, model, messages: [] });
       if (pp.activeSessionId === s.id) pp.activeSessionId = pp.sessions[0].id;
     });
+    if (s.id === session.id) setArtifactId(null);
+  };
+
+  /** Bersihkan riwayat chat proyek ini saja: sesi+pesan+artefak chat
+      dihapus, tersisa satu sesi kosong. Task/memori/terminal/ekstensi/
+      provider/settings tidak disentuh. */
+  const clearHistory = async () => {
+    const messageCount = per.sessions.reduce((n, x) => n + x.messages.length, 0);
+    if (!(await approve(t(lang, 'chat.clearHistoryTitle'),
+      t(lang, 'chat.clearHistoryBody', { sessions: per.sessions.length, messages: messageCount })))) return;
+    const fresh: Session = { id: uid(), title: t(lang, 'chat.newSessionTitle'), harness, model, messages: [] };
+    update((d) => {
+      const pp = d.perProject[project.id];
+      pp.sessions = [fresh];
+      pp.activeSessionId = fresh.id;
+      pp.artifacts = [];
+    });
+    setArtifactId(null);
+    setArtifactListOpen(false);
+    setCompactUndo(null);
+    notify(t(lang, 'chat.historyCleared'));
   };
 
   const onInputChange = async (v: string) => {
@@ -322,71 +562,92 @@ export default function Chat() {
     setInput((v) => v.replace(/@[\w./-]*$/, ''));
     try {
       const f = await bridge.readFile(project.path, rel);
-      const truncated = f.content.length > TEXT_FILE_MAX;
-      const content = truncated ? f.content.slice(0, TEXT_FILE_MAX) : f.content;
+      const truncated = f.content.length > EXTRACT_TEXT_MAX;
+      const content = truncated ? f.content.slice(0, EXTRACT_TEXT_MAX) : f.content;
       setChips((c) => [...c.filter((x) => x.rel !== rel), { rel, content }]);
-      if (truncated) notify(`Konteks ${rel} dipotong ke 200KB pertama agar tidak membebani konteks.`);
-    } catch (e) { notify(`Gagal membaca ${rel}: ${(e as Error).message}`); }
+      if (truncated) notify(t(lang, 'chat.contextTruncated', { rel }));
+    } catch (e) { notify(t(lang, 'chat.contextReadFailed', { rel, message: (e as Error).message })); }
   };
 
-  /* ---------- Lampiran upload ---------- */
-  const readFileAs = (file: File, mode: 'text' | 'dataUrl') => new Promise<string>((resolve, reject) => {
+  /* ---------- Lampiran semua format ---------- */
+  const readAsDataUrl = (file: File) => new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result ?? ''));
-    reader.onerror = () => reject(new Error(`gagal membaca ${file.name}`));
-    if (mode === 'text') reader.readAsText(file); else reader.readAsDataURL(file);
+    reader.onerror = () => reject(new Error(t(lang, 'composer.readFailed', { name: file.name })));
+    reader.readAsDataURL(file);
   });
 
-  const onUploadTextFiles = async (files: FileList | null) => {
+  const onUploadFiles = async (files: FileList | null) => {
     if (!files?.length) return;
     const errors: string[] = [];
-    const added: Attachment[] = [];
+    const notes: string[] = [];
+    const addedText: Attachment[] = [];
+    const addedImages: ImageChip[] = [];
+    const addedUnreadable: UnreadableChip[] = [];
+    let total = chips.length + imageChips.length + fileChips.length;
+    let imageTotal = imageChips.length;
+    const usedNames = new Set(chips.map((c) => c.rel));
+    const uniqueName = (name: string) => {
+      if (!usedNames.has(name)) { usedNames.add(name); return name; }
+      let n = 2;
+      while (usedNames.has(`${name} (${n})`)) n++;
+      const unique = `${name} (${n})`;
+      usedNames.add(unique);
+      return unique;
+    };
     for (const file of [...files]) {
-      if (chips.length + added.length >= TEXT_FILE_MAX_COUNT) {
-        errors.push(`Maks ${TEXT_FILE_MAX_COUNT} file teks terlampir; ${file.name} dilewati.`);
+      if (total >= FILE_MAX_COUNT) {
+        errors.push(t(lang, 'composer.maxFiles', { name: file.name }));
         continue;
       }
-      if (file.size > TEXT_FILE_MAX) {
-        errors.push(`${file.name} ${(file.size / 1024).toFixed(0)}KB melebihi batas file teks 200KB.`);
+      if (RASTER_IMAGE.test(file.type)) {
+        if (imageTotal >= IMAGE_MAX_COUNT) {
+          errors.push(t(lang, 'composer.maxImages', { name: file.name }));
+          continue;
+        }
+        if (file.size > IMAGE_MAX_BYTES) {
+          errors.push(t(lang, 'composer.imageTooBig', { name: file.name, size: fmtSize(file.size) }));
+          continue;
+        }
+        try {
+          addedImages.push({ id: uid(), name: file.name, dataUri: await readAsDataUrl(file), size: file.size });
+          total++; imageTotal++;
+        } catch (e) { errors.push((e as Error).message); }
         continue;
       }
+      if (file.size > FILE_MAX_BYTES) {
+        errors.push(t(lang, 'composer.fileTooBig', { name: file.name, size: fmtSize(file.size) }));
+        continue;
+      }
+      // Non-gambar: ekstrak isi lewat backend; gagal = chip jujur.
       try {
-        const content = await readFileAs(file, 'text');
-        if (content.includes('\0')) { errors.push(`${file.name} tampak biner, bukan file teks.`); continue; }
-        added.push({ rel: file.name, content });
-      } catch (e) { errors.push((e as Error).message); }
-    }
-    if (added.length) {
-      setChips((c) => [...c.filter((x) => !added.some((a) => a.rel === x.rel)), ...added]);
-    }
-    setComposerMsg(errors.length
-      ? errors.join(' ')
-      : `${added.length} file teks dilampirkan sebagai konteks pesan (nama + isi, maks 200KB per file).`);
-  };
-
-  const onUploadImages = async (files: FileList | null) => {
-    if (!files?.length) return;
-    const errors: string[] = [];
-    const added: ImageChip[] = [];
-    for (const file of [...files]) {
-      if (imageChips.length + added.length >= IMAGE_MAX_COUNT) {
-        errors.push(`Maks ${IMAGE_MAX_COUNT} gambar terlampir; ${file.name} dilewati.`);
-        continue;
+        const dataUrl = await readAsDataUrl(file);
+        const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+        const r = await bridge.extractFile(file.name, base64);
+        if (r.ok && r.text.trim()) {
+          const truncated = r.text.length > EXTRACT_TEXT_MAX;
+          addedText.push({
+            rel: uniqueName(file.name),
+            content: truncated ? r.text.slice(0, EXTRACT_TEXT_MAX) : r.text,
+          });
+          if (truncated) notes.push(t(lang, 'composer.extractedTruncated', { name: file.name }));
+        } else {
+          addedUnreadable.push({ id: uid(), name: file.name, size: file.size, note: r.message || '' });
+        }
+      } catch (e) {
+        addedUnreadable.push({ id: uid(), name: file.name, size: file.size, note: (e as Error).message });
       }
-      if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type)) {
-        errors.push(`${file.name}: hanya gambar PNG/JPEG/GIF/WebP yang didukung.`);
-        continue;
-      }
-      if (file.size > IMAGE_MAX_BYTES) {
-        errors.push(`${file.name} ${(file.size / 1024 / 1024).toFixed(1)}MB melebihi batas 5MB per gambar.`);
-        continue;
-      }
-      try {
-        added.push({ id: uid(), name: file.name, dataUri: await readFileAs(file, 'dataUrl'), size: file.size });
-      } catch (e) { errors.push((e as Error).message); }
+      total++;
     }
-    if (added.length) setImageChips((c) => [...c, ...added]);
-    setComposerMsg(errors.length ? errors.join(' ') : `${added.length} gambar dilampirkan (maks ${IMAGE_MAX_COUNT}, tiap maks 5MB).`);
+    if (addedText.length) setChips((c) => [...c, ...addedText]);
+    if (addedImages.length) setImageChips((c) => [...c, ...addedImages]);
+    if (addedUnreadable.length) setFileChips((c) => [...c, ...addedUnreadable]);
+    const added = addedText.length + addedImages.length + addedUnreadable.length;
+    setComposerMsg([
+      ...errors,
+      ...notes,
+      ...(added && !errors.length ? [t(lang, 'composer.attachedSummary', { count: added })] : []),
+    ].join(' '));
   };
 
   const stop = async () => {
@@ -398,48 +659,45 @@ export default function Chat() {
     try {
       if (cur.kind === 'harness') await bridge.killProcess(cur.id);
       else if (cur.kind === 'chat') await bridge.cancelChat();
-      notify(cur.kind === 'harness'
-        ? 'Proses harness dihentikan.'
-        : cur.kind === 'image'
-          ? 'Pembuatan gambar dibatalkan dari sisi tampilan; hasilnya akan diabaikan.'
-          : 'Permintaan chat dibatalkan; jawaban parsial yang sudah masuk dipertahankan.');
+      notify(cur.kind === 'harness' ? t(lang, 'chat.stopHarness')
+        : cur.kind === 'image' ? t(lang, 'chat.stopImage') : t(lang, 'chat.stopChat'));
     } catch (e) {
-      notify(`Gagal menghentikan ${cur.kind === 'harness' ? 'proses harness' : 'permintaan chat'}: ${(e as Error).message}`);
+      notify(t(lang, 'chat.stopFailed', { message: (e as Error).message }));
     }
   };
 
-  /* ---------- Mode Buat gambar ---------- */
+  /* ---------- Mode Buat gambar (provider aktif) ---------- */
   const sendImagePrompt = async (prompt: string) => {
     if (!model) {
-      setComposerMsg('Model aktif kosong. Isi pemilih model di composer (atau Settings) sebelum membuat gambar.');
+      setComposerMsg(t(lang, 'image.emptyModel'));
       return;
     }
     setInput('');
     setImageMode(false);
     appendMsg({ id: uid(), role: 'user', content: prompt, ts: now() });
-    if (session.title === 'Sesi baru') patchSession((s) => { s.title = prompt.slice(0, 42); });
+    if (isDefaultTitle(session.title)) patchSession((s) => { s.title = prompt.slice(0, 42); });
+    update((d) => recordRecent(d, providerId, model));
     const replyId = uid();
     appendMsg({ id: replyId, role: 'assistant', content: '…', ts: now() });
     if (bridge.isWails() && !hasKey) {
-      patchMsg(replyId, (m) => {
-        m.content = 'Gagal membuat gambar: belum ada API key. Isi API key di Settings, lalu pastikan model aktif mendukung pembuatan gambar.';
-      });
+      patchMsg(replyId, (m) => { m.content = t(lang, 'image.noKey'); });
       return;
     }
     const id = uid();
     stopRef.current = { id, kind: 'image' };
     setBusy(true);
     try {
-      const dataUri = await bridge.generateImage(state.settings.baseURL, model, prompt);
+      const dataUri = await bridge.generateImage(baseURL, model, prompt, providerId);
       if (stoppedIds.current.has(id)) return;
       patchMsg(replyId, (m) => {
-        m.content = `Gambar dari prompt: "${prompt}"\n\nDibuat dengan model aktif ${model}.${bridge.isPreview() ? ' [simulasi pratinjau]' : ''}`;
+        m.content = t(lang, 'image.result', { prompt, model })
+          + (bridge.isPreview() ? t(lang, 'image.previewNote') : '');
         m.images = [dataUri];
       });
     } catch (e) {
       if (stoppedIds.current.has(id)) return;
       patchMsg(replyId, (m) => {
-        m.content = `Gagal membuat gambar: ${(e as Error).message}\n\nMode Buat gambar memakai model aktif (${model}); model/provider tersebut harus mendukung pembuatan gambar. Ganti model di composer bila perlu.`;
+        m.content = t(lang, 'image.failed', { message: (e as Error).message, model });
       });
     } finally {
       if (stopRef.current?.id === id) stopRef.current = null;
@@ -451,56 +709,66 @@ export default function Chat() {
     const text = input.trim();
     if (busy) return;
     if (imageMode) {
-      if (!text) { setComposerMsg('Tulis prompt gambar di kotak pesan dulu.'); return; }
+      if (!text) { setComposerMsg(t(lang, 'image.emptyPrompt')); return; }
       await sendImagePrompt(text);
       return;
     }
-    if (!text && !chips.length && !imageChips.length) return;
+    if (!text && !chips.length && !imageChips.length && !fileChips.length) return;
     if (harness === 'builtin' && hasKey && !model) {
-      setComposerMsg('Model aktif kosong. Isi pemilih model di composer (atau Settings) sebelum mengirim.');
+      setComposerMsg(t(lang, 'chat.emptyModel'));
       return;
     }
     setComposerMsg('');
     setInput(''); setMentionHits([]);
     const attachments = chips; setChips([]);
     const images = imageChips; setImageChips([]);
-    const promptText = text || 'Jelaskan lampiran ini.';
+    const unreadable = fileChips; setFileChips([]);
+    const promptText = text || t(lang, 'composer.explainAttachment');
     const used = relevantMemories(per.memories, promptText + ' ' + attachments.map((a) => a.rel).join(' '));
     if (used.length) update((d) => {
       for (const m of d.perProject[project.id].memories) {
         if (used.some((u) => u.id === m.id)) { m.uses += 1; m.lastUsedAt = now(); }
       }
     });
+    if (harness === 'builtin' && hasKey) update((d) => recordRecent(d, providerId, model));
+    const unreadableNotes = unreadable.map((u) => ({
+      rel: u.name,
+      content: t(lang, 'composer.unreadableNote', { name: u.name, size: fmtSize(u.size) }),
+    }));
     appendMsg({
       id: uid(), role: 'user', content: promptText, ts: now(),
-      attachments: attachments.length ? attachments : undefined,
+      attachments: (attachments.length || unreadableNotes.length)
+        ? [...attachments, ...unreadableNotes] : undefined,
       images: images.length ? images.map((x) => x.dataUri) : undefined,
     });
-    if (session.title === 'Sesi baru') patchSession((s) => { s.title = promptText.slice(0, 42); });
+    if (isDefaultTitle(session.title)) patchSession((s) => { s.title = promptText.slice(0, 42); });
     // Cerminkan sumber kebenaran ke sesi (kompatibilitas data lama).
     patchSession((s) => { s.harness = harness; s.model = model; });
     const replyId = uid();
     appendMsg({ id: replyId, role: 'assistant', content: '…', ts: now(), memoriesUsed: used.map((m) => m.content) });
     setBusy(true);
     const systemCtx = [
-      `Anda asisten coding di proyek "${project.name}" (${project.path}). Jawab dalam Bahasa Indonesia.`,
-      brainstorm ? 'Mode Brainstorm: bantu merencanakan, pecah jadi langkah/task yang jelas.' : '',
-      rules.length ? 'House rules proyek:\n' + rules.map((r) => `- ${r.content}`).join('\n') : '',
-      used.length ? 'Memory relevan:\n' + used.map((m) => `- [${m.kind}] ${m.content}`).join('\n') : '',
+      t(lang, 'chat.systemPrompt', { name: project.name, path: project.path }),
+      brainstorm ? t(lang, 'chat.brainstormPrompt') : '',
+      rules.length ? `${t(lang, 'chat.houseRulesPrompt')}\n` + rules.map((r) => `- ${r.content}`).join('\n') : '',
+      used.length ? `${t(lang, 'chat.memoryPrompt')}\n` + used.map((m) => `- [${m.kind}] ${m.content}`).join('\n') : '',
     ].filter(Boolean).join('\n\n');
-    const attachmentCtx = attachments.map((a) => `--- Lampiran file: ${a.rel} ---\n${a.content}`).join('\n\n');
+    const attachmentCtx = [
+      ...attachments.map((a) => `${t(lang, 'chat.attachmentPrompt', { name: a.rel })}\n${a.content}`),
+      ...unreadableNotes.map((u) => u.content),
+    ].join('\n\n');
     const fullPrompt = [systemCtx, attachmentCtx, promptText].filter(Boolean).join('\n\n');
 
     try {
       if (harness !== 'builtin') {
         const template = state.settings.templates[harness as 'claude' | 'opencode' | 'pi'] ?? harness;
-        const imageNote = images.length
-          ? `\n\nCatatan: ${images.length} gambar terlampir TIDAK dikirim ke harness eksternal (hanya teks yang dikirim).`
-          : '';
+        const imageNote = images.length ? t(lang, 'chat.harnessImageNote', { count: images.length }) : '';
         // Prompt ditampilkan PENUH di modal (bisa di-scroll), tidak dipotong.
-        const ok = await approve('Jalankan harness eksternal?',
-          `Template: ${template}\nFolder kerja: ${project.path}${imageNote}\n\nPrompt lengkap (${fullPrompt.length} karakter):\n${fullPrompt}`);
-        if (!ok) { patchMsg(replyId, (m) => { m.content = 'Ditolak pengguna — harness tidak dijalankan.'; }); return; }
+        const ok = await approve(t(lang, 'chat.harnessConfirmTitle'),
+          t(lang, 'chat.harnessConfirmBody', {
+            template, path: project.path, imageNote, count: fullPrompt.length, prompt: fullPrompt,
+          }));
+        if (!ok) { patchMsg(replyId, (m) => { m.content = t(lang, 'chat.harnessRejected'); }); return; }
         const id = uid();
         stopRef.current = { id, kind: 'harness' };
         patchMsg(replyId, (m) => { m.content = ''; });
@@ -508,7 +776,7 @@ export default function Chat() {
           const ev = data as ProcEvent;
           if (stoppedIds.current.has(id)) { off(); return; }
           if (stopRef.current?.id !== id) { off(); return; }
-          if (ev.type === 'exit') { off(); stopRef.current = null; setBusy(false); patchMsg(replyId, (m) => { m.content += `\n\n[harness selesai, exit ${ev.exit ?? 0}]`; }); }
+          if (ev.type === 'exit') { off(); stopRef.current = null; setBusy(false); patchMsg(replyId, (m) => { m.content += `\n\n${t(lang, 'chat.harnessDone', { code: ev.exit ?? 0 })}`; }); }
           else if (ev.data) patchMsg(replyId, (m) => { m.content += ev.data + '\n'; });
         });
         await bridge.runHarness(id, template, fullPrompt, project.path);
@@ -525,8 +793,8 @@ export default function Chat() {
           // Jawaban parsial dipertahankan; error jadi pesan sistem terpisah.
           patchSession((sess) => {
             const reply = sess.messages.find((m) => m.id === replyId);
-            if (reply && !reply.content.trim()) reply.content = '(tidak ada jawaban)';
-            sess.messages.push({ id: uid(), role: 'system', content: `Error streaming: ${message}`, ts: now() });
+            if (reply && !reply.content.trim()) reply.content = t(lang, 'chat.noAnswer');
+            sess.messages.push({ id: uid(), role: 'system', content: t(lang, 'chat.streamError', { message }), ts: now() });
           });
         };
         const off = bridge.onEvent(`chat:${id}`, (data) => {
@@ -534,33 +802,32 @@ export default function Chat() {
           if (stoppedIds.current.has(id)) { off(); return; }
           if (stopRef.current?.id !== id) { off(); return; }
           if (ev.type === 'chunk' && ev.data) patchMsg(replyId, (m) => { m.content += ev.data; });
-          if (ev.type === 'error') reportStreamError(ev.data ?? 'stream gagal');
+          if (ev.type === 'error') reportStreamError(ev.data ?? t(lang, 'chat.failed', { message: 'stream' }));
           if (ev.type === 'done' && ev.note) patchSession((sess) => { sess.messages.push({ id: uid(), role: 'system', content: ev.note as string, ts: now() }); });
           if (ev.type === 'done' || ev.type === 'error') { off(); }
         });
         const history = session.messages.slice(-20).map((m) => ({ role: m.role, content: m.content }));
         try {
           const final = await bridge.chatComplete({
-            id, baseURL: state.settings.baseURL,
-            // Model aktif tunggal: sama dengan badge header & composer.
-            model,
-            effort,
+            id,
+            // Provider aktif: baseURL+model+effort+providerId yang dipilih.
+            baseURL, model, effort, providerId,
             images: images.map((x) => x.dataUri),
             messages: [{ role: 'system', content: systemCtx }, ...history,
-              { role: 'user', content: attachments.length ? `${attachmentCtx}\n\n${promptText}` : promptText }],
+              { role: 'user', content: attachmentCtx ? `${attachmentCtx}\n\n${promptText}` : promptText }],
           });
           if (!stoppedIds.current.has(id) && stopRef.current?.id === id) {
             patchMsg(replyId, (m) => { if (!m.content.trim() || m.content === '…') m.content = final; });
           }
         } catch (e) {
           if (!stoppedIds.current.has(id)) reportStreamError((e as Error).message);
-          else patchMsg(replyId, (m) => { if (!m.content.trim() || m.content === '…') m.content = '(dihentikan sebelum ada jawaban)'; });
+          else patchMsg(replyId, (m) => { if (!m.content.trim() || m.content === '…') m.content = t(lang, 'chat.stoppedNoAnswer'); });
         } finally { off(); }
       } else {
         await new Promise((r) => setTimeout(r, 350));
-        const answer = (brainstorm ? '**Brainstorm** — rencana awal:\n\n' : '') +
+        const answer = (brainstorm ? t(lang, 'chat.brainstormPrefix') : '') +
           localReply(promptText, { projectName: project.name, memories: used, attachments }) +
-          (images.length ? `\n\n_Catatan: ${images.length} gambar terlampir tidak bisa dilihat mode lokal; isi API key di Settings agar gambar dikirim ke model._` : '');
+          (images.length ? t(lang, 'chat.localImageNote', { count: images.length }) : '');
         patchMsg(replyId, (m) => { m.content = answer; });
       }
     } catch (e) {
@@ -568,9 +835,9 @@ export default function Chat() {
       patchSession((sess) => {
         const reply = sess.messages.find((m) => m.id === replyId);
         if (reply && reply.content.trim() && reply.content !== '…') {
-          sess.messages.push({ id: uid(), role: 'system', content: `Error: ${(e as Error).message}`, ts: now() });
+          sess.messages.push({ id: uid(), role: 'system', content: t(lang, 'chat.error', { message: (e as Error).message }), ts: now() });
         } else if (reply) {
-          reply.content = `Gagal: ${(e as Error).message}`;
+          reply.content = t(lang, 'chat.failed', { message: (e as Error).message });
         }
       });
     } finally {
@@ -578,9 +845,29 @@ export default function Chat() {
     }
   };
 
+  /* ---------- Artefak ---------- */
+  const openArtifact = (codeLang: string, code: string) => {
+    const existing = sessionArtifacts.find((a) => a.content === code && a.lang === codeLang);
+    if (existing) { setArtifactId(existing.id); setArtifactListOpen(true); return; }
+    const artifact: Artifact = {
+      id: uid(), title: artifactTitle(codeLang, code, lang), lang: codeLang || 'txt',
+      content: code, sessionId: session.id, updatedAt: now(),
+    };
+    update((d) => {
+      const pp = d.perProject[project.id];
+      pp.artifacts = [...(pp.artifacts ?? []), artifact];
+    });
+    setArtifactId(artifact.id);
+    setArtifactListOpen(true);
+  };
+  const changeArtifact = (id: string, patch: Partial<Pick<Artifact, 'title' | 'content'>>) => update((d) => {
+    const pp = d.perProject[project.id];
+    pp.artifacts = (pp.artifacts ?? []).map((a) => (a.id === id ? { ...a, ...patch, updatedAt: now() } : a));
+  });
+
   const createTasks = () => {
     const last = [...session.messages].reverse().find((m) => m.role === 'assistant' && m.content.trim() && m.content !== '…');
-    if (!last) { notify('Belum ada jawaban asisten untuk dipecah jadi task.'); return; }
+    if (!last) { notify(t(lang, 'draft.noAnswer')); return; }
     setDrafts(splitDraftTasks(last.content).map((d) => ({ title: d.title, checked: true })));
   };
   const confirmDrafts = () => {
@@ -588,19 +875,19 @@ export default function Chat() {
     const picked = drafts.filter((d) => d.checked && d.title.trim());
     update((d) => {
       const pp = d.perProject[project.id];
-      for (const p of picked) pp.tasks.push(newTask(pp.tasks, { title: p.title.trim(), status: 'backlog', model: d.settings.model }));
+      for (const p of picked) pp.tasks.push(newTask(pp.tasks, { title: p.title.trim(), status: 'backlog', model }));
     });
-    addActivity(`${picked.length} draft task dari Chat masuk Backlog.`);
+    addActivity(t(lang, 'draft.activity', { count: picked.length }));
     setDrafts(null);
-    notify(`${picked.length} task masuk Backlog.`);
+    notify(t(lang, 'draft.added', { count: picked.length }));
     navigate('board');
   };
 
   const compactSummary = (messages: Message[]): string => messages
-    .map((m) => `- ${m.role === 'user' ? 'Pengguna' : m.role === 'assistant' ? 'Asisten' : 'Sistem'}: ${m.content.replace(/\s+/g, ' ').slice(0, 140)}`)
+    .map((m) => `- ${m.role === 'user' ? t(lang, 'compact.roleUser') : m.role === 'assistant' ? t(lang, 'compact.roleAssistant') : t(lang, 'compact.roleSystem')}: ${m.content.replace(/\s+/g, ' ').slice(0, 140)}`)
     .join('\n');
   const compact = () => {
-    if (session.messages.length < 4) { notify('Sesi masih pendek, belum perlu di-compact.'); return; }
+    if (session.messages.length < 4) { notify(t(lang, 'compact.tooShort')); return; }
     const old = session.messages.slice(0, -2);
     setCompactPreview({ sessionId: session.id, oldCount: old.length, summary: compactSummary(old) });
   };
@@ -610,13 +897,13 @@ export default function Chat() {
     patchSession((sess) => {
       const old = sess.messages.slice(0, -2);
       sess.messages = [
-        { id: uid(), role: 'system', content: `Ringkasan ${old.length} pesan lama (compact lokal):\n${compactSummary(old)}`, ts: now() },
+        { id: uid(), role: 'system', content: `${t(lang, 'compact.summaryTitle', { count: old.length })}\n${compactSummary(old)}`, ts: now() },
         ...sess.messages.slice(-2),
       ];
     });
     setCompactUndo({ sessionId: session.id, messages: backup });
     setCompactPreview(null);
-    notify('Sesi di-compact. Tombol Urungkan compact tersedia bila ingin kembali.');
+    notify(t(lang, 'compact.done'));
   };
   const undoCompact = () => {
     if (!compactUndo) return;
@@ -625,27 +912,42 @@ export default function Chat() {
       if (sess) sess.messages = structuredClone(compactUndo.messages) as Message[];
     });
     setCompactUndo(null);
-    notify('Compact diurungkan; pesan asli dipulihkan.');
+    notify(t(lang, 'compact.undone'));
   };
 
   const filteredSessions = per.sessions.filter((s) => s.title.toLowerCase().includes(sessionQuery.toLowerCase())
     || s.messages.some((m) => m.content.toLowerCase().includes(sessionQuery.toLowerCase())));
   const vibeWarn = state.settings.extensionsEnabled.vibe && state.settings.vibeLevel !== 'Nudge';
+  const attachmentCount = chips.length + imageChips.length + fileChips.length;
   const canSend = !busy && (imageMode
     ? !!input.trim()
-    : !!input.trim() || chips.length > 0 || imageChips.length > 0);
+    : !!input.trim() || attachmentCount > 0);
+  const cli = cliStatus[harness];
+  const pickerQ = pickerQuery.trim().toLowerCase();
+  const pickerGroups = providers.map((p) => {
+    const models = [...new Set([...(p.models ?? []), ...(p.model?.trim() ? [p.model.trim()] : [])])];
+    const visible = pickerQ
+      ? models.filter((m) => m.toLowerCase().includes(pickerQ) || p.name.toLowerCase().includes(pickerQ))
+      : models;
+    return { provider: p, models: visible };
+  }).filter((g) => g.models.length);
+  const recentVisible = recentModels
+    .map((r) => ({ ...r, provider: providers.find((p) => p.id === r.providerId) }))
+    .filter((r) => r.provider && (!pickerQ
+      || r.model.toLowerCase().includes(pickerQ)
+      || (r.provider?.name.toLowerCase().includes(pickerQ) ?? false)));
 
   return (
     <div className="chat-layout">
       <aside className="chat-sessions">
-        <div className="row-between"><strong>Sesi</strong>
-          <button className="btn btn-small" onClick={newSession}><Plus size={14} /> Baru</button></div>
+        <div className="row-between"><strong>{t(lang, 'chat.sessions')}</strong>
+          <button className="btn btn-small" onClick={newSession}><Plus size={14} /> {t(lang, 'chat.newSession')}</button></div>
         <div className="search-box"><Search size={14} />
-          <input aria-label="Cari sesi atau pesan" placeholder="Cari sesi / pesan…" value={sessionQuery} onChange={(e) => setSessionQuery(e.target.value)} /></div>
+          <input aria-label={t(lang, 'chat.searchSessions')} placeholder={t(lang, 'chat.searchSessionsPlaceholder')} value={sessionQuery} onChange={(e) => setSessionQuery(e.target.value)} /></div>
         <div className="session-list">
           {filteredSessions.map((s) => (
             <div key={s.id} className={`session-item${s.id === session.id ? ' active' : ''}`}
-              role="button" tabIndex={0} aria-label={`Buka sesi ${s.title}`}
+              role="button" tabIndex={0} aria-label={t(lang, 'chat.openSession', { title: s.title })}
               onKeyDown={(e) => {
                 if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                   e.preventDefault();
@@ -655,45 +957,55 @@ export default function Chat() {
               onClick={() => update((d) => { d.perProject[project.id].activeSessionId = s.id; })}>
               <span className="session-title">{s.title}</span>
               <span className="session-actions">
-                <button className="icon-btn" title="Rename" aria-label={`Rename sesi ${s.title}`} onClick={(e) => { e.stopPropagation(); renameSession(s); }}><Pencil size={13} /></button>
-                <button className="icon-btn" title="Hapus sesi" aria-label={`Hapus sesi ${s.title}`} onClick={(e) => { e.stopPropagation(); void deleteSession(s); }}><Trash2 size={13} /></button>
+                <button className="icon-btn" title={t(lang, 'chat.rename')} aria-label={t(lang, 'chat.renameSession', { title: s.title })} onClick={(e) => { e.stopPropagation(); renameSession(s); }}><Pencil size={13} /></button>
+                <button className="icon-btn" title={t(lang, 'common.delete')} aria-label={t(lang, 'chat.deleteSession', { title: s.title })} onClick={(e) => { e.stopPropagation(); void deleteSession(s); }}><Trash2 size={13} /></button>
               </span>
             </div>
           ))}
-          {!filteredSessions.length && <p className="hint">Tidak ada sesi cocok.</p>}
+          {!filteredSessions.length && <p className="hint">{t(lang, 'chat.noSessionsMatch')}</p>}
         </div>
         <div className="chat-meta">
-          <p><Brain size={13} /> House rules aktif: <strong>{rules.length}</strong></p>
-          <p>Usage sesi (perkiraan): <strong>±{usage} token</strong></p>
-          <button className="btn btn-small" onClick={compact}><Minimize2 size={13} /> Compact session</button>
+          <p><Brain size={13} /> {t(lang, 'chat.houseRules')} <strong>{rules.length}</strong></p>
+          <p>{t(lang, 'chat.sessionUsage')} <strong>{t(lang, 'chat.tokens', { count: usage })}</strong></p>
+          <button className="btn btn-small" onClick={compact}><Minimize2 size={13} /> {t(lang, 'chat.compact')}</button>
           {compactUndo && compactUndo.sessionId === session.id && (
-            <button className="btn btn-small" onClick={undoCompact}><Undo2 size={13} /> Urungkan compact</button>
+            <button className="btn btn-small" onClick={undoCompact}><Undo2 size={13} /> {t(lang, 'chat.undoCompact')}</button>
           )}
+          <button className="btn btn-small btn-danger" onClick={() => void clearHistory()}>
+            <Trash2 size={13} /> {t(lang, 'chat.clearHistory')}</button>
         </div>
       </aside>
 
       <section className="chat-main">
         <div className="chat-toolbar">
-          {/* Harness tanpa pemilih duplikat: nilai dari Settings, klik untuk mengubah. */}
-          <button className="btn btn-small" title="Harness diatur di Settings"
+          {/* Badge harness+provider+model aktif, konsisten dengan composer
+              dan pengiriman. Harness diubah di Pengaturan (klik badge). */}
+          <button className="btn btn-small harness-badge" title={t(lang, 'chat.harnessInSettings')}
             onClick={() => navigate('settings')}>
-            Harness: {harnessLabel(harness)}
+            {harnessLabel(harness)} · {providerName} · {model || t(lang, 'common.emptyModel')}
           </button>
-          {harness !== 'builtin' && <span className="hint">{cliStatus[harness] ?? 'status CLI belum dicek…'}</span>}
-          {harness === 'builtin' && (hasKey
-            ? <Badge tone="ok">API key tersimpan · model aktif: {model || '(kosong)'}</Badge>
-            : <Badge tone="warn">Mode lokal (belum ada API key) · model aktif: {model || '(kosong)'}</Badge>)}
+          {harness !== 'builtin' && (
+            <span className="hint">{cli === undefined ? t(lang, 'chat.cliChecking')
+              : cli === 'error' ? t(lang, 'chat.cliDetectFailed')
+                : cli.found ? t(lang, 'chat.cliInstalled', { path: cli.path }) : t(lang, 'chat.cliMissing')}</span>
+          )}
+          {harness === 'builtin' && !hasKey && <Badge tone="warn">{t(lang, 'common.localMode')}</Badge>}
           <span className="spacer" />
+          <button className={`btn btn-small${artifactListOpen ? ' btn-accent' : ''}`}
+            aria-pressed={artifactListOpen}
+            onClick={() => setArtifactListOpen(!artifactListOpen)}>
+            <PanelRight size={14} /> {t(lang, 'chat.artifactsCount', { count: sessionArtifacts.length })}
+          </button>
           <button className={`btn btn-small${brainstorm ? ' btn-accent' : ''}`} onClick={() => setBrainstorm(!brainstorm)}>
-            <Lightbulb size={14} /> Brainstorm {brainstorm ? 'on' : 'off'}</button>
-          <button className="btn btn-small" onClick={createTasks}><ListPlus size={14} /> Create Task</button>
+            <Lightbulb size={14} /> {brainstorm ? t(lang, 'chat.brainstormOn') : t(lang, 'chat.brainstormOff')}</button>
+          <button className="btn btn-small" onClick={createTasks}><ListPlus size={14} /> {t(lang, 'chat.createTask')}</button>
         </div>
-        {vibeWarn && <div className="banner banner-warn"><ShieldCheck size={14} /> Vibe Guard level {state.settings.vibeLevel}: periksa secret/TODO sebelum menjalankan perintah dari chat.</div>}
+        {vibeWarn && <div className="banner banner-warn"><ShieldCheck size={14} /> {t(lang, 'chat.vibeWarn', { level: state.settings.vibeLevel })}</div>}
 
         <div className="thread" ref={threadRef}>
           {!session.messages.length && (
-            <Empty title="Mulai percakapan">
-              <p className="hint">Tulis pesan di kotak besar di bawah, mention file proyek dengan <code>@nama-file</code>, lampirkan file/gambar lewat tombol +, atau aktifkan Brainstorm untuk merencanakan lalu pecah jadi task.</p>
+            <Empty title={t(lang, 'chat.emptyTitle')}>
+              <p className="hint">{t(lang, 'chat.emptyBodyA')}<code>@{lang === 'en' ? 'file' : 'berkas'}</code>{t(lang, 'chat.emptyBodyB')}</p>
             </Empty>
           )}
           {session.messages.map((m, i) => {
@@ -701,16 +1013,17 @@ export default function Chat() {
               && (!m.content.trim() || m.content.trim() === '…');
             return (
             <div key={m.id} className={`msg msg-${m.role}`}>
-              <div className="msg-head">{m.role === 'user' ? 'Anda' : m.role === 'assistant' ? 'Agent' : 'Sistem'}
-                <span className="hint"> · {new Date(m.ts).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} · ±{estimateTokens(m.content)} token</span></div>
+              <div className="msg-head">{m.role === 'user' ? t(lang, 'chat.you') : m.role === 'assistant' ? t(lang, 'chat.agent') : t(lang, 'chat.system')}
+                <span className="hint"> · {new Date(m.ts).toLocaleTimeString(lang === 'en' ? 'en-GB' : 'id-ID', { hour: '2-digit', minute: '2-digit' })} · {t(lang, 'chat.tokens', { count: estimateTokens(m.content) })}</span></div>
               {m.attachments?.length ? <div className="chip-row">{m.attachments.map((a) => <span key={a.rel} className="chip"><Paperclip size={12} /> {a.rel}</span>)}</div> : null}
               {thinking ? (
-                <div className="msg-skeleton" role="status" aria-label="Agent sedang berpikir">
+                <div className="msg-skeleton" role="status" aria-label={t(lang, 'chat.thinking')}>
                   <span className="skeleton-line w-90" /><span className="skeleton-line w-70" /><span className="skeleton-line w-45" />
                   <span className="typing-dots"><i /><i /><i /></span>
                 </div>
               ) : (
-                <MessageBody content={m.content} projectPath={project.path} notify={notify} />
+                <MessageBody content={m.content} projectPath={project.path} notify={notify} lang={lang}
+                  onOpenArtifact={m.role === 'assistant' ? openArtifact : undefined} />
               )}
               {m.images?.length ? (
                 <div className="msg-images">
@@ -720,19 +1033,19 @@ export default function Chat() {
                     const external = /^https?:\/\//i.test(src);
                     return (
                     <span key={j} className="msg-image-wrap">
-                      <img className="msg-img" src={src} alt={`Gambar ${j + 1}`} loading="lazy" referrerPolicy="no-referrer" />
+                      <img className="msg-img" src={src} alt={t(lang, 'chat.imageAlt', { n: j + 1 })} loading="lazy" referrerPolicy="no-referrer" />
                       <a className="btn btn-small" href={src}
                         {...(external
                           ? { target: '_blank', rel: 'noreferrer noopener' }
                           : { download: `lexosflow-gambar-${j + 1}.${ext}` })}>
-                        <Download size={13} /> {external ? 'Buka gambar' : 'Unduh gambar'}
+                        <Download size={13} /> {external ? t(lang, 'chat.openImage') : t(lang, 'chat.downloadImage')}
                       </a>
                     </span>
                     );
                   })}
                 </div>
               ) : null}
-              {m.memoriesUsed?.length ? <p className="hint"><Brain size={12} /> Memory dipakai: {m.memoriesUsed.join(' · ')}</p> : null}
+              {m.memoriesUsed?.length ? <p className="hint"><Brain size={12} /> {t(lang, 'chat.memoryUsed')} {m.memoriesUsed.join(' · ')}</p> : null}
             </div>
             );
           })}
@@ -745,20 +1058,28 @@ export default function Chat() {
             </div>
           )}
           <div className="composer-box">
-            {(chips.length > 0 || imageChips.length > 0) && (
+            {attachmentCount > 0 && (
               <div className="chip-row composer-chips">
                 {chips.map((c) => (
                   <span key={c.rel} className="chip"><Paperclip size={12} /> {c.rel}
-                    <span className="hint">({Math.max(1, Math.round(c.content.length / 1024))}KB)</span>
-                    <button className="icon-btn chip-x" aria-label={`Lepas ${c.rel}`}
+                    <span className="hint">({fmtSize(c.content.length)})</span>
+                    <button className="icon-btn chip-x" aria-label={t(lang, 'composer.removeAttachment', { name: c.rel })}
                       onClick={() => setChips(chips.filter((x) => x.rel !== c.rel))}><X size={12} /></button>
+                  </span>
+                ))}
+                {fileChips.map((c) => (
+                  <span key={c.id} className="chip chip-unreadable" title={c.note || undefined}>
+                    <FileWarning size={12} /> {c.name}
+                    <span className="hint">({fmtSize(c.size)}) · {t(lang, 'composer.unreadable')}</span>
+                    <button className="icon-btn chip-x" aria-label={t(lang, 'composer.removeAttachment', { name: c.name })}
+                      onClick={() => setFileChips(fileChips.filter((x) => x.id !== c.id))}><X size={12} /></button>
                   </span>
                 ))}
                 {imageChips.map((c) => (
                   <span key={c.id} className="chip chip-image">
                     <img src={c.dataUri} alt="" className="chip-thumb" /> {c.name}
-                    <span className="hint">({(c.size / 1024).toFixed(0)}KB)</span>
-                    <button className="icon-btn chip-x" aria-label={`Lepas ${c.name}`}
+                    <span className="hint">({fmtSize(c.size)})</span>
+                    <button className="icon-btn chip-x" aria-label={t(lang, 'composer.removeAttachment', { name: c.name })}
                       onClick={() => setImageChips(imageChips.filter((x) => x.id !== c.id))}><X size={12} /></button>
                   </span>
                 ))}
@@ -768,23 +1089,20 @@ export default function Chat() {
               <div className="image-mode-banner" role="status">
                 <WandSparkles size={15} />
                 <span>
-                  <strong>Mode Buat gambar</strong> — prompt dari kotak pesan dikirim ke model aktif
-                  {' '}<strong>{model || '(kosong)'}</strong>. Model/provider harus mendukung pembuatan
-                  gambar. Lampiran tidak ikut terkirim dalam mode ini.
+                  <strong>{t(lang, 'image.modeTitle')}</strong>{t(lang, 'image.modeBodyA')}
+                  <strong>{model || t(lang, 'common.emptyModel')}</strong>{t(lang, 'image.modeBodyB')}
                 </span>
-                <button className="btn btn-small" onClick={() => setImageMode(false)}>Matikan</button>
+                <button className="btn btn-small" onClick={() => setImageMode(false)}>{t(lang, 'image.turnOff')}</button>
               </div>
             )}
-            <textarea className="composer-input" rows={4} value={input} aria-label="Tulis pesan chat"
-              placeholder={imageMode
-                ? 'Jelaskan gambar yang ingin dibuat… (Enter buat gambar, Shift+Enter baris baru)'
-                : 'Tulis pesan… (@file untuk konteks proyek, Enter kirim, Shift+Enter baris baru)'}
+            <textarea className="composer-input" rows={4} value={input} aria-label={t(lang, 'composer.inputLabel')}
+              placeholder={imageMode ? t(lang, 'composer.placeholderImage') : t(lang, 'composer.placeholder')}
               onChange={(e) => void onInputChange(e.target.value)}
               onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send(); } }} />
             <div className="composer-bar">
               <div className="plus-wrap">
-                <button className="icon-btn composer-plus" aria-label="Lampiran dan buat gambar"
-                  aria-expanded={plusOpen} title="Upload file, upload gambar, buat gambar"
+                <button className="icon-btn composer-plus" aria-label={t(lang, 'composer.attachmentsAndImage')}
+                  aria-expanded={plusOpen} title={t(lang, 'composer.attachmentsTitle')}
                   onClick={() => setPlusOpen(!plusOpen)}>
                   <Plus size={19} />
                 </button>
@@ -794,98 +1112,167 @@ export default function Chat() {
                     <div className="plus-menu" role="menu">
                       <button role="menuitem" onClick={() => { setPlusOpen(false); fileInputRef.current?.click(); }}>
                         <FileUp size={16} />
-                        <span>Upload file<small>File teks jadi konteks pesan · maks 200KB/file, maks {TEXT_FILE_MAX_COUNT} file</small></span>
-                      </button>
-                      <button role="menuitem" onClick={() => { setPlusOpen(false); imageInputRef.current?.click(); }}>
-                        <ImagePlus size={16} />
-                        <span>Upload gambar<small>PNG/JPEG/GIF/WebP · maks {IMAGE_MAX_COUNT} gambar, tiap maks 5MB</small></span>
+                        <span>{t(lang, 'composer.uploadFile')}<small>{t(lang, 'composer.uploadFileHint')}</small></span>
                       </button>
                       <button role="menuitem" onClick={() => { setPlusOpen(false); setImageMode(true); setComposerMsg(''); }}>
                         <WandSparkles size={16} />
-                        <span>Buat gambar<small>Prompt dari kotak pesan · memakai model aktif, perlu model pendukung pembuatan gambar</small></span>
+                        <span>{t(lang, 'composer.createImage')}<small>{t(lang, 'composer.createImageHint')}</small></span>
                       </button>
                     </div>
                   </>
                 )}
               </div>
-              <div className="model-picker">
-                <input aria-label="Model aktif (sama dengan badge header dan yang dipakai mengirim)"
-                  title="Model aktif — sama persis dengan badge header; mengubahnya di sini memperbarui badge, dan sebaliknya dari Settings"
-                  placeholder="Nama model" list="lexosflow-model-list"
-                  value={state.settings.model}
-                  onChange={(e) => setModel(e.target.value)}
-                  onBlur={() => setModel(model)} />
-                <datalist id="lexosflow-model-list">
-                  {models.map((m) => <option key={m} value={m} />)}
-                </datalist>
-                <button className="icon-btn" aria-label="Muat ulang daftar model dari provider"
-                  title="Refresh daftar model dari provider tersimpan"
-                  disabled={modelLoading}
-                  onClick={() => { modelsLoadedForRef.current = state.settings.baseURL; void refreshModels(); }}>
-                  <RefreshCw size={15} className={modelLoading ? 'spin' : ''} />
+
+              {/* Pemilih provider/model/level ala OpenCode */}
+              <div className="picker-wrap">
+                <button className="picker-btn" aria-expanded={pickerOpen}
+                  aria-label={t(lang, 'picker.label')} title={t(lang, 'picker.label')}
+                  onClick={() => setPickerOpen(!pickerOpen)}>
+                  <span className="provider-avatar" aria-hidden="true">{providerInitial(providerName)}</span>
+                  <span className="picker-btn-text">
+                    <strong>{providerName}</strong>
+                    <small>{model || t(lang, 'common.emptyModel')} · {effortLabel(lang, effort)}</small>
+                  </span>
+                  <ChevronDown size={15} />
                 </button>
-              </div>
-              <div className="effort-picker" role="group" aria-label="Level usaha (effort)">
-                {EFFORTS.map((e) => (
-                  <button key={e.id} aria-pressed={effort === e.id}
-                    className={effort === e.id ? 'active' : ''}
-                    title={`Effort ${e.label} (tersimpan)`}
-                    onClick={() => setEffort(e.id)}>
-                    {e.label}
-                  </button>
-                ))}
+                {pickerOpen && (
+                  <>
+                    <div className="menu-backdrop" onClick={() => setPickerOpen(false)} />
+                    <div className="picker-panel" role="dialog" aria-label={t(lang, 'picker.label')}>
+                      <div className="search-box picker-search"><Search size={14} />
+                        <input autoFocus aria-label={t(lang, 'picker.searchLabel')}
+                          placeholder={t(lang, 'picker.searchPlaceholder')}
+                          value={pickerQuery} onChange={(e) => setPickerQuery(e.target.value)} />
+                      </div>
+                      <div className="picker-scroll">
+                        {recentVisible.length > 0 && (
+                          <>
+                            <p className="nav-section picker-section">{t(lang, 'picker.recent')}</p>
+                            {recentVisible.map((r) => (
+                              <button key={`${r.providerId}:${r.model}`} className="picker-item"
+                                onClick={() => selectModel(r.providerId, r.model,
+                                  EFFORTS.includes(r.effort as Effort) ? (r.effort as Effort) : undefined)}>
+                                <span className="provider-avatar" aria-hidden="true">{providerInitial(r.provider?.name ?? '?')}</span>
+                                <span className="picker-item-text">
+                                  <strong>{r.model}</strong>
+                                  <small>{r.provider?.name} · {effortLabel(lang, EFFORTS.includes(r.effort as Effort) ? (r.effort as Effort) : effort)}</small>
+                                </span>
+                                {r.providerId === providerId && r.model === model && <Check size={15} />}
+                              </button>
+                            ))}
+                          </>
+                        )}
+                        {pickerGroups.map(({ provider: p, models }) => (
+                          <div key={p.id}>
+                            <p className="nav-section picker-section">
+                              <span className="provider-avatar provider-avatar-small" aria-hidden="true">{providerInitial(p.name)}</span>
+                              {p.name}
+                            </p>
+                            {models.map((m) => (
+                              <button key={`${p.id}:${m}`} className="picker-item"
+                                aria-pressed={p.id === providerId && m === model}
+                                onClick={() => selectModel(p.id, m)}>
+                                <span className="picker-item-text"><strong>{m}</strong></span>
+                                {p.id === providerId && m === model && <Check size={15} />}
+                              </button>
+                            ))}
+                          </div>
+                        ))}
+                        {!providers.length && <p className="hint picker-empty">{t(lang, 'picker.noProviders')}</p>}
+                        {providers.length > 0 && !pickerGroups.length && !recentVisible.length
+                          && <p className="hint picker-empty">{t(lang, 'picker.noMatch')}</p>}
+                      </div>
+                      <div className="picker-foot">
+                        <div className="row picker-refresh-row">
+                          <span className="hint grow">{t(lang, 'picker.activeProvider', { provider: providerName })}</span>
+                          <button className="btn btn-small" disabled={modelLoading || !profile}
+                            aria-label={t(lang, 'picker.refresh', { provider: providerName })}
+                            title={t(lang, 'picker.refresh', { provider: providerName })}
+                            onClick={() => void refreshModels()}>
+                            <RefreshCw size={13} className={modelLoading ? 'spin' : ''} />
+                            {modelLoading ? t(lang, 'picker.refreshing') : t(lang, 'picker.refresh', { provider: providerName })}
+                          </button>
+                        </div>
+                        <div className="row picker-custom-row">
+                          <input aria-label={t(lang, 'picker.customModel')}
+                            placeholder={t(lang, 'picker.customPlaceholder')}
+                            value={customModel} onChange={(e) => setCustomModel(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter' && profile && customModel.trim()) selectModel(profile.id, customModel);
+                            }} />
+                          <button className="btn btn-small" disabled={!profile || !customModel.trim()}
+                            onClick={() => profile && selectModel(profile.id, customModel)}>
+                            {t(lang, 'picker.useCustom')}
+                          </button>
+                        </div>
+                        <div className="row picker-level-row">
+                          <span className="hint">{t(lang, 'picker.level')}</span>
+                          <div className="effort-picker" role="group" aria-label={t(lang, 'picker.level')}>
+                            {EFFORTS.map((e) => (
+                              <button key={e} aria-pressed={effort === e}
+                                className={effort === e ? 'active' : ''}
+                                onClick={() => setEffort(e)}>
+                                {effortLabel(lang, e)}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        {modelMsg && <p className="hint picker-msg" role="status">{modelMsg}</p>}
+                      </div>
+                    </div>
+                  </>
+                )}
               </div>
               <span className="spacer" />
               {busy
-                ? <button className="send-round send-stop" aria-label="Stop" title="Stop" onClick={() => void stop()}><Square size={16} /></button>
-                : <button className="send-round" aria-label={imageMode ? 'Buat gambar' : 'Kirim pesan'}
-                    title={imageMode ? 'Buat gambar (Enter)' : 'Kirim (Enter)'}
+                ? <button className="send-round send-stop" aria-label={t(lang, 'composer.stop')} title={t(lang, 'composer.stop')} onClick={() => void stop()}><Square size={16} /></button>
+                : <button className="send-round" aria-label={imageMode ? t(lang, 'composer.createImage') : t(lang, 'composer.send')}
+                    title={imageMode ? t(lang, 'composer.createImageTitle') : t(lang, 'composer.sendTitle')}
                     onClick={() => void send()} disabled={!canSend}><ArrowUp size={18} /></button>}
             </div>
           </div>
           <p className="composer-hint" role="status">
-            Lampiran: file teks maks 200KB/file (maks {TEXT_FILE_MAX_COUNT}) · gambar maks {IMAGE_MAX_COUNT}, tiap maks 5MB ·
-            Enter kirim, Shift+Enter baris baru.
-            {modelMsg ? ` ${modelMsg}` : ''}
+            {t(lang, 'composer.hint')}
+            {modelMsg && !pickerOpen ? ` ${modelMsg}` : ''}
             {composerMsg ? ` ${composerMsg}` : ''}
           </p>
-          <input ref={fileInputRef} type="file" hidden multiple
-            accept=".txt,.md,.markdown,.json,.csv,.ts,.tsx,.js,.jsx,.py,.go,.rs,.java,.c,.h,.cpp,.cs,.css,.html,.xml,.yml,.yaml,.toml,.ini,.log,.sh,text/*"
-            aria-label="Upload file teks"
-            onChange={(e) => { void onUploadTextFiles(e.target.files); e.target.value = ''; }} />
-          <input ref={imageInputRef} type="file" hidden multiple
-            accept="image/png,image/jpeg,image/gif,image/webp"
-            aria-label="Upload gambar"
-            onChange={(e) => { void onUploadImages(e.target.files); e.target.value = ''; }} />
+          <input ref={fileInputRef} type="file" hidden multiple accept="*"
+            aria-label={t(lang, 'composer.uploadFile')}
+            onChange={(e) => { void onUploadFiles(e.target.files); e.target.value = ''; }} />
         </div>
       </section>
 
+      {artifactListOpen && (
+        <ArtifactPanel lang={lang} artifacts={sessionArtifacts} artifact={selectedArtifact}
+          projectPath={project.path} approve={approve} notify={notify}
+          onSelect={setArtifactId}
+          onClose={() => { setArtifactListOpen(false); setArtifactId(null); }}
+          onChange={changeArtifact} />
+      )}
+
       {compactPreview && (
-        <Modal title="Preview compact session" onClose={() => setCompactPreview(null)} wide>
-          <p>
-            {compactPreview.oldCount} pesan lama akan diganti satu pesan ringkasan berikut;
-            2 pesan terakhir dipertahankan apa adanya. Salinan pesan asli disimpan untuk Urungkan.
-          </p>
+        <Modal title={t(lang, 'compact.title')} onClose={() => setCompactPreview(null)} wide>
+          <p>{t(lang, 'compact.body', { count: compactPreview.oldCount })}</p>
           <pre className="log-box approval-scroll">{compactPreview.summary}</pre>
           <div className="row-end">
-            <button className="btn" onClick={() => setCompactPreview(null)}>Batal</button>
-            <button className="btn btn-accent" onClick={confirmCompact}>Compact sekarang</button>
+            <button className="btn" onClick={() => setCompactPreview(null)}>{t(lang, 'common.cancel')}</button>
+            <button className="btn btn-accent" onClick={confirmCompact}>{t(lang, 'compact.confirm')}</button>
           </div>
         </Modal>
       )}
 
       {drafts && (
-        <Modal title="Review draft task" onClose={() => setDrafts(null)} wide>
-          <p className="hint">Centang dan edit draft sebelum masuk Backlog. Tidak ada yang masuk tanpa persetujuan Anda di layar ini.</p>
+        <Modal title={t(lang, 'draft.title')} onClose={() => setDrafts(null)} wide>
+          <p className="hint">{t(lang, 'draft.hint')}</p>
           {drafts.map((d, i) => (
             <div key={i} className="row">
-              <input type="checkbox" aria-label={`Sertakan draft: ${d.title}`} checked={d.checked} onChange={(e) => setDrafts(drafts.map((x, j) => j === i ? { ...x, checked: e.target.checked } : x))} />
-              <input className="grow" aria-label="Judul draft task" value={d.title} onChange={(e) => setDrafts(drafts.map((x, j) => j === i ? { ...x, title: e.target.value } : x))} />
+              <input type="checkbox" aria-label={t(lang, 'draft.include', { title: d.title })} checked={d.checked} onChange={(e) => setDrafts(drafts.map((x, j) => j === i ? { ...x, checked: e.target.checked } : x))} />
+              <input className="grow" aria-label={t(lang, 'draft.titleLabel')} value={d.title} onChange={(e) => setDrafts(drafts.map((x, j) => j === i ? { ...x, title: e.target.value } : x))} />
             </div>
           ))}
           <div className="row-end">
-            <button className="btn" onClick={() => setDrafts(null)}>Batal</button>
-            <button className="btn btn-accent" onClick={confirmDrafts}>Masukkan ke Backlog</button>
+            <button className="btn" onClick={() => setDrafts(null)}>{t(lang, 'common.cancel')}</button>
+            <button className="btn btn-accent" onClick={confirmDrafts}>{t(lang, 'draft.confirm')}</button>
           </div>
         </Modal>
       )}

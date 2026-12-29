@@ -45,9 +45,13 @@ type Message struct {
 
 // Request adalah permintaan ChatComplete dari frontend.
 type Request struct {
-	ID          string    `json:"id"`
-	BaseURL     string    `json:"baseURL"`
-	Model       string    `json:"model"`
+	ID      string `json:"id"`
+	BaseURL string `json:"baseURL"`
+	Model   string `json:"model"`
+	// ProviderID opsional (v2.3.0): id profil provider; backend (app.go)
+	// memakainya memilih API key secret "provider:<id>" dengan fallback
+	// legacy "provider". Paket ini sendiri tidak membaca secret store.
+	ProviderID  string    `json:"providerId,omitempty"`
 	Messages    []Message `json:"messages"`
 	Temperature *float64  `json:"temperature,omitempty"`
 	// Effort opsional (v2.2.0): "low", "medium", atau "high"; dikirim
@@ -64,6 +68,8 @@ type ImageRequest struct {
 	BaseURL string `json:"baseURL"`
 	Model   string `json:"model"`
 	Prompt  string `json:"prompt"`
+	// ProviderID opsional (v2.3.0): sama seperti Request.ProviderID.
+	ProviderID string `json:"providerId,omitempty"`
 }
 
 // ImageResult adalah hasil GenerateImage: kontrak binding frontend

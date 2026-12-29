@@ -2,17 +2,27 @@ import { useRef, useState } from 'react';
 import { Plus, Play, Square, Download, Upload, ArrowUp, ArrowDown, AlertTriangle, ShieldCheck, RotateCcw, Check, Archive, Trash2, Pencil } from 'lucide-react';
 import { useApp } from '../ctx';
 import { bridge, type ProcEvent } from '../bridge';
-import { uid, now, newTask, normalizeTask, houseRules, keywords, fmtTime, type Task, type TaskStatus } from '../state';
+import { uid, now, newTask, normalizeTask, houseRules, keywords, type Task, type TaskStatus } from '../state';
 import { Modal, Field, Badge, Empty } from './ui';
 
-const COLUMNS: { id: TaskStatus; label: string }[] = [
-  { id: 'backlog', label: 'Backlog' }, { id: 'queue', label: 'Queue' },
-  { id: 'inprogress', label: 'In Progress' }, { id: 'waiting', label: 'Waiting Approval' },
-  { id: 'done', label: 'Done' }, { id: 'archived', label: 'Archived' },
+const COLUMNS: { id: TaskStatus }[] = [
+  { id: 'backlog' }, { id: 'queue' }, { id: 'inprogress' },
+  { id: 'waiting' }, { id: 'done' }, { id: 'archived' },
 ];
 
 export default function Board({ mode }: { mode: 'board' | 'list' }) {
   const { state, project, per, update, approve, notify, hasKey, addActivity, getLatestState } = useApp();
+  const lang = state.settings.language === 'en' ? 'en' : 'id';
+  /** Teks dwibahasa lokal komponen ini: tr(indonesia, english). */
+  const tr = (id: string, en: string) => (lang === 'en' ? en : id);
+  const colLabel = (id: TaskStatus) => ({
+    backlog: 'Backlog', queue: tr('Antrean', 'Queue'),
+    inprogress: tr('Sedang Dikerjakan', 'In Progress'),
+    waiting: tr('Menunggu Persetujuan', 'Waiting Approval'),
+    done: tr('Selesai', 'Done'), archived: tr('Diarsipkan', 'Archived'),
+  }[id]);
+  const fmtTime = (ts: number) => new Date(ts).toLocaleString(lang === 'en' ? 'en-US' : 'id-ID',
+    { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
   const [form, setForm] = useState<Task | null>(null);
   const [detail, setDetail] = useState<string | null>(null);
   const [queueStatus, setQueueStatus] = useState<'idle' | 'running' | 'stopping'>('idle');
@@ -28,7 +38,7 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
   const currentChat = useRef<boolean>(false);
   const importRef = useRef<HTMLInputElement>(null);
 
-  if (!project || !per) return <Empty title="Belum ada proyek aktif">Tambahkan proyek lewat pemilih proyek di bilah atas.</Empty>;
+  if (!project || !per) return <Empty title={tr('Belum ada proyek aktif', 'No active project yet')}>{tr('Tambahkan proyek lewat pemilih proyek di bilah atas.', 'Add a project via the project picker in the top bar.')}</Empty>;
   const tasks = per.tasks;
   const patchTask = (id: string, fn: (t: Task) => void) => update((d) => {
     const t = d.perProject[project.id].tasks.find((x) => x.id === id); if (t) fn(t);
@@ -39,7 +49,7 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
     const cur = tasks.find((x) => x.id === id);
     if (status === 'done' && cur?.status === 'waiting') {
       setDetail(id); setFeedbackDraft(cur.feedback);
-      notify('Task menunggu persetujuan: recheck acceptance criteria dulu, lalu Approve Done.');
+      notify(tr('Task menunggu persetujuan: recheck acceptance criteria dulu, lalu Setujui Selesai.', 'Task is waiting for approval: recheck the acceptance criteria first, then Approve Done.'));
       return;
     }
     patchTask(id, (t) => {
@@ -49,29 +59,30 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
   };
 
   const saveForm = () => {
-    if (!form || !form.title.trim()) { notify('Judul task wajib diisi.'); return; }
+    if (!form || !form.title.trim()) { notify(tr('Judul task wajib diisi.', 'Task title is required.')); return; }
     update((d) => {
       const pp = d.perProject[project.id];
       const i = pp.tasks.findIndex((t) => t.id === form.id);
       if (i >= 0) pp.tasks[i] = form; else pp.tasks.push(form);
     });
-    addActivity(`${form.ticket} ${tasks.some((t) => t.id === form.id) ? 'diperbarui' : 'dibuat'}: ${form.title}`);
+    addActivity(tr(`${form.ticket} ${tasks.some((t) => t.id === form.id) ? 'diperbarui' : 'dibuat'}: ${form.title}`, `${form.ticket} ${tasks.some((t) => t.id === form.id) ? 'updated' : 'created'}: ${form.title}`));
     setForm(null);
   };
 
   const runTask = async (task: Task): Promise<boolean> => {
-    patchTask(task.id, (t) => { t.status = 'inprogress'; t.logs = [...t.logs, `[${fmtTime(now())}] mulai dikerjakan`]; });
+    patchTask(task.id, (t) => { t.status = 'inprogress'; t.logs = [...t.logs, tr(`[${fmtTime(now())}] mulai dikerjakan`, `[${fmtTime(now())}] started`)]; });
     if (task.command.trim()) {
       if (state.settings.approvals) {
-        const ok = await approve('Jalankan perintah task?',
-          `${task.ticket} — ${task.title}\nFolder: ${project.path}\n\nPerintah persis:\n${task.command}`);
+        const ok = await approve(tr('Jalankan perintah task?', 'Run the task command?'),
+          tr(`${task.ticket} — ${task.title}\nFolder: ${project.path}\n\nPerintah persis:\n${task.command}`,
+             `${task.ticket} — ${task.title}\nFolder: ${project.path}\n\nExact command:\n${task.command}`));
         if (!ok) {
-          patchTask(task.id, (t) => { t.status = 'waiting'; t.summary = 'Perintah ditolak pengguna pada gerbang persetujuan; tidak ada yang dijalankan.'; t.logs.push('[approval] ditolak pengguna'); });
-          addActivity(`${task.ticket} ditolak pada persetujuan perintah.`);
+          patchTask(task.id, (t) => { t.status = 'waiting'; t.summary = tr('Perintah ditolak pengguna pada gerbang persetujuan; tidak ada yang dijalankan.', 'Command rejected by the user at the approval gate; nothing was run.'); t.logs.push(tr('[approval] ditolak pengguna', '[approval] rejected by user')); });
+          addActivity(tr(`${task.ticket} ditolak pada persetujuan perintah.`, `${task.ticket} rejected at command approval.`));
           return false;
         }
         if (stopRef.current) {
-          patchTask(task.id, (t) => { t.status = 'queue'; t.logs.push('[queue] dihentikan sebelum perintah dijalankan; task kembali ke Queue.'); });
+          patchTask(task.id, (t) => { t.status = 'queue'; t.logs.push(tr('[queue] dihentikan sebelum perintah dijalankan; task kembali ke Antrean.', '[queue] stopped before the command ran; task returned to Queue.')); });
           return false;
         }
       }
@@ -89,49 +100,51 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
       if (stopRef.current) {
         patchTask(task.id, (t) => {
           t.status = 'queue';
-          t.logs.push(`[queue] dihentikan pengguna (exit ${exit}); task kembali ke Queue.`);
+          t.logs.push(tr(`[queue] dihentikan pengguna (exit ${exit}); task kembali ke Antrean.`, `[queue] stopped by user (exit ${exit}); task returned to Queue.`));
         });
         return false;
       }
       patchTask(task.id, (t) => {
         t.status = 'waiting';
-        t.summary = `Perintah selesai dengan exit code ${exit}. Periksa logs dan diff di Files sebelum menyetujui.`;
-        t.logs.push(`[selesai] exit ${exit}`);
+        t.summary = tr(`Perintah selesai dengan exit code ${exit}. Periksa logs dan diff di Files sebelum menyetujui.`, `Command finished with exit code ${exit}. Check the logs and diff in Files before approving.`);
+        t.logs.push(tr(`[selesai] exit ${exit}`, `[done] exit ${exit}`));
       });
     } else if (hasKey) {
       const rules = houseRules(getLatestState()?.perProject[project.id]?.memories ?? per.memories);
       const prompt = [`Task ${task.ticket}: ${task.title}`, task.description,
         task.criteria.length ? 'Acceptance criteria:\n' + task.criteria.map((c) => `- ${c}`).join('\n') : '',
-        task.agentCtx ? `Konteks agen: ${task.agentCtx}` : '',
-        task.feedback ? `Feedback retry: ${task.feedback}` : '',
+        task.agentCtx ? tr(`Konteks agen: ${task.agentCtx}`, `Agent context: ${task.agentCtx}`) : '',
+        task.feedback ? tr(`Feedback retry: ${task.feedback}`, `Retry feedback: ${task.feedback}`) : '',
         rules.length ? 'House rules:\n' + rules.map((r) => `- ${r.content}`).join('\n') : '',
-        'Buat ringkasan rencana/temuan untuk task ini. Jangan mengklaim sudah mengubah kode.'].filter(Boolean).join('\n\n');
+        tr('Buat ringkasan rencana/temuan untuk task ini. Jangan mengklaim sudah mengubah kode.', 'Write a plan/findings summary for this task. Do not claim you already changed code.')].filter(Boolean).join('\n\n');
       const settingsNow = getLatestState()?.settings ?? state.settings;
       try {
         const id = uid();
         currentChat.current = true;
-        const answer = await bridge.chatComplete({ id, baseURL: settingsNow.baseURL, model: task.model || settingsNow.model, messages: [{ role: 'user', content: prompt }] });
+        const answer = await bridge.chatComplete({ id, baseURL: settingsNow.baseURL, model: task.model || settingsNow.model, providerId: settingsNow.activeProviderId, messages: [{ role: 'user', content: prompt }] });
         if (stopRef.current) {
-          patchTask(task.id, (t) => { t.status = 'queue'; t.logs.push('[queue] dihentikan pengguna; task kembali ke Queue.'); });
+          patchTask(task.id, (t) => { t.status = 'queue'; t.logs.push(tr('[queue] dihentikan pengguna; task kembali ke Antrean.', '[queue] stopped by user; task returned to Queue.')); });
           return false;
         }
-        patchTask(task.id, (t) => { t.status = 'waiting'; t.summary = `${answer}\n\n— ringkasan agen, kode tidak diubah otomatis`; t.logs.push('[agen] ringkasan dibuat via API'); });
+        patchTask(task.id, (t) => { t.status = 'waiting'; t.summary = tr(`${answer}\n\n— ringkasan agen, kode tidak diubah otomatis`, `${answer}\n\n— agent summary, code was not changed automatically`); t.logs.push(tr('[agen] ringkasan dibuat via API', '[agent] summary created via API')); });
       } catch (e) {
         if (stopRef.current) {
-          patchTask(task.id, (t) => { t.status = 'queue'; t.logs.push('[queue] permintaan API dibatalkan pengguna; task kembali ke Queue.'); });
+          patchTask(task.id, (t) => { t.status = 'queue'; t.logs.push(tr('[queue] permintaan API dibatalkan pengguna; task kembali ke Antrean.', '[queue] API request cancelled by user; task returned to Queue.')); });
           return false;
         }
-        patchTask(task.id, (t) => { t.status = 'waiting'; t.summary = `Gagal memanggil API: ${(e as Error).message}`; });
+        patchTask(task.id, (t) => { t.status = 'waiting'; t.summary = tr(`Gagal memanggil API: ${(e as Error).message}`, `Failed to call the API: ${(e as Error).message}`); });
       } finally { currentChat.current = false; }
     } else {
       await new Promise((r) => setTimeout(r, 500));
       patchTask(task.id, (t) => {
         t.status = 'waiting';
-        t.summary = `Ringkasan lokal (belum ada API key, tanpa perintah): task "${task.title}" siap dikerjakan manual/harness. Criteria: ${task.criteria.length ? task.criteria.join('; ') : 'belum ada — tambahkan agar hasil bisa diverifikasi'}. Kode tidak diubah otomatis.`;
-        t.logs.push('[lokal] ringkasan dibuat tanpa API');
+        t.summary = tr(
+          `Ringkasan lokal (belum ada API key, tanpa perintah): task "${task.title}" siap dikerjakan manual/harness. Criteria: ${task.criteria.length ? task.criteria.join('; ') : 'belum ada — tambahkan agar hasil bisa diverifikasi'}. Kode tidak diubah otomatis.`,
+          `Local summary (no API key yet, no command): task "${task.title}" is ready to do manually/via harness. Criteria: ${task.criteria.length ? task.criteria.join('; ') : 'none yet — add some so the result can be verified'}. Code was not changed automatically.`);
+        t.logs.push(tr('[lokal] ringkasan dibuat tanpa API', '[local] summary created without API'));
       });
     }
-    addActivity(`${task.ticket} selesai → Waiting Approval.`);
+    addActivity(tr(`${task.ticket} selesai → Menunggu Persetujuan.`, `${task.ticket} finished → Waiting Approval.`));
     return true;
   };
 
@@ -140,7 +153,7 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
     const latestTasks = () => getLatestState()?.perProject[project.id]?.tasks ?? tasks;
     let queuedIds = latestTasks().filter((t) => t.status === 'queue')
       .sort((a, b) => a.queueOrder - b.queueOrder).map((t) => t.id);
-    if (!queuedIds.length) { notify('Queue kosong. Pindahkan task dari Backlog dulu.'); return; }
+    if (!queuedIds.length) { notify(tr('Antrean kosong. Pindahkan task dari Backlog dulu.', 'Queue is empty. Move tasks from Backlog first.')); return; }
     const ambiguous = latestTasks().filter((t) => queuedIds.includes(t.id) && !t.criteria.length);
     if (ambiguous.length) {
       const choice = await new Promise<'lanjut' | 'edit' | 'batal'>((resolve) => setPreflight({ tasks: ambiguous, resolve }));
@@ -159,17 +172,17 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
     setQueueStatus('running');
     try {
       for (const id of queuedIds) {
-        if (stopRef.current) { addActivity('Queue dihentikan pengguna.'); break; }
+        if (stopRef.current) { addActivity(tr('Antrean dihentikan pengguna.', 'Queue stopped by user.')); break; }
         // Ambil ulang task dari state terbaru: snapshot lama tidak pernah dieksekusi.
         const fresh = latestTasks().find((t) => t.id === id);
         if (!fresh) {
-          addActivity('Queue: satu task dilewati karena sudah dihapus sebelum dijalankan.');
-          notify('Queue: task yang sudah dihapus dilewati.');
+          addActivity(tr('Antrean: satu task dilewati karena sudah dihapus sebelum dijalankan.', 'Queue: one task was skipped because it was deleted before running.'));
+          notify(tr('Antrean: task yang sudah dihapus dilewati.', 'Queue: a deleted task was skipped.'));
           continue;
         }
         if (fresh.status !== 'queue') {
-          addActivity(`Queue: ${fresh.ticket} dilewati karena statusnya berubah menjadi ${fresh.status} sebelum dijalankan.`);
-          notify(`Queue: ${fresh.ticket} dilewati (status berubah: ${fresh.status}).`);
+          addActivity(tr(`Antrean: ${fresh.ticket} dilewati karena statusnya berubah menjadi ${colLabel(fresh.status)} sebelum dijalankan.`, `Queue: ${fresh.ticket} skipped because its status changed to ${colLabel(fresh.status)} before running.`));
+          notify(tr(`Antrean: ${fresh.ticket} dilewati (status berubah: ${colLabel(fresh.status)}).`, `Queue: ${fresh.ticket} skipped (status changed: ${colLabel(fresh.status)}).`));
           continue;
         }
         await runTask(fresh);
@@ -186,13 +199,13 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
     setQueueStatus('stopping');
     if (currentProc.current) {
       try { await bridge.killProcess(currentProc.current); }
-      catch (e) { notify(`Gagal menghentikan proses task: ${(e as Error).message}`); }
+      catch (e) { notify(tr(`Gagal menghentikan proses task: ${(e as Error).message}`, `Failed to stop the task process: ${(e as Error).message}`)); }
     }
     if (currentChat.current) {
       try { await bridge.cancelChat(); }
-      catch (e) { notify(`Gagal membatalkan permintaan API: ${(e as Error).message}`); }
+      catch (e) { notify(tr(`Gagal membatalkan permintaan API: ${(e as Error).message}`, `Failed to cancel the API request: ${(e as Error).message}`)); }
     }
-    notify('Queue menghentikan task berjalan… Start aktif lagi setelah loop selesai.');
+    notify(tr('Antrean menghentikan task berjalan… Mulai aktif lagi setelah loop selesai.', 'Queue is stopping the running task… Start re-enables after the loop finishes.'));
   };
 
   const reorder = (task: Task, dir: -1 | 1) => {
@@ -206,24 +219,24 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
 
   const exportTasks = async () => {
     const path = await bridge.saveTextFile(`lexosflow-tasks-${project.name}.json`, JSON.stringify(tasks, null, 2));
-    if (path) notify(`Task diekspor: ${path}`);
+    if (path) notify(tr(`Task diekspor: ${path}`, `Tasks exported: ${path}`));
   };
   const importTasks = async (file: File) => {
     try {
       const parsed = JSON.parse(await file.text()) as unknown;
-      if (!Array.isArray(parsed)) throw new Error('format harus array task');
+      if (!Array.isArray(parsed)) throw new Error(tr('format harus array task', 'format must be an array of tasks'));
       // Normalisasi per field: field asing dibuang, tipe salah jadi default,
       // entri tanpa judul string ditolak.
       const normalized = parsed.map(normalizeTask).filter((t): t is Task => !!t);
       const rejected = parsed.length - normalized.length;
-      if (!normalized.length) throw new Error('tidak ada task valid (judul wajib string non-kosong)');
+      if (!normalized.length) throw new Error(tr('tidak ada task valid (judul wajib string non-kosong)', 'no valid tasks (title must be a non-empty string)'));
       const withCommand = normalized.filter((t) => t.command.trim());
       if (withCommand.length) {
-        const ok = await approve('Impor task bercommand?',
-          `${withCommand.length} dari ${normalized.length} task yang akan diimpor punya perintah (command) yang bisa dijalankan queue:\n`
-          + withCommand.map((t) => `- ${t.title}: ${t.command}`).join('\n')
-          + '\n\nTask masuk Backlog (tidak langsung dijalankan) dan tetap melewati persetujuan perintah saat queue berjalan. Lanjutkan impor?');
-        if (!ok) { notify('Impor dibatalkan.'); return; }
+        const list = withCommand.map((t) => `- ${t.title}: ${t.command}`).join('\n');
+        const ok = await approve(tr('Impor task bercommand?', 'Import tasks with commands?'),
+          tr(`${withCommand.length} dari ${normalized.length} task yang akan diimpor punya perintah (command) yang bisa dijalankan antrean:\n${list}\n\nTask masuk Backlog (tidak langsung dijalankan) dan tetap melewati persetujuan perintah saat antrean berjalan. Lanjutkan impor?`,
+             `${withCommand.length} of ${normalized.length} tasks to import have a command the queue can run:\n${list}\n\nTasks enter Backlog (not run immediately) and still pass command approval when the queue runs. Continue importing?`));
+        if (!ok) { notify(tr('Impor dibatalkan.', 'Import cancelled.')); return; }
       }
       update((d) => {
         const pp = d.perProject[project.id];
@@ -236,8 +249,8 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
           pp.tasks.push(nt);
         }
       });
-      notify(`${normalized.length} task diimpor ke Backlog (nomor tiket baru)${rejected ? `; ${rejected} entri ditolak karena tidak valid` : ''}.`);
-    } catch (e) { notify(`Impor gagal: ${(e as Error).message}`); }
+      notify(tr(`${normalized.length} task diimpor ke Backlog (nomor tiket baru)${rejected ? `; ${rejected} entri ditolak karena tidak valid` : ''}.`, `${normalized.length} tasks imported to Backlog (new ticket numbers)${rejected ? `; ${rejected} entries rejected as invalid` : ''}.`));
+    } catch (e) { notify(tr(`Impor gagal: ${(e as Error).message}`, `Import failed: ${(e as Error).message}`)); }
   };
 
   const detailTask = tasks.find((t) => t.id === detail) ?? null;
@@ -250,7 +263,7 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
 
   const card = (t: Task) => (
     <article key={t.id} className="task-card" draggable role="button" tabIndex={0}
-      aria-label={`Buka detail ${t.ticket} ${t.title}`}
+      aria-label={tr(`Buka detail ${t.ticket} ${t.title}`, `Open details ${t.ticket} ${t.title}`)}
       onDragStart={(e) => e.dataTransfer.setData('text/plain', t.id)}
       onKeyDown={(e) => {
         if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
@@ -260,17 +273,17 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
       onClick={() => { setDetail(t.id); setFeedbackDraft(t.feedback); }}>
       <div className="row-between"><span className="ticket">{t.ticket}</span><Badge tone={t.priority === 'P1' ? 'danger' : t.priority === 'P2' ? 'warn' : 'info'}>{t.priority}</Badge></div>
       <p className="task-title">{t.title}</p>
-      {!t.criteria.length && <Badge tone="warn"><AlertTriangle size={11} /> tanpa acceptance criteria</Badge>}
+      {!t.criteria.length && <Badge tone="warn"><AlertTriangle size={11} /> {tr('tanpa acceptance criteria', 'no acceptance criteria')}</Badge>}
       {t.command && <p className="hint mono">$ {t.command}</p>}
       {t.status === 'inprogress' && t.logs.length > 0 && <p className="hint mono">{t.logs[t.logs.length - 1]}</p>}
       {t.pendingQuestion && <p className="hint">❓ {t.pendingQuestion}</p>}
       <div className="card-actions" onClick={(e) => e.stopPropagation()}>
         {t.status === 'queue' && <>
-          <button className="icon-btn" title="Naik" aria-label={`Naikkan ${t.ticket} di queue`} onClick={() => reorder(t, -1)}><ArrowUp size={13} /></button>
-          <button className="icon-btn" title="Turun" aria-label={`Turunkan ${t.ticket} di queue`} onClick={() => reorder(t, 1)}><ArrowDown size={13} /></button>
+          <button className="icon-btn" title={tr('Naik', 'Move up')} aria-label={tr(`Naikkan ${t.ticket} di antrean`, `Move ${t.ticket} up in the queue`)} onClick={() => reorder(t, -1)}><ArrowUp size={13} /></button>
+          <button className="icon-btn" title={tr('Turun', 'Move down')} aria-label={tr(`Turunkan ${t.ticket} di antrean`, `Move ${t.ticket} down in the queue`)} onClick={() => reorder(t, 1)}><ArrowDown size={13} /></button>
         </>}
-        <select aria-label={`Pindah ${t.ticket}`} value={t.status} onChange={(e) => moveTask(t.id, e.target.value as TaskStatus)}>
-          {COLUMNS.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
+        <select aria-label={tr(`Pindah ${t.ticket}`, `Move ${t.ticket}`)} value={t.status} onChange={(e) => moveTask(t.id, e.target.value as TaskStatus)}>
+          {COLUMNS.map((c) => <option key={c.id} value={c.id}>{colLabel(c.id)}</option>)}
         </select>
       </div>
     </article>
@@ -285,25 +298,25 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
     <div className="board-wrap">
       <div className="toolbar">
         <strong>{mode === 'board' ? 'Board' : 'List'} — {project.name}</strong>
-        <button className="btn btn-accent btn-small" onClick={() => setForm(newTask(tasks, { model: state.settings.model }))}><Plus size={14} /> New Task</button>
+        <button className="btn btn-accent btn-small" onClick={() => setForm(newTask(tasks, { model: state.settings.model }))}><Plus size={14} /> {tr('Task Baru', 'New Task')}</button>
         {queueStatus === 'running'
-          ? <button className="btn btn-danger btn-small" onClick={() => void stopQueue()}><Square size={14} /> Stop Queue</button>
+          ? <button className="btn btn-danger btn-small" onClick={() => void stopQueue()}><Square size={14} /> {tr('Hentikan Antrean', 'Stop Queue')}</button>
           : queueStatus === 'stopping'
-            ? <button className="btn btn-danger btn-small" disabled><Square size={14} /> Menghentikan…</button>
-            : <button className="btn btn-small" onClick={() => void startQueue()}><Play size={14} /> Start Queue</button>}
+            ? <button className="btn btn-danger btn-small" disabled><Square size={14} /> {tr('Menghentikan…', 'Stopping…')}</button>
+            : <button className="btn btn-small" onClick={() => void startQueue()}><Play size={14} /> {tr('Mulai Antrean', 'Start Queue')}</button>}
         <button className="btn btn-small" onClick={() => update((d) => {
           const pp = d.perProject[project.id]; let order = pp.tasks.filter((t) => t.status === 'queue').length;
           for (const t of pp.tasks) if (t.status === 'backlog') { t.status = 'queue'; t.queueOrder = order++; }
-        })}>Semua Backlog → Queue</button>
+        })}>{tr('Semua Backlog → Antrean', 'All Backlog → Queue')}</button>
         <span className="spacer" />
-        <input className="inline-input" aria-label="Backlog Default Model" placeholder="Backlog Default Model" value={backlogModel} onChange={(e) => setBacklogModel(e.target.value)} />
-        <button className="btn btn-small" onClick={() => { update((d) => { for (const t of d.perProject[project.id].tasks) if (t.status === 'backlog') t.model = backlogModel; }); notify('Model diterapkan ke semua task Backlog.'); }}>Terapkan</button>
-        <button className="btn btn-small" onClick={() => void exportTasks()}><Download size={14} /> Export</button>
-        <button className="btn btn-small" onClick={() => importRef.current?.click()}><Upload size={14} /> Import</button>
+        <input className="inline-input" aria-label={tr('Model Bawaan Backlog', 'Backlog Default Model')} placeholder={tr('Model Bawaan Backlog', 'Backlog Default Model')} value={backlogModel} onChange={(e) => setBacklogModel(e.target.value)} />
+        <button className="btn btn-small" onClick={() => { update((d) => { for (const t of d.perProject[project.id].tasks) if (t.status === 'backlog') t.model = backlogModel; }); notify(tr('Model diterapkan ke semua task Backlog.', 'Model applied to all Backlog tasks.')); }}>{tr('Terapkan', 'Apply')}</button>
+        <button className="btn btn-small" onClick={() => void exportTasks()}><Download size={14} /> {tr('Ekspor', 'Export')}</button>
+        <button className="btn btn-small" onClick={() => importRef.current?.click()}><Upload size={14} /> {tr('Impor', 'Import')}</button>
         <input ref={importRef} type="file" accept=".json" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void importTasks(f); e.target.value = ''; }} />
       </div>
-      {vibeWarn && <div className="banner banner-warn"><ShieldCheck size={14} /> Vibe Guard {state.settings.vibeLevel}: task bercommand tetap melewati persetujuan{state.settings.vibeLevel === 'Strict' ? ' (Strict: jangan matikan approvals)' : ''}.</div>}
-      {!state.settings.approvals && <div className="banner">Approvals mati: perintah queue berjalan tanpa modal. Konfirmasi hapus/commit/push tetap berlaku.</div>}
+      {vibeWarn && <div className="banner banner-warn"><ShieldCheck size={14} /> {tr(`Vibe Guard ${state.settings.vibeLevel}: task bercommand tetap melewati persetujuan${state.settings.vibeLevel === 'Strict' ? ' (Strict: jangan matikan approvals)' : ''}.`, `Vibe Guard ${state.settings.vibeLevel}: tasks with commands still pass approval${state.settings.vibeLevel === 'Strict' ? ' (Strict: do not turn off approvals)' : ''}.`)}</div>}
+      {!state.settings.approvals && <div className="banner">{tr('Approvals mati: perintah antrean berjalan tanpa modal. Konfirmasi hapus/commit/push tetap berlaku.', 'Approvals off: queue commands run without a modal. Delete/commit/push confirmations still apply.')}</div>}
 
       {mode === 'board' ? (
         <>
@@ -315,118 +328,118 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
                 <section key={col.id} className="board-col"
                   onDragOver={(e) => e.preventDefault()}
                   onDrop={(e) => { const id = e.dataTransfer.getData('text/plain'); if (id) moveTask(id, col.id); }}>
-                  <h4>{col.label} <span className="hint">({colTasks.length})</span></h4>
+                  <h4>{colLabel(col.id)} <span className="hint">({colTasks.length})</span></h4>
                   {colTasks.map(card)}
-                  {!colTasks.length && <p className="hint col-empty">Kosong — seret kartu ke sini.</p>}
+                  {!colTasks.length && <p className="hint col-empty">{tr('Kosong — seret kartu ke sini.', 'Empty — drag a card here.')}</p>}
                 </section>
               );
             })}
           </div>
           <section className="panel">
-            <h4>Recent activity</h4>
+            <h4>{tr('Aktivitas terbaru', 'Recent activity')}</h4>
             {per.activity.slice(0, 8).map((a) => <p key={a.id} className="hint">{fmtTime(a.ts)} — {a.text}</p>)}
-            {!per.activity.length && <p className="hint">Belum ada aktivitas.</p>}
+            {!per.activity.length && <p className="hint">{tr('Belum ada aktivitas.', 'No activity yet.')}</p>}
           </section>
         </>
       ) : (
         <>
           <div className="toolbar">
-            <input className="inline-input grow" aria-label="Cari task" placeholder="Cari task…" value={query} onChange={(e) => setQuery(e.target.value)} />
-            <select aria-label="Filter status" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
-              <option value="semua">Semua status</option>
-              {COLUMNS.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}
+            <input className="inline-input grow" aria-label={tr('Cari task', 'Search tasks')} placeholder={tr('Cari task…', 'Search tasks…')} value={query} onChange={(e) => setQuery(e.target.value)} />
+            <select aria-label={tr('Filter status', 'Filter status')} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+              <option value="semua">{tr('Semua status', 'All statuses')}</option>
+              {COLUMNS.map((c) => <option key={c.id} value={c.id}>{colLabel(c.id)}</option>)}
             </select>
-            <select aria-label="Filter prioritas" value={prioFilter} onChange={(e) => setPrioFilter(e.target.value)}>
-              <option value="semua">Semua prioritas</option><option>P1</option><option>P2</option><option>P3</option>
+            <select aria-label={tr('Filter prioritas', 'Filter priority')} value={prioFilter} onChange={(e) => setPrioFilter(e.target.value)}>
+              <option value="semua">{tr('Semua prioritas', 'All priorities')}</option><option>P1</option><option>P2</option><option>P3</option>
             </select>
           </div>
           <table className="table">
-            <thead><tr><th>Tiket</th><th>Judul</th><th>Status</th><th>Prioritas</th><th>Model</th><th>Criteria</th><th>Aksi</th></tr></thead>
+            <thead><tr><th>{tr('Tiket', 'Ticket')}</th><th>{tr('Judul', 'Title')}</th><th>Status</th><th>{tr('Prioritas', 'Priority')}</th><th>Model</th><th>Criteria</th><th>{tr('Aksi', 'Actions')}</th></tr></thead>
             <tbody>
               {filtered.map((t) => (
                 <tr key={t.id}>
                   <td className="ticket">{t.ticket}</td>
                   <td><button className="link-btn" onClick={() => { setDetail(t.id); setFeedbackDraft(t.feedback); }}>{t.title}</button>
-                    {!t.criteria.length && <> <Badge tone="warn">tanpa criteria</Badge></>}</td>
-                  <td><select aria-label={`Pindah ${t.ticket}`} value={t.status} onChange={(e) => moveTask(t.id, e.target.value as TaskStatus)}>
-                    {COLUMNS.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}</select></td>
+                    {!t.criteria.length && <> <Badge tone="warn">{tr('tanpa criteria', 'no criteria')}</Badge></>}</td>
+                  <td><select aria-label={tr(`Pindah ${t.ticket}`, `Move ${t.ticket}`)} value={t.status} onChange={(e) => moveTask(t.id, e.target.value as TaskStatus)}>
+                    {COLUMNS.map((c) => <option key={c.id} value={c.id}>{colLabel(c.id)}</option>)}</select></td>
                   <td>{t.priority}</td><td>{t.model || '-'}</td><td>{t.criteria.length}</td>
                   <td>{t.status === 'queue' && <>
-                    <button className="icon-btn" title="Naik" aria-label={`Naikkan ${t.ticket} di queue`} onClick={() => reorder(t, -1)}><ArrowUp size={13} /></button>
-                    <button className="icon-btn" title="Turun" aria-label={`Turunkan ${t.ticket} di queue`} onClick={() => reorder(t, 1)}><ArrowDown size={13} /></button></>}
+                    <button className="icon-btn" title={tr('Naik', 'Move up')} aria-label={tr(`Naikkan ${t.ticket} di antrean`, `Move ${t.ticket} up in the queue`)} onClick={() => reorder(t, -1)}><ArrowUp size={13} /></button>
+                    <button className="icon-btn" title={tr('Turun', 'Move down')} aria-label={tr(`Turunkan ${t.ticket} di antrean`, `Move ${t.ticket} down in the queue`)} onClick={() => reorder(t, 1)}><ArrowDown size={13} /></button></>}
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
-          {!filtered.length && <Empty title="Tidak ada task cocok" />}
+          {!filtered.length && <Empty title={tr('Tidak ada task cocok', 'No matching tasks')} />}
         </>
       )}
 
       {form && (
-        <Modal title={tasks.some((t) => t.id === form.id) ? `Edit ${form.ticket}` : `New Task (${form.ticket})`} onClose={() => setForm(null)} wide>
-          <Field label="Judul *"><input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} /></Field>
-          <Field label="Deskripsi"><textarea rows={3} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></Field>
+        <Modal title={tasks.some((t) => t.id === form.id) ? tr(`Ubah ${form.ticket}`, `Edit ${form.ticket}`) : tr(`Task Baru (${form.ticket})`, `New Task (${form.ticket})`)} onClose={() => setForm(null)} wide>
+          <Field label={tr('Judul *', 'Title *')}><input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} /></Field>
+          <Field label={tr('Deskripsi', 'Description')}><textarea rows={3} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></Field>
           <div className="grid-2">
-            <Field label="Prioritas"><select value={form.priority} onChange={(e) => setForm({ ...form, priority: e.target.value as Task['priority'] })}><option>P1</option><option>P2</option><option>P3</option></select></Field>
+            <Field label={tr('Prioritas', 'Priority')}><select value={form.priority} onChange={(e) => setForm({ ...form, priority: e.target.value as Task['priority'] })}><option>P1</option><option>P2</option><option>P3</option></select></Field>
             <Field label="Model / harness"><input value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })} placeholder={state.settings.model} /></Field>
-            <Field label="Status"><select value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value as TaskStatus })}>{COLUMNS.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}</select></Field>
-            <Field label="Perintah (opsional, dijalankan saat queue)"><input value={form.command} onChange={(e) => setForm({ ...form, command: e.target.value })} placeholder="npm test" /></Field>
+            <Field label="Status"><select value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value as TaskStatus })}>{COLUMNS.map((c) => <option key={c.id} value={c.id}>{colLabel(c.id)}</option>)}</select></Field>
+            <Field label={tr('Perintah (opsional, dijalankan saat antrean)', 'Command (optional, run by the queue)')}><input value={form.command} onChange={(e) => setForm({ ...form, command: e.target.value })} placeholder="npm test" /></Field>
           </div>
-          <Field label="Acceptance criteria (satu per baris)" hint="Task tanpa criteria diberi badge dan ditanyakan saat Start Queue.">
+          <Field label={tr('Acceptance criteria (satu per baris)', 'Acceptance criteria (one per line)')} hint={tr('Task tanpa criteria diberi badge dan ditanyakan saat Mulai Antrean.', 'Tasks without criteria get a badge and are asked about at Start Queue.')}>
             <textarea rows={3} value={form.criteria.join('\n')} onChange={(e) => setForm({ ...form, criteria: e.target.value.split('\n').map((s) => s.trim()).filter(Boolean) })} /></Field>
           <Field label="Agent context"><textarea rows={2} value={form.agentCtx} onChange={(e) => setForm({ ...form, agentCtx: e.target.value })} /></Field>
-          <Field label="Pertanyaan klarifikasi pending (opsional)"><input value={form.pendingQuestion} onChange={(e) => setForm({ ...form, pendingQuestion: e.target.value })} /></Field>
-          <div className="row-end"><button className="btn" onClick={() => setForm(null)}>Batal</button>
-            <button className="btn btn-accent" onClick={saveForm}>Simpan task</button></div>
+          <Field label={tr('Pertanyaan klarifikasi pending (opsional)', 'Pending clarification question (optional)')}><input value={form.pendingQuestion} onChange={(e) => setForm({ ...form, pendingQuestion: e.target.value })} /></Field>
+          <div className="row-end"><button className="btn" onClick={() => setForm(null)}>{tr('Batal', 'Cancel')}</button>
+            <button className="btn btn-accent" onClick={saveForm}>{tr('Simpan task', 'Save task')}</button></div>
         </Modal>
       )}
 
       {preflight && (
-        <Modal title="Preflight: task tanpa acceptance criteria" onClose={() => preflight.resolve('batal')}>
-          <p>Task berikut belum punya acceptance criteria, jadi hasil sulit diverifikasi:</p>
+        <Modal title={tr('Preflight: task tanpa acceptance criteria', 'Preflight: tasks without acceptance criteria')} onClose={() => preflight.resolve('batal')}>
+          <p>{tr('Task berikut belum punya acceptance criteria, jadi hasil sulit diverifikasi:', 'These tasks have no acceptance criteria yet, so results are hard to verify:')}</p>
           <ul>{preflight.tasks.map((t) => <li key={t.id}>{t.ticket} — {t.title}</li>)}</ul>
           <div className="row-end">
-            <button className="btn" onClick={() => preflight.resolve('batal')}>Batal</button>
-            <button className="btn" onClick={() => preflight.resolve('edit')}>Edit criteria dulu</button>
-            <button className="btn btn-accent" onClick={() => preflight.resolve('lanjut')}>Lanjut jalan</button>
+            <button className="btn" onClick={() => preflight.resolve('batal')}>{tr('Batal', 'Cancel')}</button>
+            <button className="btn" onClick={() => preflight.resolve('edit')}>{tr('Ubah criteria dulu', 'Edit criteria first')}</button>
+            <button className="btn btn-accent" onClick={() => preflight.resolve('lanjut')}>{tr('Lanjut jalan', 'Run anyway')}</button>
           </div>
         </Modal>
       )}
 
       {detailTask && (
         <Modal title={`${detailTask.ticket} — ${detailTask.title}`} onClose={() => setDetail(null)} wide>
-          <p className="hint">Status: {COLUMNS.find((c) => c.id === detailTask.status)?.label} · {detailTask.priority}{detailTask.model ? ` · ${detailTask.model}` : ''}</p>
+          <p className="hint">Status: {colLabel(detailTask.status)} · {detailTask.priority}{detailTask.model ? ` · ${detailTask.model}` : ''}</p>
           {detailTask.description && <p>{detailTask.description}</p>}
-          {detailTask.summary && <><h4>Summary</h4><pre className="pre-wrap">{detailTask.summary}</pre></>}
+          {detailTask.summary && <><h4>{tr('Ringkasan', 'Summary')}</h4><pre className="pre-wrap">{detailTask.summary}</pre></>}
           <h4>Recheck acceptance criteria</h4>
           {detailTask.criteria.length ? detailTask.criteria.map((c, i) => {
             const key = `${detailTask.id}:${i}`;
             return (
               <div key={key} className="row">
-                <input type="checkbox" aria-label={`Tandai criteria terpenuhi: ${c}`} checked={!!manualCheck[key]} onChange={(e) => setManualCheck({ ...manualCheck, [key]: e.target.checked })} />
+                <input type="checkbox" aria-label={tr(`Tandai criteria terpenuhi: ${c}`, `Mark criterion met: ${c}`)} checked={!!manualCheck[key]} onChange={(e) => setManualCheck({ ...manualCheck, [key]: e.target.checked })} />
                 <span className="grow">{c}</span>
-                <Badge tone={autoCheck(detailTask, c) ? 'ok' : 'warn'}>{autoCheck(detailTask, c) ? 'kata kunci terdeteksi' : 'belum terdeteksi otomatis'}</Badge>
+                <Badge tone={autoCheck(detailTask, c) ? 'ok' : 'warn'}>{autoCheck(detailTask, c) ? tr('kata kunci terdeteksi', 'keywords detected') : tr('belum terdeteksi otomatis', 'not auto-detected yet')}</Badge>
               </div>
             );
-          }) : <p className="hint">Tidak ada criteria.</p>}
+          }) : <p className="hint">{tr('Tidak ada criteria.', 'No criteria.')}</p>}
           <h4>Logs</h4>
-          <pre className="log-box">{detailTask.logs.length ? detailTask.logs.join('\n') : '(belum ada log)'}</pre>
-          <Field label="Feedback untuk retry"><textarea rows={2} value={feedbackDraft} onChange={(e) => setFeedbackDraft(e.target.value)} /></Field>
+          <pre className="log-box">{detailTask.logs.length ? detailTask.logs.join('\n') : tr('(belum ada log)', '(no logs yet)')}</pre>
+          <Field label={tr('Feedback untuk retry', 'Feedback for retry')}><textarea rows={2} value={feedbackDraft} onChange={(e) => setFeedbackDraft(e.target.value)} /></Field>
           <div className="row-wrap">
-            <button className="btn btn-small" onClick={() => { setForm({ ...detailTask }); setDetail(null); }}><Pencil size={13} /> Edit</button>
+            <button className="btn btn-small" onClick={() => { setForm({ ...detailTask }); setDetail(null); }}><Pencil size={13} /> {tr('Ubah', 'Edit')}</button>
             <button className="btn btn-small" onClick={() => {
-              patchTask(detailTask.id, (t) => { t.feedback = feedbackDraft; t.status = 'queue'; t.queueOrder = -1; t.logs.push(`[retry] feedback: ${feedbackDraft || '(tanpa feedback)'}`); });
-              setDetail(null); notify('Task kembali ke Queue untuk retry. Tekan Start Queue.');
-            }}><RotateCcw size={13} /> Retry with feedback</button>
-            <button className="btn btn-small btn-accent" disabled={detailTask.criteria.some((_, i) => !manualCheck[`${detailTask.id}:${i}`])} title={detailTask.criteria.length ? 'Centang semua acceptance criteria dulu' : undefined} onClick={() => { patchTask(detailTask.id, (t) => { t.status = 'done'; }); addActivity(`${detailTask.ticket} disetujui → Done.`); setDetail(null); }}><Check size={13} /> Approve Done</button>
-            <button className="btn btn-small" onClick={() => { moveTask(detailTask.id, 'archived'); setDetail(null); }}><Archive size={13} /> Archive</button>
+              patchTask(detailTask.id, (t) => { t.feedback = feedbackDraft; t.status = 'queue'; t.queueOrder = -1; t.logs.push(tr(`[retry] feedback: ${feedbackDraft || '(tanpa feedback)'}`, `[retry] feedback: ${feedbackDraft || '(no feedback)'}`)); });
+              setDetail(null); notify(tr('Task kembali ke Antrean untuk retry. Tekan Mulai Antrean.', 'Task returned to Queue for retry. Press Start Queue.'));
+            }}><RotateCcw size={13} /> {tr('Retry dengan feedback', 'Retry with feedback')}</button>
+            <button className="btn btn-small btn-accent" disabled={detailTask.criteria.some((_, i) => !manualCheck[`${detailTask.id}:${i}`])} title={detailTask.criteria.length ? tr('Centang semua acceptance criteria dulu', 'Check all acceptance criteria first') : undefined} onClick={() => { patchTask(detailTask.id, (t) => { t.status = 'done'; }); addActivity(tr(`${detailTask.ticket} disetujui → Selesai.`, `${detailTask.ticket} approved → Done.`)); setDetail(null); }}><Check size={13} /> {tr('Setujui Selesai', 'Approve Done')}</button>
+            <button className="btn btn-small" onClick={() => { moveTask(detailTask.id, 'archived'); setDetail(null); }}><Archive size={13} /> {tr('Arsipkan', 'Archive')}</button>
             <button className="btn btn-small btn-danger" onClick={async () => {
-              if (await approve('Hapus task?', `${detailTask.ticket} — ${detailTask.title} akan dihapus permanen dari board.`)) {
+              if (await approve(tr('Hapus task?', 'Delete task?'), tr(`${detailTask.ticket} — ${detailTask.title} akan dihapus permanen dari board.`, `${detailTask.ticket} — ${detailTask.title} will be permanently deleted from the board.`))) {
                 update((d) => { d.perProject[project.id].tasks = d.perProject[project.id].tasks.filter((t) => t.id !== detailTask.id); });
                 setDetail(null);
               }
-            }}><Trash2 size={13} /> Hapus</button>
+            }}><Trash2 size={13} /> {tr('Hapus', 'Delete')}</button>
           </div>
         </Modal>
       )}

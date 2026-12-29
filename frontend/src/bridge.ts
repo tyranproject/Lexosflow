@@ -10,6 +10,8 @@ export interface ProcEvent { type: 'stdout' | 'stderr' | 'exit'; data?: string; 
 export interface ChatEvent { type: 'chunk' | 'done' | 'error'; data?: string; note?: string }
 export interface AnalyzeFinding { line: number; severity: string; rule: string; message: string; fix?: string }
 export interface McpAudit { time: string; tool: string; detail: string; ok: boolean }
+/** Hasil ExtractFile (v2.3.0): kind "text"|"pdf"|"docx"|"xlsx"|"pptx"|"unknown". */
+export interface ExtractResult { ok: boolean; kind: string; text: string; message: string }
 
 type WailsApp = Record<string, (...args: unknown[]) => Promise<unknown>>;
 declare global {
@@ -115,13 +117,51 @@ export function analyzeLocal(content: string): AnalyzeFinding[] {
   return out;
 }
 
+/* ---------- Ekstraksi file mode pratinjau ([simulasi]) ---------- */
+// Ekstensi teks yang sama dengan backend internal/extract.
+const PREVIEW_TEXT_EXTS = new Set([
+  'txt', 'md', 'markdown', 'csv', 'tsv', 'json', 'jsonc', 'log', 'xml', 'html', 'htm',
+  'yaml', 'yml', 'toml', 'ini', 'cfg', 'conf', 'env', 'gitignore',
+  'js', 'mjs', 'cjs', 'ts', 'tsx', 'jsx', 'py', 'go', 'rs', 'java', 'c', 'h', 'cpp',
+  'cc', 'hpp', 'cs', 'php', 'rb', 'sh', 'bash', 'zsh', 'ps1', 'bat', 'cmd', 'css',
+  'scss', 'less', 'sql', 'vue', 'svelte', 'kt', 'kts', 'swift', 'dart', 'lua', 'pl',
+  'r', 'scala', 'gradle', 'dockerfile', 'makefile',
+]);
+function simulateExtract(name: string, base64: string): ExtractResult {
+  const ext = (name.split('.').pop() ?? '').toLowerCase();
+  const kind = PREVIEW_TEXT_EXTS.has(ext) ? 'text'
+    : ['pdf', 'docx', 'xlsx', 'pptx'].includes(ext) ? ext : 'unknown';
+  if (kind !== 'text') {
+    return {
+      ok: false, kind, text: '',
+      message: `[simulasi] Ekstraksi .${ext || '?'} hanya tersedia di aplikasi desktop; di pratinjau isi file tidak terbaca.`,
+    };
+  }
+  try {
+    const clean = base64.replace(/^data:[^;]+;base64,/, '').replace(/\s+/g, '');
+    const bin = atob(clean);
+    const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    const max = 200 * 1024;
+    if (text.length > max) {
+      return {
+        ok: true, kind, text: text.slice(0, max) + '\n\n[... teks dipotong pada ~200 KB pertama ...]',
+        message: '[simulasi] Teks file panjang; hanya ~200 KB pertama yang dilampirkan.',
+      };
+    }
+    return { ok: true, kind, text, message: '[simulasi] teks dibaca di pratinjau browser.' };
+  } catch {
+    return { ok: false, kind, text: '', message: '[simulasi] Isi file bukan teks UTF-8 yang valid; tidak bisa dibaca sebagai teks.' };
+  }
+}
+
 /* ---------- API bridge ---------- */
 export const bridge = {
   isWails, isPreview, onEvent,
 
   async appInfo(): Promise<AppInfo> {
     if (isWails()) return parse(await app().AppInfo(), {} as AppInfo);
-    return { version: '2.2.0-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
+    return { version: '2.3.0-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
       shells: [{ id: 'bash', label: 'bash (simulasi)', available: true }, { id: 'powershell', label: 'PowerShell (simulasi)', available: true }, { id: 'cmd', label: 'CMD (simulasi)', available: false }] };
   },
   async getState(): Promise<string> {
@@ -231,12 +271,14 @@ export const bridge = {
     if (t) { clearInterval(t); demoTimers.delete(id); }
   },
   /**
-   * Kontrak backend ChatComplete (reqJSON): { id, baseURL, model, messages,
-   * effort: "low"|"medium"|"high", images: [dataURI, ...] }.
-   * effort/images opsional agar pemanggil lama (Board) tetap valid.
+   * Kontrak backend ChatComplete (reqJSON): { id, baseURL, model,
+   * providerId, messages, effort: "low"|"medium"|"high",
+   * images: [dataURI, ...] }. providerId memilih API key secret
+   * "provider:<id>" di backend (fallback legacy "provider");
+   * effort/images/providerId opsional agar pemanggil lama (Board) tetap valid.
    */
   async chatComplete(req: {
-    id: string; baseURL: string; model: string;
+    id: string; baseURL: string; model: string; providerId?: string;
     messages: { role: string; content: string }[];
     effort?: string; images?: string[];
   }): Promise<string> {
@@ -262,8 +304,8 @@ export const bridge = {
     if (demoActiveChatId === req.id) demoActiveChatId = null;
     return answer;
   },
-  async testConnection(baseURL: string, model: string): Promise<{ ok: boolean; message: string; models?: string[] }> {
-    if (isWails()) return parse(await app().TestConnection(baseURL, model), { ok: false, message: 'Tidak ada respons' });
+  async testConnection(baseURL: string, model: string, providerId: string): Promise<{ ok: boolean; message: string; models?: string[] }> {
+    if (isWails()) return parse(await app().TestConnection(baseURL, model, providerId), { ok: false, message: 'Tidak ada respons' });
     await delay(400);
     return { ok: true, message: `[simulasi] Terhubung ke ${baseURL} (model ${model}).`, models: [model, 'gpt-4o', 'gpt-4o-mini'] };
   },
@@ -278,6 +320,28 @@ export const bridge = {
   async deleteSecret(name: string): Promise<void> {
     if (isWails()) { await app().DeleteSecret(name); return; }
     demoSecrets.delete(name);
+  },
+  /**
+   * Salin API key legacy "provider" ke "provider:<profileId>" di backend
+   * bila nama per profil masih kosong (idempoten, legacy tidak dihapus).
+   * Panggil saat profil legacy pertama dibuat/dipakai.
+   */
+  async migrateLegacySecret(profileId: string): Promise<void> {
+    if (isWails()) { await app().MigrateLegacySecret(profileId); return; }
+    // [simulasi] pratinjau: tandai secret per profil ada bila legacy ada.
+    if (demoSecrets.has('provider')) demoSecrets.add(`provider:${profileId}`);
+  },
+  /**
+   * Ekstrak teks file lampiran (base64, maks ~14 MB) lewat backend:
+   * teks/kode, PDF, DOCX, XLSX, PPTX. Pratinjau: hanya ekstensi teks
+   * yang dibaca, selain itu ok=false berlabel [simulasi].
+   */
+  async extractFile(name: string, base64: string): Promise<ExtractResult> {
+    if (isWails()) {
+      return parse(await app().ExtractFile(name, base64),
+        { ok: false, kind: 'unknown', text: '', message: 'Tidak ada respons dari backend.' } as ExtractResult);
+    }
+    return simulateExtract(name, base64);
   },
   async detectCLI(name: string): Promise<{ found: boolean; path: string }> {
     if (isWails()) return parse(await app().DetectCLI(name), { found: false, path: '' });
@@ -344,21 +408,23 @@ export const bridge = {
     if (isWails()) return parse(await app().CheckUpdate(url), { ok: false, message: 'Tidak ada respons', updateAvailable: false });
     if (!url) return { ok: false, message: '[simulasi] URL update kosong — pemeriksaan nonaktif di pratinjau.', updateAvailable: false };
     await delay(300);
-    return { ok: true, latest: '2.2.0', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
+    return { ok: true, latest: '2.3.0', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
   },
-  async listModels(baseURL: string): Promise<{ ok: boolean; models: string[]; message: string }> {
-    if (isWails()) return parse(await app().ListModels(baseURL), { ok: false, models: [] as string[], message: 'Tidak ada respons' });
+  async listModels(baseURL: string, providerId: string): Promise<{ ok: boolean; models: string[]; message: string }> {
+    if (isWails()) return parse(await app().ListModels(baseURL, providerId), { ok: false, models: [] as string[], message: 'Tidak ada respons' });
     return { ok: false, models: [], message: '[simulasi] daftar model tidak tersedia di pratinjau' };
   },
   /**
-   * Buat gambar dari prompt lewat binding Go GenerateImage(baseURL, model, prompt).
+   * Buat gambar dari prompt lewat binding Go GenerateImage dengan reqJSON
+   * { baseURL, model, prompt, providerId } (providerId memilih API key
+   * profil di backend, fallback legacy).
    * Mengembalikan data URI gambar (atau URL http/https bila backend memberi URL).
    * Memakai model aktif apa adanya: provider/model harus mendukung pembuatan
    * gambar, kalau tidak backend mengembalikan error yang diteruskan ke chat.
    */
-  async generateImage(baseURL: string, model: string, prompt: string): Promise<string> {
+  async generateImage(baseURL: string, model: string, prompt: string, providerId: string): Promise<string> {
     if (isWails()) {
-      const raw = await app().GenerateImage(JSON.stringify({ baseURL, model, prompt }));
+      const raw = await app().GenerateImage(JSON.stringify({ baseURL, model, prompt, providerId }));
       const s = typeof raw === 'string' ? raw.trim() : '';
       if (/^data:image\//i.test(s) || /^https?:\/\//i.test(s)) return s;
       // Terima juga JSON { dataURI | url | image | b64_json | base64 }.

@@ -42,6 +42,10 @@ export function ExportState() {
   return window['go']['main']['App']['ExportState']();
 }
 
+export function ExtractFile(arg1, arg2) {
+  return window['go']['main']['App']['ExtractFile'](arg1, arg2);
+}
+
 export function FileOp(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['FileOp'](arg1, arg2, arg3, arg4);
 }
@@ -74,8 +78,8 @@ export function ListDir(arg1, arg2) {
   return window['go']['main']['App']['ListDir'](arg1, arg2);
 }
 
-export function ListModels(arg1) {
-  return window['go']['main']['App']['ListModels'](arg1);
+export function ListModels(arg1, arg2) {
+  return window['go']['main']['App']['ListModels'](arg1, arg2);
 }
 
 export function MCPAudit() {
@@ -96,6 +100,10 @@ export function MCPStatus() {
 
 export function MCPStop() {
   return window['go']['main']['App']['MCPStop']();
+}
+
+export function MigrateLegacySecret(arg1) {
+  return window['go']['main']['App']['MigrateLegacySecret'](arg1);
 }
 
 export function OpenReleasePage() {
@@ -142,8 +150,8 @@ export function StartProcess(arg1, arg2, arg3, arg4, arg5) {
   return window['go']['main']['App']['StartProcess'](arg1, arg2, arg3, arg4, arg5);
 }
 
-export function TestConnection(arg1, arg2) {
-  return window['go']['main']['App']['TestConnection'](arg1, arg2);
+export function TestConnection(arg1, arg2, arg3) {
+  return window['go']['main']['App']['TestConnection'](arg1, arg2, arg3);
 }
 
 export function WriteFile(arg1, arg2, arg3) {

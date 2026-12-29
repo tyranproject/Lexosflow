@@ -3,9 +3,9 @@
 ;
 ; Kompilasi (dari folder proyek):
 ;   makensis installer\Lexosflow.nsi
-; Hasil bawaan: build\bin\Lexosflow-Setup-2.2.0.exe
+; Hasil bawaan: build\bin\Lexosflow-Setup-2.3.0.exe
 ; Lokasi hasil dan exe sumber bisa ditimpa saat kompilasi, contoh:
-;   makensis /DOUTFILE=C:\hasil\Lexosflow-Setup-2.2.0.exe installer\Lexosflow.nsi
+;   makensis /DOUTFILE=C:\hasil\Lexosflow-Setup-2.3.0.exe installer\Lexosflow.nsi
 ;
 ; Prinsip data: installer ini TIDAK PERNAH menyentuh %AppData%\Lexosflow
 ; (data workspace, pengaturan, API key terenkripsi). Install, upgrade, dan
@@ -18,7 +18,7 @@ Unicode True
 !include "WordFunc.nsh" ; ${VersionCompare} untuk cek downgrade
 
 !define APPNAME "Lexosflow"
-!define APPVERSION "2.2.0"
+!define APPVERSION "2.3.0"
 !define PUBLISHER "Argih (tyranproject)"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lexosflow"
 !define APP_KEY "Software\Lexosflow"
@@ -45,12 +45,12 @@ ShowUninstDetails show
 !define MUI_UNICON "..\build\windows\icon.ico"
 
 ; --- Info versi file installer ----------------------------------------------
-VIProductVersion "2.2.0.0"
+VIProductVersion "2.3.0.0"
 VIAddVersionKey "ProductName" "Lexosflow"
 VIAddVersionKey "CompanyName" "Argih (tyranproject)"
 VIAddVersionKey "FileDescription" "Lexosflow Setup"
-VIAddVersionKey "FileVersion" "2.2.0.0"
-VIAddVersionKey "ProductVersion" "2.2.0.0"
+VIAddVersionKey "FileVersion" "2.3.0.0"
+VIAddVersionKey "ProductVersion" "2.3.0.0"
 VIAddVersionKey "LegalCopyright" "Copyright 2026 Argih (tyranproject)"
 
 ; --- Teks halaman (Bahasa Indonesia) -----------------------------------------
@@ -172,7 +172,11 @@ Section "Lexosflow" SecMain
   ; disentuh sama sekali oleh installer ini.
   File "${EXE_SRC}"
 
-  ; Shortcut Desktop + Start Menu (per-user).
+  ; Shortcut Desktop + Start Menu (per-user). Ikon shortcut dinyatakan
+  ; EKSPLISIT: ikon final yang tertanam di Lexosflow.exe (indeks 0), bukan
+  ; file ikon terpisah/lama — jadi upgrade selalu menulis ulang shortcut
+  ; dengan ikon exe terbaru. (Windows kadang masih menampilkan ikon lama
+  ; dari cache; lihat catatan refresh cache ikon di README.)
   CreateShortcut "$DESKTOP\Lexosflow.lnk" "$INSTDIR\Lexosflow.exe" "" "$INSTDIR\Lexosflow.exe" 0
   CreateDirectory "$SMPROGRAMS\Lexosflow"
   CreateShortcut "$SMPROGRAMS\Lexosflow\Lexosflow.lnk" "$INSTDIR\Lexosflow.exe" "" "$INSTDIR\Lexosflow.exe" 0

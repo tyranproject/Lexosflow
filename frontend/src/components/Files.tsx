@@ -25,7 +25,11 @@ function highlight(code: string): string {
 }
 
 export default function Files() {
-  const { project, approve, notify, navigate, openFileRequest, setChatContext, addActivity, registerProjectSwitchGuard } = useApp();
+  const { state, project, approve, notify, navigate, openFileRequest, setChatContext, addActivity, registerProjectSwitchGuard } = useApp();
+  const lang = state.settings.language === 'en' ? 'en' : 'id';
+  /** Teks dwibahasa lokal komponen ini: tr(indonesia, english). */
+  const tr = (id: string, en: string) => (lang === 'en' ? en : id);
+  const sim = tr('[simulasi]', '[simulation]');
   const [tree, setTree] = useState<Record<string, DirEntry[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set(['']));
   const [selected, setSelected] = useState<string>('');
@@ -62,8 +66,8 @@ export default function Files() {
     try {
       const entries = await bridge.listDir(project.path, rel);
       setTree((t) => ({ ...t, [rel]: entries }));
-    } catch (e) { notify(`Gagal membaca folder: ${(e as Error).message}`); }
-  }, [project, notify]);
+    } catch (e) { notify(tr(`Gagal membaca folder: ${(e as Error).message}`, `Failed to read folder: ${(e as Error).message}`)); }
+  }, [project, notify, lang]);
 
   const refreshGit = useCallback(async () => {
     if (!project) return;
@@ -81,17 +85,18 @@ export default function Files() {
       const log = await bridge.git(project.path, ['log', '--graph', '--oneline', '--decorate', '-n', '50'], false);
       setGraphLines(log.stdout.split('\n').filter(Boolean));
     } catch (e) { setIsRepo(null); notify(`Git: ${(e as Error).message}`); }
-  }, [project, notify]);
+  }, [project, notify, lang]);
 
   useEffect(() => {
     registerProjectSwitchGuard(async () => {
       const dirty = tabsRef.current.filter((t) => t.content !== t.saved);
       if (!dirty.length) return true;
-      return approve('Tab editor belum disimpan?',
-        `Tab berikut punya perubahan belum disimpan dan akan ditutup bila ganti proyek:\n${dirty.map((t) => `- ${t.rel}`).join('\n')}\n\nLanjut ganti proyek dan buang perubahan itu?`);
+      return approve(tr('Tab editor belum disimpan?', 'Unsaved editor tabs?'),
+        tr(`Tab berikut punya perubahan belum disimpan dan akan ditutup bila ganti proyek:\n${dirty.map((t) => `- ${t.rel}`).join('\n')}\n\nLanjut ganti proyek dan buang perubahan itu?`,
+           `These tabs have unsaved changes and will close if you switch projects:\n${dirty.map((t) => `- ${t.rel}`).join('\n')}\n\nSwitch projects and discard those changes?`));
     });
     return () => registerProjectSwitchGuard(null);
-  }, [approve, registerProjectSwitchGuard]);
+  }, [approve, registerProjectSwitchGuard, lang]);
 
   useEffect(() => {
     setTree({}); setExpanded(new Set([''])); setTabs([]); setActiveRel(''); setSelected('');
@@ -108,8 +113,8 @@ export default function Files() {
       const f = await bridge.readFile(project.path, rel);
       setTabs((ts) => [...ts, { rel, content: f.content, saved: f.content }]);
       setActiveRel(rel);
-    } catch (e) { notify(`Gagal membuka ${rel}: ${(e as Error).message}`); }
-  }, [project, tabs, notify]);
+    } catch (e) { notify(tr(`Gagal membuka ${rel}: ${(e as Error).message}`, `Failed to open ${rel}: ${(e as Error).message}`)); }
+  }, [project, tabs, notify, lang]);
 
   useEffect(() => {
     if (openFileRequest) void openFile(openFileRequest.rel);
@@ -119,17 +124,18 @@ export default function Files() {
   const saveActive = useCallback(async () => {
     if (!project || !activeTab) return;
     if (activeTab.diskChanged) {
-      const ok = await approve('File berubah di disk?',
-        `${activeTab.rel} berubah di disk (mis. checkout/pull/discard) sejak dibuka, dan tab ini punya perubahan belum disimpan.\n\nSimpan akan MENIMPA versi di disk dengan isi tab. Lanjutkan?`);
+      const ok = await approve(tr('File berubah di disk?', 'File changed on disk?'),
+        tr(`${activeTab.rel} berubah di disk (mis. checkout/pull/discard) sejak dibuka, dan tab ini punya perubahan belum disimpan.\n\nSimpan akan MENIMPA versi di disk dengan isi tab. Lanjutkan?`,
+           `${activeTab.rel} changed on disk (e.g. checkout/pull/discard) since it was opened, and this tab has unsaved changes.\n\nSaving will OVERWRITE the disk version with the tab content. Continue?`));
       if (!ok) return;
     }
     try {
       await bridge.writeFile(project.path, activeTab.rel, activeTab.content);
       setTabs((ts) => ts.map((t) => t.rel === activeTab.rel ? { ...t, saved: t.content, diskChanged: false } : t));
-      notify(`Tersimpan: ${activeTab.rel}`);
+      notify(tr(`Tersimpan: ${activeTab.rel}`, `Saved: ${activeTab.rel}`));
       void refreshGit();
-    } catch (e) { notify(`Gagal menyimpan: ${(e as Error).message}`); }
-  }, [project, activeTab, notify, refreshGit, approve]);
+    } catch (e) { notify(tr(`Gagal menyimpan: ${(e as Error).message}`, `Failed to save: ${(e as Error).message}`)); }
+  }, [project, activeTab, notify, refreshGit, approve, lang]);
 
   const sendToChat = useCallback(() => {
     if (!activeTab) return;
@@ -149,7 +155,7 @@ export default function Files() {
     return () => window.removeEventListener('keydown', onKey);
   }, [saveActive, sendToChat]);
 
-  if (!project) return <Empty title="Belum ada proyek aktif">Tambahkan proyek lewat pemilih proyek di bilah atas.</Empty>;
+  if (!project) return <Empty title={tr('Belum ada proyek aktif', 'No active project yet')}>{tr('Tambahkan proyek lewat pemilih proyek di bilah atas.', 'Add a project via the project picker in the top bar.')}</Empty>;
 
   const toggleDir = async (rel: string) => {
     const next = new Set(expanded);
@@ -170,25 +176,25 @@ export default function Files() {
       void refreshGit();
       return true;
     } catch (e) {
-      notify(`Operasi gagal: ${(e as Error).message}`);
+      notify(tr(`Operasi gagal: ${(e as Error).message}`, `Operation failed: ${(e as Error).message}`));
       return false;
     }
   };
   const newFile = async () => {
-    const name = window.prompt('Nama file baru (relatif folder terpilih)', 'baru.txt');
+    const name = window.prompt(tr('Nama file baru (relatif folder terpilih)', 'New file name (relative to the selected folder)'), tr('baru.txt', 'new.txt'));
     if (!name?.trim()) return;
     const rel = selectedDir ? `${selectedDir}/${name.trim()}` : name.trim();
     if (await fileOp('newfile', rel)) await openFile(rel);
   };
   const newFolder = async () => {
-    const name = window.prompt('Nama folder baru', 'folder-baru');
+    const name = window.prompt(tr('Nama folder baru', 'New folder name'), tr('folder-baru', 'new-folder'));
     if (!name?.trim()) return;
     const rel = selectedDir ? `${selectedDir}/${name.trim()}` : name.trim();
     if (await fileOp('mkdir', rel)) await loadDir(selectedDir);
   };
   const renameSel = async () => {
     if (!selected) return;
-    const name = window.prompt('Nama baru', selected.split('/').pop());
+    const name = window.prompt(tr('Nama baru', 'New name'), selected.split('/').pop());
     if (!name?.trim()) return;
     const rel2 = parentOf(selected) ? `${parentOf(selected)}/${name.trim()}` : name.trim();
     if (!(await fileOp('rename', selected, rel2))) return; // gagal: UI tidak berubah
@@ -201,24 +207,26 @@ export default function Files() {
     setExpanded((prev) => new Set([...prev].map(remap)));
     setTree((prev) => Object.fromEntries(Object.entries(prev).map(([k, v]) => [remap(k), v])));
     setReview((r) => (r && remap(r.rel) !== r.rel ? { ...r, rel: remap(r.rel) } : r));
-    notify(`Rename berhasil: ${selected} → ${rel2}`);
+    notify(tr(`Ubah nama berhasil: ${selected} → ${rel2}`, `Rename succeeded: ${selected} → ${rel2}`));
   };
   const deleteSel = async () => {
     if (!selected) return;
-    if (!(await approve('Hapus file/folder?', `${selected} akan dihapus permanen dari disk proyek ${project.name}. Tindakan ini tidak bisa dibatalkan.`))) return;
+    if (!(await approve(tr('Hapus file/folder?', 'Delete file/folder?'),
+      tr(`${selected} akan dihapus permanen dari disk proyek ${project.name}. Tindakan ini tidak bisa dibatalkan.`,
+         `${selected} will be permanently deleted from the ${project.name} project disk. This cannot be undone.`)))) return;
     if (!(await fileOp('delete', selected))) return; // gagal: tab/aktivitas tidak berubah
     setTabs((ts) => ts.filter((t) => t.rel !== selected && !t.rel.startsWith(selected + '/')));
     setActiveRel((r) => (r === selected || r.startsWith(selected + '/') ? '' : r));
     setSelected('');
-    addActivity(`Menghapus ${selected}.`);
-    notify(`Terhapus: ${selected}`);
+    addActivity(tr(`Menghapus ${selected}.`, `Deleted ${selected}.`));
+    notify(tr(`Terhapus: ${selected}`, `Deleted: ${selected}`));
   };
   const duplicateSel = async () => {
     if (!selected) return;
     const base = selected.split('/').pop() ?? selected;
-    const copy = base.includes('.') ? base.replace(/(\.[^.]+)$/, '-salinan$1') : `${base}-salinan`;
+    const copy = base.includes('.') ? base.replace(/(\.[^.]+)$/, tr('-salinan$1', '-copy$1')) : `${base}${tr('-salinan', '-copy')}`;
     const rel2 = parentOf(selected) ? `${parentOf(selected)}/${copy}` : copy;
-    if (await fileOp('duplicate', selected, rel2)) notify(`Duplikat dibuat: ${rel2}`);
+    if (await fileOp('duplicate', selected, rel2)) notify(tr(`Duplikat dibuat: ${rel2}`, `Duplicate created: ${rel2}`));
   };
 
   const renderTree = (rel: string, depth: number): React.ReactNode => (
@@ -262,40 +270,43 @@ export default function Files() {
       }
     }
     setTabs((ts) => ts.map((t) => updates.get(t.rel) ?? t));
-    if (reloaded) notify(`${reason}: ${reloaded} tab dimuat ulang dari disk.`);
-    if (warned) notify(`${reason}: ${warned} tab berubah di disk — periksa sebelum Simpan menimpa.`);
+    if (reloaded) notify(tr(`${reason}: ${reloaded} tab dimuat ulang dari disk.`, `${reason}: ${reloaded} tabs reloaded from disk.`));
+    if (warned) notify(tr(`${reason}: ${warned} tab berubah di disk — periksa sebelum Simpan menimpa.`, `${reason}: ${warned} tabs changed on disk — check before Save overwrites them.`));
   };
 
   const gitRun = async (args: string[], approved: boolean, label: string) => {
     try {
       const r = await bridge.git(project.path, args, approved);
-      if (r.exit !== 0) notify(`${label} gagal: ${r.stderr || r.stdout}`);
-      else notify(`${label} selesai.`);
+      if (r.exit !== 0) notify(tr(`${label} gagal: ${r.stderr || r.stdout}`, `${label} failed: ${r.stderr || r.stdout}`));
+      else notify(tr(`${label} selesai.`, `${label} done.`));
       await refreshGit();
       return r;
     } catch (e) { notify(`${label}: ${(e as Error).message}`); return null; }
   };
   const showDiff = async (path: string, staged: boolean) => {
     const r = await bridge.git(project.path, staged ? ['diff', '--cached', '--', path] : ['diff', '--', path], false);
-    const body = r.stdout || r.stderr || '(tidak ada diff — file baru/tidak terlacak)';
-    setDiffText(bridge.isPreview() ? `[simulasi]\n${body}` : body);
+    const body = r.stdout || r.stderr || tr('(tidak ada diff — file baru/tidak terlacak)', '(no diff — new/untracked file)');
+    setDiffText(bridge.isPreview() ? `${sim}\n${body}` : body);
   };
   const commit = async () => {
-    if (!commitMsg.trim()) { notify('Pesan commit wajib diisi.'); return; }
+    if (!commitMsg.trim()) { notify(tr('Pesan commit wajib diisi.', 'Commit message is required.')); return; }
     const staged = gitStatus.filter((s) => s.x !== ' ' && s.x !== '?').map((s) => s.path);
-    if (!(await approve('Commit perubahan?', `Pesan: ${commitMsg}\nFile staged:\n${staged.join('\n') || '(tidak ada — commit akan gagal)'}`))) return;
+    if (!(await approve(tr('Commit perubahan?', 'Commit changes?'),
+      tr(`Pesan: ${commitMsg}\nFile staged:\n${staged.join('\n') || '(tidak ada — commit akan gagal)'}`,
+         `Message: ${commitMsg}\nStaged files:\n${staged.join('\n') || '(none — the commit will fail)'}`)))) return;
     const r = await gitRun(['commit', '-m', commitMsg.trim()], true, 'Commit');
     if (r && r.exit === 0) { setCommitMsg(''); addActivity(`Commit: ${commitMsg.trim()}`); }
   };
   const discard = async (path: string, untracked: boolean) => {
-    if (!(await approve('Discard perubahan?', untracked
-      ? `File tidak terlacak ${path} akan dihapus permanen.`
-      : `Perubahan lokal pada ${path} akan dibuang dan dikembalikan ke versi commit terakhir.`))) return;
+    if (!(await approve(tr('Discard perubahan?', 'Discard changes?'), untracked
+      ? tr(`File tidak terlacak ${path} akan dihapus permanen.`, `Untracked file ${path} will be permanently deleted.`)
+      : tr(`Perubahan lokal pada ${path} akan dibuang dan dikembalikan ke versi commit terakhir.`,
+           `Local changes to ${path} will be discarded and restored to the last committed version.`)))) return;
     if (untracked) {
       if (await fileOp('delete', path)) {
         setTabs((ts) => ts.filter((t) => t.rel !== path));
         setActiveRel((r) => (r === path ? '' : r));
-        notify(`Discard selesai: ${path} dihapus.`);
+        notify(tr(`Discard selesai: ${path} dihapus.`, `Discard done: ${path} deleted.`));
       }
     } else {
       const r = await gitRun(['restore', '--', path], true, 'Discard');
@@ -303,23 +314,30 @@ export default function Files() {
     }
   };
   const checkout = async (branch: string) => {
-    if (!(await approve('Checkout branch?', `Pindah ke branch ${branch}. Perubahan lokal yang bentrok bisa gagal checkout.`))) return;
+    if (!(await approve(tr('Checkout branch?', 'Checkout branch?'),
+      tr(`Pindah ke branch ${branch}. Perubahan lokal yang bentrok bisa gagal checkout.`,
+         `Switch to branch ${branch}. Conflicting local changes can make checkout fail.`)))) return;
     const r = await gitRun(['checkout', branch], true, 'Checkout');
     if (r && r.exit === 0) { await loadDir(''); await refreshTabsFromDisk('Checkout'); }
   };
   const revertCommit = async (hash: string) => {
-    if (!(await approve('Revert commit?', `Membuat commit revert untuk ${hash}.`))) return;
+    if (!(await approve(tr('Revert commit?', 'Revert commit?'),
+      tr(`Membuat commit revert untuk ${hash}.`, `Create a revert commit for ${hash}.`)))) return;
     const r = await gitRun(['revert', '--no-edit', hash], true, 'Revert');
     if (r && r.exit === 0) await refreshTabsFromDisk('Revert');
   };
   const stashOp = async (op: 'push' | 'pop') => {
-    if (!(await approve(op === 'push' ? 'Stash perubahan?' : 'Pop stash?',
-      op === 'push' ? 'Perubahan lokal disimpan ke stash dan working tree dibersihkan.' : 'Stash teratas diterapkan kembali ke working tree.'))) return;
+    if (!(await approve(op === 'push' ? tr('Stash perubahan?', 'Stash changes?') : tr('Pop stash?', 'Pop stash?'),
+      op === 'push'
+        ? tr('Perubahan lokal disimpan ke stash dan working tree dibersihkan.', 'Local changes are saved to the stash and the working tree is cleaned.')
+        : tr('Stash teratas diterapkan kembali ke working tree.', 'The top stash is applied back to the working tree.')))) return;
     const r = await gitRun(['stash', op], true, `Stash ${op}`);
     if (r && r.exit === 0) await refreshTabsFromDisk(`Stash ${op}`);
   };
   const pushPull = async (op: 'push' | 'pull') => {
-    if (!(await approve(`Git ${op}?`, op === 'push' ? 'Mengirim commit lokal ke remote.' : 'Mengambil dan menggabungkan perubahan dari remote.'))) return;
+    if (!(await approve(`Git ${op}?`, op === 'push'
+      ? tr('Mengirim commit lokal ke remote.', 'Send local commits to the remote.')
+      : tr('Mengambil dan menggabungkan perubahan dari remote.', 'Fetch and merge changes from the remote.')))) return;
     const r = await gitRun([op], true, `Git ${op}`);
     if (op === 'pull' && r && r.exit === 0) { await loadDir(''); await refreshTabsFromDisk('Pull'); }
   };
@@ -337,21 +355,21 @@ export default function Files() {
     }
   };
   const runReview = async () => {
-    if (!activeTab) { notify('Buka file dulu untuk dianalisis.'); return; }
+    if (!activeTab) { notify(tr('Buka file dulu untuk dianalisis.', 'Open a file first to analyze it.')); return; }
     const rel = activeTab.rel;
     const content = activeTab.content;
     try {
       const items = await bridge.analyzeCode(content);
       setReview({ rel, hash: hashString(content), items });
       setDismissed(new Set());
-    } catch (e) { notify(`Analisis gagal: ${(e as Error).message}`); }
+    } catch (e) { notify(tr(`Analisis gagal: ${(e as Error).message}`, `Analysis failed: ${(e as Error).message}`)); }
   };
   const reviewStale = !!review && (!activeTab || activeTab.rel !== review.rel
     || hashString(activeTab.content) !== review.hash);
   const applyFix = (f: AnalyzeFinding) => {
     if (!activeTab || !review || f.fix === undefined) return;
     if (activeTab.rel !== review.rel || hashString(activeTab.content) !== review.hash) {
-      notify('Apply fix nonaktif: tab/konten berubah sejak analisis. Jalankan Analyze lagi.');
+      notify(tr('Terapkan fix nonaktif: tab/konten berubah sejak analisis. Jalankan Analisis lagi.', 'Apply fix is disabled: the tab/content changed since analysis. Run Analyze again.'));
       return;
     }
     const lines = activeTab.content.split('\n');
@@ -366,13 +384,13 @@ export default function Files() {
       hash: hashString(nextContent),
       items: review.items.map((x) => (deletedLine && x.line > f.line ? { ...x, line: x.line - 1 } : x)),
     });
-    notify(`Fix diterapkan di ${review.rel} baris ${f.line} (belum disimpan — Ctrl+S).`);
+    notify(tr(`Fix diterapkan di ${review.rel} baris ${f.line} (belum disimpan — Ctrl+S).`, `Fix applied in ${review.rel} line ${f.line} (not saved yet — Ctrl+S).`));
   };
   const runBlame = async () => {
-    if (!activeTab) { notify('Buka file dulu.'); return; }
+    if (!activeTab) { notify(tr('Buka file dulu.', 'Open a file first.')); return; }
     const r = await bridge.git(project.path, ['blame', '--', activeTab.rel], false);
-    const body = r.stdout || r.stderr || '(tidak ada blame)';
-    setBlameText(bridge.isPreview() ? `[simulasi]\n${body}` : body);
+    const body = r.stdout || r.stderr || tr('(tidak ada blame)', '(no blame)');
+    setBlameText(bridge.isPreview() ? `${sim}\n${body}` : body);
   };
 
   const lineCount = activeTab ? activeTab.content.split('\n').length : 0;
@@ -382,24 +400,24 @@ export default function Files() {
   return (
     <div className="files-layout">
       <aside className="explorer">
-        <div className="row-between"><strong>Explorer</strong>
+        <div className="row-between"><strong>{tr('Penjelajah', 'Explorer')}</strong>
           <span>
-            <button className="icon-btn" title="New File" aria-label="File baru" onClick={() => void newFile()}><FilePlus size={15} /></button>
-            <button className="icon-btn" title="New Folder" aria-label="Folder baru" onClick={() => void newFolder()}><FolderPlus size={15} /></button>
-            <button className="icon-btn" title="Muat ulang" aria-label="Muat ulang explorer dan git" onClick={() => { void loadDir(''); void refreshGit(); }}><RefreshCw size={15} /></button>
+            <button className="icon-btn" title={tr('File Baru', 'New File')} aria-label={tr('File baru', 'New file')} onClick={() => void newFile()}><FilePlus size={15} /></button>
+            <button className="icon-btn" title={tr('Folder Baru', 'New Folder')} aria-label={tr('Folder baru', 'New folder')} onClick={() => void newFolder()}><FolderPlus size={15} /></button>
+            <button className="icon-btn" title={tr('Muat ulang', 'Reload')} aria-label={tr('Muat ulang penjelajah dan git', 'Reload explorer and git')} onClick={() => { void loadDir(''); void refreshGit(); }}><RefreshCw size={15} /></button>
           </span>
         </div>
-        <p className="hint mono">{project.path}{bridge.isPreview() ? ' [simulasi]' : ''}</p>
-        <div className="tree">{renderTree('', 0)}{!tree['']?.length && <p className="hint">Folder kosong / memuat…</p>}</div>
+        <p className="hint mono">{project.path}{bridge.isPreview() ? ` ${sim}` : ''}</p>
+        <div className="tree">{renderTree('', 0)}{!tree['']?.length && <p className="hint">{tr('Folder kosong / memuat…', 'Empty folder / loading…')}</p>}</div>
         <div className="explorer-ops">
-          <button className="btn btn-small" disabled={!selected} onClick={() => void renameSel()}><Pencil size={13} /> Rename</button>
-          <button className="btn btn-small" disabled={!selected} onClick={() => void duplicateSel()}><Copy size={13} /> Duplicate</button>
-          <button className="btn btn-small btn-danger" disabled={!selected} onClick={() => void deleteSel()}><Trash2 size={13} /> Delete</button>
+          <button className="btn btn-small" disabled={!selected} onClick={() => void renameSel()}><Pencil size={13} /> {tr('Ubah Nama', 'Rename')}</button>
+          <button className="btn btn-small" disabled={!selected} onClick={() => void duplicateSel()}><Copy size={13} /> {tr('Duplikat', 'Duplicate')}</button>
+          <button className="btn btn-small btn-danger" disabled={!selected} onClick={() => void deleteSel()}><Trash2 size={13} /> {tr('Hapus', 'Delete')}</button>
           <button className="btn btn-small" disabled={!selected} onClick={() => void bridge.revealInFolder(`${project.path}/${selected}`)
-            .then(() => notify('Folder dibuka di file manager.'))
-            .catch((e: Error) => notify(`Reveal gagal: ${e.message}`))}><ExternalLink size={13} /> Reveal</button>
+            .then(() => notify(tr('Folder dibuka di file manager.', 'Folder opened in the file manager.')))
+            .catch((e: Error) => notify(tr(`Tampilkan gagal: ${e.message}`, `Reveal failed: ${e.message}`)))}><ExternalLink size={13} /> {tr('Tampilkan', 'Reveal')}</button>
         </div>
-        <p className="hint">Editor ringan: textarea + nomor baris + highlight sederhana (tanpa Monaco, agar bundel kecil).</p>
+        <p className="hint">{tr('Editor ringan: textarea + nomor baris + highlight sederhana (tanpa Monaco, agar bundel kecil).', 'Lightweight editor: textarea + line numbers + simple highlighting (no Monaco, to keep the bundle small).')}</p>
       </aside>
 
       <section className="editor-area">
@@ -407,7 +425,7 @@ export default function Files() {
           {tabs.map((t) => (
             <span key={t.rel} className={`editor-tab${t.rel === activeRel ? ' active' : ''}`}
               role="button" tabIndex={0}
-              aria-label={`Buka tab ${t.rel}${t.content !== t.saved ? ' (belum disimpan)' : ''}${t.diskChanged ? ' (berubah di disk)' : ''}`}
+              aria-label={tr(`Buka tab ${t.rel}${t.content !== t.saved ? ' (belum disimpan)' : ''}${t.diskChanged ? ' (berubah di disk)' : ''}`, `Open tab ${t.rel}${t.content !== t.saved ? ' (unsaved)' : ''}${t.diskChanged ? ' (changed on disk)' : ''}`)}
               onKeyDown={(e) => {
                 if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
                   e.preventDefault(); setActiveRel(t.rel);
@@ -415,10 +433,11 @@ export default function Files() {
               }}
               onClick={() => setActiveRel(t.rel)}>
               {t.rel.split('/').pop()}{t.content !== t.saved ? ' ●' : ''}
-              {t.diskChanged && <Badge tone="warn">berubah di disk</Badge>}
-              <button className="icon-btn" aria-label={`Tutup ${t.rel}`} onClick={async (e) => {
+              {t.diskChanged && <Badge tone="warn">{tr('berubah di disk', 'changed on disk')}</Badge>}
+              <button className="icon-btn" aria-label={tr(`Tutup ${t.rel}`, `Close ${t.rel}`)} onClick={async (e) => {
                 e.stopPropagation();
-                if (t.content !== t.saved && !(await approve('Tutup tab kotor?', `${t.rel} punya perubahan belum disimpan. Tutup dan buang perubahan?`))) return;
+                if (t.content !== t.saved && !(await approve(tr('Tutup tab belum disimpan?', 'Close unsaved tab?'),
+                    tr(`${t.rel} punya perubahan belum disimpan. Tutup dan buang perubahan?`, `${t.rel} has unsaved changes. Close and discard them?`)))) return;
                 setTabs((ts) => ts.filter((x) => x.rel !== t.rel));
                 setActiveRel((r) => (r === t.rel ? (tabsRef.current.find((x) => x.rel !== t.rel)?.rel ?? '') : r));
               }}><X size={12} /></button>
@@ -427,13 +446,13 @@ export default function Files() {
           <span className="spacer" />
           {activeTab?.rel.endsWith('.md') && (
             <span className="row">
-              <button className={`btn btn-small${mdMode === 'edit' ? ' btn-accent' : ''}`} onClick={() => setMdMode('edit')}><Code2 size={13} /> Edit</button>
-              <button className={`btn btn-small${mdMode === 'preview' ? ' btn-accent' : ''}`} onClick={() => setMdMode('preview')}><Eye size={13} /> Preview</button>
-              <button className={`btn btn-small${mdMode === 'split' ? ' btn-accent' : ''}`} onClick={() => setMdMode('split')}>Split</button>
+              <button className={`btn btn-small${mdMode === 'edit' ? ' btn-accent' : ''}`} onClick={() => setMdMode('edit')}><Code2 size={13} /> {tr('Ubah', 'Edit')}</button>
+              <button className={`btn btn-small${mdMode === 'preview' ? ' btn-accent' : ''}`} onClick={() => setMdMode('preview')}><Eye size={13} /> {tr('Pratinjau', 'Preview')}</button>
+              <button className={`btn btn-small${mdMode === 'split' ? ' btn-accent' : ''}`} onClick={() => setMdMode('split')}>{tr('Belah', 'Split')}</button>
             </span>
           )}
-          <button className="btn btn-small" disabled={!activeTab} onClick={sendToChat} title="Ctrl+Shift+L"><MessageSquarePlus size={13} /> Ke Chat</button>
-          <button className="btn btn-small btn-accent" disabled={!activeTab} onClick={() => void saveActive()} title="Ctrl+S"><Save size={13} /> Simpan</button>
+          <button className="btn btn-small" disabled={!activeTab} onClick={sendToChat} title="Ctrl+Shift+L"><MessageSquarePlus size={13} /> {tr('Ke Chat', 'To Chat')}</button>
+          <button className="btn btn-small btn-accent" disabled={!activeTab} onClick={() => void saveActive()} title="Ctrl+S"><Save size={13} /> {tr('Simpan', 'Save')}</button>
         </div>
 
         {activeTab ? (
@@ -444,7 +463,7 @@ export default function Files() {
                 <div className="code-wrap">
                   <pre ref={preRef} aria-hidden dangerouslySetInnerHTML={{ __html: highlight(activeTab.content) + '\n' }} />
                   <textarea ref={editorRef} spellCheck={false} value={activeTab.content}
-                    aria-label={`Editor ${activeTab.rel}`}
+                    aria-label={tr(`Editor ${activeTab.rel}`, `Editor ${activeTab.rel}`)}
                     onChange={(e) => setTabs((ts) => ts.map((t) => t.rel === activeTab.rel ? { ...t, content: e.target.value } : t))}
                     onScroll={(e) => {
                       const ta = e.currentTarget;
@@ -458,14 +477,14 @@ export default function Files() {
               <div className="md-preview" dangerouslySetInnerHTML={{ __html: mdToHtml(activeTab.content) }} />
             )}
           </div>
-        ) : <Empty title="Tidak ada file terbuka">Klik file di explorer, atau cari dengan Ctrl+P.</Empty>}
+        ) : <Empty title={tr('Tidak ada file terbuka', 'No file open')}>{tr('Klik file di penjelajah, atau cari dengan Ctrl+P.', 'Click a file in the explorer, or search with Ctrl+P.')}</Empty>}
 
         <div className="panel-tabs">
-          {([['scm', 'Source Control'], ['graph', 'Git Graph'], ['search', 'Search'], ['review', 'Review'], ['blame', 'Blame']] as [Panel, string][]).map(([id, label]) => (
+          {([['scm', tr('Kontrol Sumber', 'Source Control')], ['graph', tr('Grafik Git', 'Git Graph')], ['search', tr('Pencarian', 'Search')], ['review', tr('Tinjauan', 'Review')], ['blame', 'Blame']] as [Panel, string][]).map(([id, label]) => (
             <button key={id} className={`btn btn-small${panel === id ? ' btn-accent' : ''}`} onClick={() => setPanel(id)}>{label}</button>
           ))}
           <span className="spacer" />
-          <button className="btn btn-small" onClick={() => void refreshGit()}><RefreshCw size={13} /> Refresh git</button>
+          <button className="btn btn-small" onClick={() => void refreshGit()}><RefreshCw size={13} /> {tr('Muat ulang git', 'Refresh git')}</button>
         </div>
 
         <div className="bottom-panel">
@@ -473,32 +492,32 @@ export default function Files() {
             <div>
               <div className="row">
                 <Search size={15} />
-                <input className="grow" aria-label="Cari isi proyek" placeholder="Cari isi proyek…" value={searchQ}
+                <input className="grow" aria-label={tr('Cari isi proyek', 'Search project content')} placeholder={tr('Cari isi proyek…', 'Search project content…')} value={searchQ}
                   onChange={(e) => setSearchQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void runSearch()} />
-                <button className="btn btn-small btn-accent" onClick={() => void runSearch()}>Cari</button>
+                <button className="btn btn-small btn-accent" onClick={() => void runSearch()}>{tr('Cari', 'Search')}</button>
               </div>
               {searchHits.map((h, i) => (
                 <button key={i} className="search-hit" onClick={() => void openFile(h.rel)}>
                   <span className="mono">{h.rel}{h.line ? `:${h.line}` : ''}</span> <span className="hint">{h.preview}</span>
                 </button>
               ))}
-              {bridge.isPreview() && <p className="hint">[simulasi] pencarian di data contoh pratinjau.</p>}
-              {searchState === 'loading' && <p className="hint">Mencari…</p>}
-              {searchState === 'error' && <p className="hint">Pencarian gagal: {searchError}</p>}
-              {searchState === 'done' && !searchHits.length && <p className="hint">Tidak ada hasil untuk pencarian itu.</p>}
-              {searchState === 'idle' && <p className="hint">Belum dicari.</p>}
+              {bridge.isPreview() && <p className="hint">{sim} {tr('pencarian di data contoh pratinjau.', 'searching preview sample data.')}</p>}
+              {searchState === 'loading' && <p className="hint">{tr('Mencari…', 'Searching…')}</p>}
+              {searchState === 'error' && <p className="hint">{tr('Pencarian gagal:', 'Search failed:')} {searchError}</p>}
+              {searchState === 'done' && !searchHits.length && <p className="hint">{tr('Tidak ada hasil untuk pencarian itu.', 'No results for that search.')}</p>}
+              {searchState === 'idle' && <p className="hint">{tr('Belum dicari.', 'Not searched yet.')}</p>}
             </div>
           )}
 
           {panel === 'scm' && (
             isRepo === null ? (
               <div>
-                <p>Status repository belum diketahui{bridge.isPreview() ? ' [simulasi]' : ''} — belum bisa disimpulkan working tree bersih atau bukan.</p>
-                <button className="btn btn-small" onClick={() => void refreshGit()}><RefreshCw size={13} /> Periksa status git</button>
+                <p>{tr('Status repository belum diketahui', 'Repository status unknown')}{bridge.isPreview() ? ` ${sim}` : ''} {tr('— belum bisa disimpulkan working tree bersih atau bukan.', '— cannot yet tell whether the working tree is clean.')}</p>
+                <button className="btn btn-small" onClick={() => void refreshGit()}><RefreshCw size={13} /> {tr('Periksa status git', 'Check git status')}</button>
               </div>
             ) : isRepo === false ? (
               <div>
-                <p>Folder ini belum repository git.</p>
+                <p>{tr('Folder ini belum repository git.', 'This folder is not a git repository yet.')}</p>
                 <button className="btn btn-accent btn-small" onClick={() => void gitRun(['init'], false, 'Git init')}><GitBranch size={14} /> Git init</button>
               </div>
             ) : (
@@ -521,18 +540,18 @@ export default function Files() {
                       <button className="btn btn-small btn-danger" onClick={() => void discard(s.path, s.x === '?')}>Discard</button>
                     </div>
                   ))}
-                  {!gitStatus.length && <p className="hint">Working tree bersih{bridge.isPreview() ? ' [simulasi]' : ''}.</p>}
-                  <Field label="Pesan commit">
+                  {!gitStatus.length && <p className="hint">{tr('Working tree bersih', 'Working tree clean')}{bridge.isPreview() ? ` ${sim}` : ''}.</p>}
+                  <Field label={tr('Pesan commit', 'Commit message')}>
                     <input value={commitMsg} onChange={(e) => setCommitMsg(e.target.value)} placeholder="feat: …" />
                   </Field>
                   <div className="row-wrap">
-                    <button className="btn btn-small btn-accent" disabled={isRepo !== true} onClick={() => void commit()}>Commit (persetujuan)</button>
+                    <button className="btn btn-small btn-accent" disabled={isRepo !== true} onClick={() => void commit()}>Commit ({tr('persetujuan', 'approval')})</button>
                     <button className="btn btn-small" disabled={isRepo !== true} onClick={() => void gitRun(['fetch'], false, 'Fetch')}>Fetch</button>
                     <button className="btn btn-small" disabled={isRepo !== true} onClick={() => void pushPull('pull')}>Pull</button>
                     <button className="btn btn-small" disabled={isRepo !== true} onClick={() => void pushPull('push')}>Push</button>
                   </div>
                 </div>
-                <pre className="log-box">{diffText || 'Klik file untuk melihat diff.'}</pre>
+                <pre className="log-box">{diffText || tr('Klik file untuk melihat diff.', 'Click a file to see its diff.')}</pre>
               </div>
             )
           )}
@@ -540,25 +559,25 @@ export default function Files() {
           {panel === 'graph' && (
             <div className="scm-grid">
               <div>
-                <h4><History size={14} /> Riwayat{bridge.isPreview() ? ' [simulasi]' : ''}</h4>
-                {isRepo === null && <p className="hint">Status repository belum diketahui.</p>}
+                <h4><History size={14} /> {tr('Riwayat', 'History')}{bridge.isPreview() ? ` ${sim}` : ''}</h4>
+                {isRepo === null && <p className="hint">{tr('Status repository belum diketahui.', 'Repository status unknown.')}</p>}
                 {graphLines.map((l, i) => {
                   const hash = /[0-9a-f]{7,40}/.exec(l)?.[0];
                   return (
                     <div key={i} className="row">
                       <button className="link-btn grow mono graph-line" disabled={!hash}
-                        onClick={async () => { const r = await bridge.git(project.path, ['show', '--stat', hash!], false); const body = r.stdout || r.stderr; setCommitDetail(bridge.isPreview() ? `[simulasi]\n${body}` : body); }}>{l}</button>
+                        onClick={async () => { const r = await bridge.git(project.path, ['show', '--stat', hash!], false); const body = r.stdout || r.stderr; setCommitDetail(bridge.isPreview() ? `${sim}\n${body}` : body); }}>{l}</button>
                       {hash && <button className="btn btn-small" disabled={isRepo !== true} onClick={() => void revertCommit(hash)}>Revert</button>}
                     </div>
                   );
                 })}
-                {!graphLines.length && <p className="hint">Belum ada commit / bukan repo.</p>}
+                {!graphLines.length && <p className="hint">{tr('Belum ada commit / bukan repo.', 'No commits yet / not a repo.')}</p>}
                 <h4>Branch</h4>
                 <div className="row-wrap">
                   {branches.map((b) => {
                     const name = b.replace(/^\*\s*/, '');
                     return <button key={b} className="btn btn-small" disabled={b.startsWith('*') || isRepo !== true} onClick={() => void checkout(name)}>
-                      <GitBranch size={12} /> {name}{b.startsWith('*') ? ' (aktif)' : ''}</button>;
+                      <GitBranch size={12} /> {name}{b.startsWith('*') ? tr(' (aktif)', ' (active)') : ''}</button>;
                   })}
                 </div>
                 <h4>Stash</h4>
@@ -568,7 +587,7 @@ export default function Files() {
                   <button className="btn btn-small" disabled={isRepo !== true} onClick={() => void stashOp('pop')}>Stash pop</button>
                 </div>
               </div>
-              <pre className="log-box">{commitDetail || 'Klik commit untuk detail (git show --stat).'}</pre>
+              <pre className="log-box">{commitDetail || tr('Klik commit untuk detail (git show --stat).', 'Click a commit for details (git show --stat).')}</pre>
             </div>
           )}
 
@@ -576,36 +595,36 @@ export default function Files() {
             <div>
               <div className="row">
                 <ShieldCheck size={15} />
-                <span className="grow">Analisis aturan lokal untuk file terbuka{activeTab ? `: ${activeTab.rel}` : ''} (secret, eval, console.log, TODO, innerHTML).{bridge.isPreview() ? ' [simulasi]' : ''}</span>
-                <button className="btn btn-small btn-accent" onClick={() => void runReview()}>Analyze</button>
+                <span className="grow">{tr('Analisis aturan lokal untuk file terbuka', 'Local rule analysis for the open file')}{activeTab ? `: ${activeTab.rel}` : ''} (secret, eval, console.log, TODO, innerHTML).{bridge.isPreview() ? ` ${sim}` : ''}</span>
+                <button className="btn btn-small btn-accent" onClick={() => void runReview()}>{tr('Analisis', 'Analyze')}</button>
               </div>
               {review && (
                 <p className="hint">
-                  Temuan untuk <span className="mono">{review.rel}</span> (hash konten {review.hash}).
-                  {reviewStale ? ' Tab/konten berubah sejak analisis — Apply fix nonaktif, jalankan Analyze lagi.' : ''}
+                  {tr('Temuan untuk', 'Findings for')} <span className="mono">{review.rel}</span> ({tr('hash konten', 'content hash')} {review.hash}).
+                  {reviewStale ? tr(' Tab/konten berubah sejak analisis — Terapkan fix nonaktif, jalankan Analisis lagi.', ' The tab/content changed since analysis — Apply fix is disabled, run Analyze again.') : ''}
                 </p>
               )}
               {(review?.items ?? []).filter((f) => !dismissed.has(`${f.line}:${f.rule}`)).map((f, i) => (
                 <div key={i} className="row finding">
-                  <Badge tone={f.severity === 'tinggi' ? 'danger' : f.severity === 'sedang' ? 'warn' : 'info'}>{f.severity}</Badge>
-                  <span className="grow">{review?.rel} baris {f.line} · <code>{f.rule}</code> — {f.message}</span>
+                  <Badge tone={f.severity === 'tinggi' ? 'danger' : f.severity === 'sedang' ? 'warn' : 'info'}>{f.severity === 'tinggi' ? tr('tinggi', 'high') : f.severity === 'sedang' ? tr('sedang', 'medium') : f.severity === 'rendah' ? tr('rendah', 'low') : f.severity}</Badge>
+                  <span className="grow">{review?.rel} {tr('baris', 'line')} {f.line} · <code>{f.rule}</code> — {f.message}</span>
                   {f.fix !== undefined && (
                     <button className="btn btn-small" disabled={reviewStale}
-                      title={reviewStale ? 'Tab/konten berubah sejak analisis' : undefined}
-                      onClick={() => applyFix(f)}>Apply fix</button>
+                      title={reviewStale ? tr('Tab/konten berubah sejak analisis', 'Tab/content changed since analysis') : undefined}
+                      onClick={() => applyFix(f)}>{tr('Terapkan fix', 'Apply fix')}</button>
                   )}
-                  <button className="btn btn-small" onClick={() => setDismissed(new Set(dismissed).add(`${f.line}:${f.rule}`))}>Dismiss</button>
+                  <button className="btn btn-small" onClick={() => setDismissed(new Set(dismissed).add(`${f.line}:${f.rule}`))}>{tr('Abaikan', 'Dismiss')}</button>
                 </div>
               ))}
-              {!review && <p className="hint">Belum dianalisis.</p>}
-              {review && !review.items.length && <p className="hint">Tidak ada temuan untuk {review.rel}.</p>}
+              {!review && <p className="hint">{tr('Belum dianalisis.', 'Not analyzed yet.')}</p>}
+              {review && !review.items.length && <p className="hint">{tr('Tidak ada temuan untuk', 'No findings for')} {review.rel}.</p>}
             </div>
           )}
 
           {panel === 'blame' && (
             <div>
-              <button className="btn btn-small btn-accent" onClick={() => void runBlame()}>Blame file terbuka</button>
-              <pre className="log-box">{blameText || 'Hasil git blame tampil di sini.'}</pre>
+              <button className="btn btn-small btn-accent" onClick={() => void runBlame()}>{tr('Blame file terbuka', 'Blame the open file')}</button>
+              <pre className="log-box">{blameText || tr('Hasil git blame tampil di sini.', 'Git blame output appears here.')}</pre>
             </div>
           )}
         </div>

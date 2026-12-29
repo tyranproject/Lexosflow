@@ -1,10 +1,13 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useContext, useEffect, useRef } from 'react';
+import { Ctx } from '../ctx';
 import { X } from 'lucide-react';
 
 /* Tumpukan modal terbuka: hanya modal teratas yang merespons Escape/Tab. */
 const modalStack: symbol[] = [];
 
 export function Modal(props: { title: string; onClose: () => void; children: React.ReactNode; wide?: boolean }) {
+  const app = useContext(Ctx);
+  const L = app?.state.settings.language === 'en' ? { close: 'Close' } : { close: 'Tutup' };
   const dialogRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(props.onClose);
   onCloseRef.current = props.onClose;
@@ -20,7 +23,7 @@ export function Modal(props: { title: string; onClose: () => void; children: Rea
         'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [href], [tabindex]:not([tabindex="-1"])',
       ) ?? [],
     ).filter((el) => el.offsetParent !== null || el === document.activeElement);
-    const initial = focusables().find((el) => el.getAttribute('aria-label') !== 'Tutup') ?? focusables()[0];
+    const initial = focusables().find((el) => el.getAttribute('aria-label') !== 'Tutup' && el.getAttribute('aria-label') !== 'Close') ?? focusables()[0];
     (initial ?? dialog)?.focus();
 
     const onKey = (e: KeyboardEvent) => {
@@ -59,7 +62,7 @@ export function Modal(props: { title: string; onClose: () => void; children: Rea
         role="dialog" aria-modal="true" aria-label={props.title}>
         <div className="modal-head">
           <h3>{props.title}</h3>
-          <button className="icon-btn" onClick={props.onClose} aria-label="Tutup"><X size={16} /></button>
+          <button className="icon-btn" onClick={props.onClose} aria-label={L.close}><X size={16} /></button>
         </div>
         <div className="modal-body">{props.children}</div>
       </div>
