@@ -21,6 +21,8 @@ export function DeleteSecret(arg1:string):Promise<void>;
 
 export function DetectCLI(arg1:string):Promise<string>;
 
+export function EmbedTexts(arg1:string):Promise<string>;
+
 export function EnsureSampleProject():Promise<string>;
 
 export function ExportState():Promise<string>;
@@ -38,6 +40,8 @@ export function Git(arg1:string,arg2:string,arg3:boolean):Promise<string>;
 export function HasSecret(arg1:string):Promise<boolean>;
 
 export function ImportState():Promise<string>;
+
+export function KillPTY(arg1:string):Promise<void>;
 
 export function KillProcess(arg1:string):Promise<void>;
 
@@ -67,6 +71,8 @@ export function PickFolder():Promise<string>;
 
 export function ReadFile(arg1:string,arg2:string):Promise<string>;
 
+export function ResizePTY(arg1:string,arg2:number,arg3:number):Promise<void>;
+
 export function RevealInFolder(arg1:string):Promise<void>;
 
 export function RunHarness(arg1:string,arg2:string,arg3:string,arg4:string):Promise<void>;
@@ -79,8 +85,12 @@ export function SearchFiles(arg1:string,arg2:string,arg3:string):Promise<string>
 
 export function SetSecret(arg1:string,arg2:string):Promise<void>;
 
+export function StartPTY(arg1:string,arg2:string,arg3:string,arg4:number,arg5:number):Promise<string>;
+
 export function StartProcess(arg1:string,arg2:string,arg3:string,arg4:string,arg5:string):Promise<void>;
 
 export function TestConnection(arg1:string,arg2:string,arg3:string):Promise<string>;
 
 export function WriteFile(arg1:string,arg2:string,arg3:string):Promise<void>;
+
+export function WritePTY(arg1:string,arg2:string):Promise<void>;

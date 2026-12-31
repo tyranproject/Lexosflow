@@ -31,7 +31,7 @@ import (
 )
 
 // Version adalah versi aplikasi Lexosflow.
-const Version = "2.5.3"
+const Version = "2.6.0"
 
 // App adalah binding Wails (window.go.main.App). Semua method bertukar JSON
 // string sesuai CONTRACT.md; kegagalan dikembalikan sebagai error.
@@ -125,6 +125,7 @@ func (a *App) shutdown(context.Context) {
 	_ = a.CancelChat()
 	_ = a.mcp.Stop()
 	a.procs.KillAll()
+	proc.KillAllPTY()
 }
 
 // emit meneruskan event ke frontend; aman dipanggil sebelum startup (dibuang).
@@ -1215,4 +1216,64 @@ func versionPart(part string) int {
 		return 0
 	}
 	return n
+}
+
+// --- Terminal PTY penuh (v2.6.0) & embedding ---
+
+// StartPTY memulai shell interaktif persisten per tab terminal di atas
+// PTY sungguhan (ConPTY di Windows, PTY Unix di Linux/macOS). Output
+// mentah mengalir ke event "pty:<id>" {"type":"data"|"exit",...}.
+// Mengembalikan JSON {"mode":"pty"|"fallback","shell":<id shell>}:
+// "fallback" berarti PTY gagal dan shell berjalan persisten lewat pipa
+// (bukan TTY) — UI wajib melabelinya, bukan menyamarkannya sebagai PTY.
+func (a *App) StartPTY(id, cwd, shell string, cols, rows int) (string, error) {
+	if err := requireNonEmpty("id terminal", id); err != nil {
+		return "", err
+	}
+	mode, err := proc.StartPTY(a.emit, id, cwd, shell, cols, rows)
+	if err != nil {
+		return "", err
+	}
+	return jsonString(map[string]any{"mode": mode, "shell": shell})
+}
+
+// WritePTY meneruskan input pengguna (ketikan/paste/Ctrl+C) ke shell
+// persisten id.
+func (a *App) WritePTY(id, data string) error {
+	if err := requireNonEmpty("id terminal", id); err != nil {
+		return err
+	}
+	return proc.WritePTY(id, data)
+}
+
+// ResizePTY mengubah ukuran terminal PTY id (kolom x baris).
+func (a *App) ResizePTY(id string, cols, rows int) error {
+	if err := requireNonEmpty("id terminal", id); err != nil {
+		return err
+	}
+	return proc.ResizePTY(id, cols, rows)
+}
+
+// KillPTY menghentikan shell persisten id beserta pohon anaknya; event
+// exit tetap dikirim ke "pty:<id>".
+func (a *App) KillPTY(id string) error {
+	if err := requireNonEmpty("id terminal", id); err != nil {
+		return err
+	}
+	return proc.KillPTY(id)
+}
+
+// EmbedTexts membuat embedding teks lewat provider OpenAI-compatible
+// (internal/chat). reqJSON: {baseURL, model, providerId?, texts:[...]};
+// API key diambil backend dari secret store per profil provider
+// (a.providerKey, fallback legacy) dan tidak pernah datang dari frontend.
+// Mengembalikan JSON hasil embedding dari chat.EmbedTexts apa adanya.
+func (a *App) EmbedTexts(reqJSON string) (string, error) {
+	if err := a.ready(); err != nil {
+		return "", err
+	}
+	if err := requireNonEmpty("permintaan embedding", reqJSON); err != nil {
+		return "", err
+	}
+	return chat.EmbedTexts(context.Background(), reqJSON, a.providerKey)
 }

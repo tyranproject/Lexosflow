@@ -7,21 +7,185 @@ import { useApp } from '../ctx';
 import { bridge, type DirEntry, type SearchHit, type AnalyzeFinding } from '../bridge';
 import { mdToHtml, hashString } from '../state';
 import { Badge, Empty, Field } from './ui';
+// Monaco terbundel lokal (tanpa CDN): pustaka dimuat dinamis saat panel
+// File pertama dibuka agar bundel awal tetap ringan; worker bahasa
+// dibundel Vite lewat ?worker dan hanya dibuat saat bahasanya dipakai.
+import type * as Monaco from 'monaco-editor';
+import EditorWorker from 'monaco-editor/editor/editor.worker?worker';
+import JsonWorker from 'monaco-editor/language/json/json.worker?worker';
+import CssWorker from 'monaco-editor/language/css/css.worker?worker';
+import HtmlWorker from 'monaco-editor/language/html/html.worker?worker';
+import TsWorker from 'monaco-editor/language/typescript/ts.worker?worker';
 
 interface Tab { rel: string; content: string; saved: string; diskChanged?: boolean }
 type Panel = 'scm' | 'graph' | 'review' | 'blame' | 'search';
+type MonacoApi = typeof Monaco;
 
-function highlight(code: string): string {
-  const esc = code.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
-  return esc.replace(
-    /(\/\/[^\n]*|#[^\n]*)|('(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`)|\b(const|let|var|function|return|import|from|export|default|if|else|for|while|new|class|await|async|type|interface)\b|\b(\d+(?:\.\d+)?)\b/g,
-    (m, comment, str, kw, num) => {
-      if (comment) return `<span class="tok-comment">${comment}</span>`;
-      if (str) return `<span class="tok-string">${str}</span>`;
-      if (kw) return `<span class="tok-kw">${kw}</span>`;
-      if (num) return `<span class="tok-num">${num}</span>`;
+/** Bahasa Monaco dari nama/ekstensi file; hanya id yang terdaftar di Monaco. */
+function languageOf(rel: string): string {
+  const name = rel.split('/').pop() ?? rel;
+  if (/^dockerfile(\..*)?$/i.test(name)) return 'dockerfile';
+  if (/^\.env(\..*)?$/i.test(name)) return 'ini';
+  const ext = name.includes('.') ? name.split('.').pop()!.toLowerCase() : '';
+  const map: Record<string, string> = {
+    ts: 'typescript', tsx: 'typescript', mts: 'typescript', cts: 'typescript',
+    js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript',
+    json: 'json', jsonc: 'json', css: 'css', scss: 'scss', less: 'less',
+    html: 'html', htm: 'html', vue: 'html', svelte: 'html',
+    md: 'markdown', markdown: 'markdown', mdx: 'mdx',
+    go: 'go', py: 'python', pyw: 'python', rs: 'rust', java: 'java',
+    c: 'cpp', h: 'cpp', cpp: 'cpp', cxx: 'cpp', hpp: 'cpp', cs: 'csharp',
+    php: 'php', rb: 'ruby', sh: 'shell', bash: 'shell', zsh: 'shell',
+    ps1: 'powershell', bat: 'bat', cmd: 'bat', yml: 'yaml', yaml: 'yaml',
+    toml: 'ini', ini: 'ini', cfg: 'ini', conf: 'ini', xml: 'xml', svg: 'xml',
+    sql: 'sql', kt: 'kotlin', kts: 'kotlin', swift: 'swift', dart: 'dart',
+    lua: 'lua', pl: 'perl', r: 'r', scala: 'scala', graphql: 'graphql',
+    gql: 'graphql', proto: 'protobuf', tf: 'hcl', tfvars: 'hcl',
+  };
+  return map[ext] ?? 'plaintext';
+}
+
+/** Bahasa UI untuk detail snippet (diperbarui komponen saat render). */
+let snippetLang: 'id' | 'en' = 'id';
+
+interface Snippet { label: string; detailId: string; detailEn: string; insert: string; langs: string[] }
+const JS = ['javascript', 'typescript'];
+const BRACE = ['javascript', 'typescript', 'java', 'cpp', 'csharp', 'php', 'rust', 'go', 'kotlin', 'swift', 'dart'];
+/** Snippet umum lokal (bukan AI): dilengkapi saran kata dari dokumen terbuka. */
+const SNIPPETS: Snippet[] = [
+  { label: 'fn', detailId: 'Deklarasi fungsi', detailEn: 'Function declaration', langs: JS, insert: 'function ${1:name}(${2:params}) {\n\t$0\n}' },
+  { label: 'afn', detailId: 'Fungsi async', detailEn: 'Async function', langs: JS, insert: 'async function ${1:name}(${2:params}) {\n\t$0\n}' },
+  { label: 'arrow', detailId: 'Fungsi panah', detailEn: 'Arrow function', langs: JS, insert: 'const ${1:name} = (${2:params}) => {\n\t$0\n};' },
+  { label: 'clog', detailId: 'console.log', detailEn: 'console.log', langs: JS, insert: 'console.log($0);' },
+  { label: 'imp', detailId: 'Impor modul', detailEn: 'Import module', langs: JS, insert: "import ${1:name} from '${2:module}';$0" },
+  { label: 'exp', detailId: 'Ekspor default', detailEn: 'Export default', langs: JS, insert: 'export default ${1:name};$0' },
+  { label: 'usestate', detailId: 'React useState', detailEn: 'React useState', langs: JS, insert: 'const [${1:value}, set${1/(.*)/${1:/capitalize}/}] = useState(${2:initial});$0' },
+  { label: 'useeffect', detailId: 'React useEffect', detailEn: 'React useEffect', langs: JS, insert: 'useEffect(() => {\n\t$0\n}, [${1:deps}]);' },
+  { label: 'interface', detailId: 'Interface TypeScript', detailEn: 'TypeScript interface', langs: ['typescript'], insert: 'interface ${1:Name} {\n\t${2:field}: ${3:string};\n}$0' },
+  { label: 'if', detailId: 'Percabangan if', detailEn: 'If statement', langs: BRACE, insert: 'if (${1:condition}) {\n\t$0\n}' },
+  { label: 'ifelse', detailId: 'Percabangan if-else', detailEn: 'If-else statement', langs: BRACE, insert: 'if (${1:condition}) {\n\t$2\n} else {\n\t$0\n}' },
+  { label: 'for', detailId: 'Perulangan for', detailEn: 'For loop', langs: BRACE.filter((l) => l !== 'go' && l !== 'rust' && l !== 'kotlin' && l !== 'swift'), insert: 'for (let ${1:i} = 0; ${1:i} < ${2:count}; ${1:i}++) {\n\t$0\n}' },
+  { label: 'forof', detailId: 'Perulangan for-of', detailEn: 'For-of loop', langs: JS, insert: 'for (const ${1:item} of ${2:items}) {\n\t$0\n}' },
+  { label: 'try', detailId: 'Try-catch', detailEn: 'Try-catch', langs: BRACE.filter((l) => l !== 'go' && l !== 'rust'), insert: 'try {\n\t$1\n} catch (${2:error}) {\n\t$0\n}' },
+  { label: 'class', detailId: 'Deklarasi class', detailEn: 'Class declaration', langs: ['javascript', 'typescript', 'java', 'csharp', 'php', 'kotlin', 'swift', 'dart'], insert: 'class ${1:Name} {\n\t$0\n}' },
+  { label: 'func', detailId: 'Fungsi Go', detailEn: 'Go function', langs: ['go'], insert: 'func ${1:name}(${2:params}) ${3:error} {\n\t$0\n}' },
+  { label: 'iferr', detailId: 'Cek error Go', detailEn: 'Go error check', langs: ['go'], insert: 'if err != nil {\n\treturn ${1:err}\n}$0' },
+  { label: 'forrange', detailId: 'Perulangan range Go', detailEn: 'Go range loop', langs: ['go'], insert: 'for ${1:i}, ${2:item} := range ${3:items} {\n\t$0\n}' },
+  { label: 'struct', detailId: 'Struct Go', detailEn: 'Go struct', langs: ['go'], insert: 'type ${1:Name} struct {\n\t${2:Field} ${3:string}\n}$0' },
+  { label: 'gomain', detailId: 'Program utama Go', detailEn: 'Go main program', langs: ['go'], insert: 'package main\n\nfunc main() {\n\t$0\n}' },
+  { label: 'def', detailId: 'Fungsi Python', detailEn: 'Python function', langs: ['python'], insert: 'def ${1:name}(${2:params}):\n\t$0' },
+  { label: 'pyclass', detailId: 'Class Python', detailEn: 'Python class', langs: ['python'], insert: 'class ${1:Name}:\n\tdef __init__(self${2:, args}):\n\t\t$0' },
+  { label: 'ifmain', detailId: 'Titik masuk Python', detailEn: 'Python entry point', langs: ['python'], insert: "if __name__ == '__main__':\n\t$0" },
+  { label: 'pyfor', detailId: 'Perulangan Python', detailEn: 'Python for loop', langs: ['python'], insert: 'for ${1:item} in ${2:items}:\n\t$0' },
+  { label: 'pytry', detailId: 'Try-except Python', detailEn: 'Python try-except', langs: ['python'], insert: 'try:\n\t$1\nexcept ${2:Exception} as ${3:error}:\n\t$0' },
+  { label: 'with', detailId: 'Blok with Python', detailEn: 'Python with block', langs: ['python'], insert: 'with ${1:expression} as ${2:name}:\n\t$0' },
+  { label: 'html5', detailId: 'Kerangka HTML5', detailEn: 'HTML5 boilerplate', langs: ['html'], insert: '<!DOCTYPE html>\n<html lang="${1:id}">\n<head>\n\t<meta charset="UTF-8">\n\t<meta name="viewport" content="width=device-width, initial-scale=1">\n\t<title>${2:Judul}</title>\n</head>\n<body>\n\t$0\n</body>\n</html>' },
+  { label: 'div', detailId: 'Elemen div', detailEn: 'Div element', langs: ['html'], insert: '<div class="${1:name}">\n\t$0\n</div>' },
+  { label: 'flexcenter', detailId: 'Flex rata tengah', detailEn: 'Flex centering', langs: ['css', 'scss', 'less'], insert: 'display: flex;\nalign-items: center;\njustify-content: center;$0' },
+  { label: 'media', detailId: 'Media query', detailEn: 'Media query', langs: ['css', 'scss', 'less'], insert: '@media (max-width: ${1:768}px) {\n\t$0\n}' },
+  { label: 'codefence', detailId: 'Blok kode Markdown', detailEn: 'Markdown code block', langs: ['markdown', 'mdx'], insert: '```${1:language}\n$0\n```' },
+  { label: 'mdlink', detailId: 'Tautan Markdown', detailEn: 'Markdown link', langs: ['markdown', 'mdx'], insert: '[${1:teks}](${2:url})$0' },
+  { label: 'shif', detailId: 'If shell', detailEn: 'Shell if', langs: ['shell'], insert: 'if [ ${1:condition} ]; then\n\t$0\nfi' },
+  { label: 'shfor', detailId: 'For shell', detailEn: 'Shell for loop', langs: ['shell'], insert: 'for ${1:item} in ${2:items}; do\n\t$0\ndone' },
+  { label: 'select', detailId: 'Query SELECT', detailEn: 'SELECT query', langs: ['sql'], insert: 'SELECT ${1:*}\nFROM ${2:table}\nWHERE ${3:condition};$0' },
+  { label: 'insert', detailId: 'Query INSERT', detailEn: 'INSERT query', langs: ['sql'], insert: 'INSERT INTO ${1:table} (${2:columns})\nVALUES (${3:values});$0' },
+];
+
+/**
+ * Tema Monaco mengikuti tema aplikasi; latar editor transparan agar
+ * permukaan kaca (.code-editor / --glass-code) tetap terlihat, sedangkan
+ * widget saran/hover dibuat cukup pekat agar terbaca di atas latar apa pun.
+ */
+function defineThemes(m: MonacoApi) {
+  m.editor.defineTheme('lexos-dark', {
+    base: 'vs-dark', inherit: true, rules: [],
+    colors: {
+      'editor.background': '#00000000', 'editorGutter.background': '#00000000',
+      'minimap.background': '#00000000',
+      'editor.foreground': '#e6e8ee', 'editorCursor.foreground': '#7c9aff',
+      'editorLineNumber.foreground': '#8b94a7', 'editorLineNumber.activeForeground': '#e6e8ee',
+      'editor.lineHighlightBackground': '#ffffff0d', 'editor.lineHighlightBorder': '#00000000',
+      'editor.selectionBackground': '#7c9aff59', 'editor.inactiveSelectionBackground': '#7c9aff2e',
+      'editorIndentGuide.background1': '#ffffff14', 'editorIndentGuide.activeBackground1': '#ffffff33',
+      'editorWhitespace.foreground': '#ffffff2e',
+      'editorWidget.background': '#1c1f26f5', 'editorWidget.border': '#ffffff2e',
+      'editorSuggestWidget.background': '#1c1f26f5', 'editorSuggestWidget.border': '#ffffff2e',
+      'editorSuggestWidget.foreground': '#e6e8ee', 'editorSuggestWidget.selectedBackground': '#2a3350',
+      'editorHoverWidget.background': '#1c1f26f5', 'editorHoverWidget.border': '#ffffff2e',
+      'input.background': '#12141af5', 'input.foreground': '#e6e8ee', 'input.border': '#ffffff2e',
+      'list.hoverBackground': '#ffffff14', 'list.focusBackground': '#2a3350',
+      'scrollbarSlider.background': '#ffffff26', 'scrollbarSlider.hoverBackground': '#ffffff40',
+      'scrollbarSlider.activeBackground': '#ffffff59',
+      'editorOverviewRuler.border': '#00000000',
+    },
+  });
+  m.editor.defineTheme('lexos-light', {
+    base: 'vs', inherit: true, rules: [],
+    colors: {
+      'editor.background': '#00000000', 'editorGutter.background': '#00000000',
+      'minimap.background': '#00000000',
+      'editor.foreground': '#161a23', 'editorCursor.foreground': '#2f56c4',
+      'editorLineNumber.foreground': '#55627a', 'editorLineNumber.activeForeground': '#161a23',
+      'editor.lineHighlightBackground': '#2f56c40f', 'editor.lineHighlightBorder': '#00000000',
+      'editor.selectionBackground': '#2f56c447', 'editor.inactiveSelectionBackground': '#2f56c424',
+      'editorIndentGuide.background1': '#161a2314', 'editorIndentGuide.activeBackground1': '#161a2333',
+      'editorWhitespace.foreground': '#161a232e',
+      'editorWidget.background': '#fffffff5', 'editorWidget.border': '#7887a54d',
+      'editorSuggestWidget.background': '#fffffff5', 'editorSuggestWidget.border': '#7887a54d',
+      'editorSuggestWidget.foreground': '#161a23', 'editorSuggestWidget.selectedBackground': '#dbe4fb',
+      'editorHoverWidget.background': '#fffffff5', 'editorHoverWidget.border': '#7887a54d',
+      'input.background': '#fffffff5', 'input.foreground': '#161a23', 'input.border': '#7887a54d',
+      'list.hoverBackground': '#161a230f', 'list.focusBackground': '#dbe4fb',
+      'scrollbarSlider.background': '#5a6e9626', 'scrollbarSlider.hoverBackground': '#5a6e9640',
+      'scrollbarSlider.activeBackground': '#5a6e9659',
+      'editorOverviewRuler.border': '#00000000',
+    },
+  });
+}
+
+function registerSnippets(m: MonacoApi) {
+  const langs = [...new Set(SNIPPETS.flatMap((s) => s.langs))];
+  m.languages.registerCompletionItemProvider(langs, {
+    provideCompletionItems(model, position) {
+      const word = model.getWordUntilPosition(position);
+      const range = {
+        startLineNumber: position.lineNumber, endLineNumber: position.lineNumber,
+        startColumn: word.startColumn, endColumn: word.endColumn,
+      };
+      const languageId = model.getLanguageId();
+      return {
+        suggestions: SNIPPETS.filter((s) => s.langs.includes(languageId)).map((s) => ({
+          label: s.label,
+          kind: m.languages.CompletionItemKind.Snippet,
+          detail: snippetLang === 'en' ? s.detailEn : s.detailId,
+          insertText: s.insert,
+          insertTextRules: m.languages.CompletionItemInsertTextRule.InsertAsSnippet,
+          range, sortText: `~${s.label}`,
+        })),
+      };
+    },
+  });
+}
+
+let monacoPromise: Promise<MonacoApi> | null = null;
+function loadMonaco(): Promise<MonacoApi> {
+  if (!monacoPromise) {
+    (self as unknown as { MonacoEnvironment?: Monaco.Environment }).MonacoEnvironment = {
+      getWorker: (_workerId, label) => {
+        if (label === 'json') return new JsonWorker();
+        if (label === 'css' || label === 'scss' || label === 'less') return new CssWorker();
+        if (label === 'html' || label === 'handlebars' || label === 'razor') return new HtmlWorker();
+        if (label === 'typescript' || label === 'javascript') return new TsWorker();
+        return new EditorWorker();
+      },
+    };
+    monacoPromise = import('monaco-editor').then((m) => {
+      defineThemes(m);
+      registerSnippets(m);
       return m;
     });
+  }
+  return monacoPromise;
 }
 
 export default function Files() {
@@ -54,12 +218,18 @@ export default function Files() {
   const [searchState, setSearchState] = useState<'idle' | 'loading' | 'error' | 'done'>('idle');
   const [searchError, setSearchError] = useState('');
   const tabsRef = useRef<Tab[]>([]);
-  const editorRef = useRef<HTMLTextAreaElement>(null);
-  const preRef = useRef<HTMLPreElement>(null);
-  const gutterRef = useRef<HTMLDivElement>(null);
+  const monacoRef = useRef<MonacoApi | null>(null);
+  const editorHostRef = useRef<HTMLDivElement>(null);
+  const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
+  const modelsRef = useRef<Map<string, Monaco.editor.ITextModel>>(new Map());
+  const viewStatesRef = useRef<Map<string, Monaco.editor.ICodeEditorViewState | null>>(new Map());
+  const shownRelRef = useRef<string>('');
+  const [monacoReady, setMonacoReady] = useState(false);
+  const [monacoError, setMonacoError] = useState('');
 
   const activeTab = tabs.find((t) => t.rel === activeRel) ?? null;
   tabsRef.current = tabs;
+  snippetLang = lang;
 
   const loadDir = useCallback(async (rel: string) => {
     if (!project) return;
@@ -129,9 +299,12 @@ export default function Files() {
            `${activeTab.rel} changed on disk (e.g. checkout/pull/discard) since it was opened, and this tab has unsaved changes.\n\nSaving will OVERWRITE the disk version with the tab content. Continue?`));
       if (!ok) return;
     }
+    // Isi model Monaco adalah yang terbaru (state React bisa tertinggal
+    // satu render bila Ctrl+S ditekan tepat setelah mengetik).
+    const content = modelsRef.current.get(activeTab.rel)?.getValue() ?? activeTab.content;
     try {
-      await bridge.writeFile(project.path, activeTab.rel, activeTab.content);
-      setTabs((ts) => ts.map((t) => t.rel === activeTab.rel ? { ...t, saved: t.content, diskChanged: false } : t));
+      await bridge.writeFile(project.path, activeTab.rel, content);
+      setTabs((ts) => ts.map((t) => t.rel === activeTab.rel ? { ...t, content, saved: content, diskChanged: false } : t));
       notify(tr(`Tersimpan: ${activeTab.rel}`, `Saved: ${activeTab.rel}`));
       void refreshGit();
     } catch (e) { notify(tr(`Gagal menyimpan: ${(e as Error).message}`, `Failed to save: ${(e as Error).message}`)); }
@@ -139,12 +312,24 @@ export default function Files() {
 
   const sendToChat = useCallback(() => {
     if (!activeTab) return;
-    const ta = editorRef.current;
-    const sel = ta && ta.selectionStart !== ta.selectionEnd
-      ? activeTab.content.slice(ta.selectionStart, ta.selectionEnd) : activeTab.content;
+    const editor = editorRef.current;
+    const model = modelsRef.current.get(activeTab.rel);
+    const selection = editor?.getSelection();
+    const sel = model && selection && !selection.isEmpty()
+      ? model.getValueInRange(selection)
+      : (model?.getValue() ?? activeTab.content);
     setChatContext({ rel: activeTab.rel, content: sel });
     navigate('chat');
   }, [activeTab, setChatContext, navigate]);
+
+  // Perintah Monaco (Ctrl+S / Ctrl+Shift+L di dalam editor) memanggil
+  // jalur yang sama dengan tombol & pintasan jendela di bawah.
+  const saveRef = useRef(saveActive);
+  saveRef.current = saveActive;
+  const sendToChatRef = useRef(sendToChat);
+  sendToChatRef.current = sendToChat;
+  const themeRef = useRef(state.settings.theme);
+  themeRef.current = state.settings.theme;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -154,6 +339,139 @@ export default function Files() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [saveActive, sendToChat]);
+
+  /**
+   * Samakan model Monaco dengan tab: model dibuat per tab (agar saran kata
+   * lintas dokumen & riwayat undo per file jalan), model tab tertutup
+   * dibuang, perubahan luar (muat ulang disk / Terapkan fix) diterapkan
+   * sebagai edit agar posisi kursor tidak meloncat. Ketikan di editor
+   * mengalir balik ke state tab lewat onDidChangeContent, jadi di sini
+   * isi yang sama tidak disentuh (tanpa loop).
+   */
+  const syncEditor = useCallback(() => {
+    const m = monacoRef.current;
+    const editor = editorRef.current;
+    if (!m || !editor) return;
+    const currentTabs = tabsRef.current;
+    const rels = new Set(currentTabs.map((t) => t.rel));
+    for (const [rel, model] of modelsRef.current) {
+      if (!rels.has(rel)) {
+        // Lepas dulu dari editor sebelum dibuang (tab ditutup/ganti proyek).
+        if (editor.getModel() === model) {
+          editor.setModel(null);
+          if (shownRelRef.current === rel) shownRelRef.current = '';
+        }
+        model.dispose();
+        modelsRef.current.delete(rel);
+        viewStatesRef.current.delete(rel);
+      }
+    }
+    for (const t of currentTabs) {
+      let model = modelsRef.current.get(t.rel);
+      if (!model || model.isDisposed()) {
+        const uri = m.Uri.parse(`file:///lexosflow/${t.rel.split('/').map(encodeURIComponent).join('/')}`);
+        model = m.editor.getModel(uri) ?? m.editor.createModel(t.content, languageOf(t.rel), uri);
+        modelsRef.current.set(t.rel, model);
+        const rel = t.rel;
+        const created = model;
+        created.onDidChangeContent(() => {
+          const value = created.getValue();
+          setTabs((ts) => ts.map((x) => (x.rel === rel && x.content !== value ? { ...x, content: value } : x)));
+        });
+      }
+      if (model.getValue() !== t.content) {
+        model.pushEditOperations(
+          editor.getModel() === model ? editor.getSelections() : null,
+          [{ range: model.getFullModelRange(), text: t.content }],
+          () => null,
+        );
+      }
+    }
+    const active = currentTabs.find((t) => t.rel === activeRel) ?? null;
+    if (!active) {
+      if (shownRelRef.current) viewStatesRef.current.set(shownRelRef.current, editor.saveViewState());
+      shownRelRef.current = '';
+      if (editor.getModel()) editor.setModel(null);
+      return;
+    }
+    const model = modelsRef.current.get(active.rel);
+    if (model && editor.getModel() !== model) {
+      if (shownRelRef.current) viewStatesRef.current.set(shownRelRef.current, editor.saveViewState());
+      editor.setModel(model);
+      const viewState = viewStatesRef.current.get(active.rel);
+      if (viewState) editor.restoreViewState(viewState);
+      shownRelRef.current = active.rel;
+    }
+    editor.updateOptions({ ariaLabel: tr(`Editor ${active.rel}`, `Editor ${active.rel}`) });
+  }, [activeRel, lang]);
+  const syncEditorRef = useRef(syncEditor);
+  syncEditorRef.current = syncEditor;
+
+  useEffect(() => { syncEditor(); }, [syncEditor, tabs, monacoReady]);
+
+  // Buat editor sekali per pemasangan panel; host selalu terpasang di DOM
+  // (disembunyikan saat tidak ada tab / pratinjau Markdown) agar instance
+  // dan model tidak hilang saat berganti mode. Bergantung pada ada/tidaknya
+  // proyek karena tanpa proyek host belum dirender.
+  const hasProject = !!project;
+  useEffect(() => {
+    if (!hasProject) return;
+    let cancelled = false;
+    loadMonaco().then((m) => {
+      if (cancelled || !editorHostRef.current || editorRef.current) return;
+      monacoRef.current = m;
+      const editor = m.editor.create(editorHostRef.current, {
+        model: null,
+        theme: themeRef.current === 'light' ? 'lexos-light' : 'lexos-dark',
+        automaticLayout: true,
+        lineNumbers: 'on',
+        minimap: { enabled: true },
+        fontFamily: '"Cascadia Code", Consolas, "JetBrains Mono", monospace',
+        fontSize: 13,
+        lineHeight: 20,
+        tabSize: 2,
+        detectIndentation: true,
+        wordWrap: 'off',
+        scrollBeyondLastLine: false,
+        renderWhitespace: 'selection',
+        bracketPairColorization: { enabled: true },
+        guides: { bracketPairs: true, indentation: true },
+        smoothScrolling: true,
+        padding: { top: 12, bottom: 12 },
+        glyphMargin: false,
+        overviewRulerBorder: false,
+        fixedOverflowWidgets: true,
+        // Autocomplete dasar lokal: saran kata dari semua dokumen terbuka
+        // + snippet umum terdaftar; tanpa AI.
+        wordBasedSuggestions: 'allDocuments',
+        quickSuggestions: { other: true, comments: false, strings: false },
+        suggestOnTriggerCharacters: true,
+        snippetSuggestions: 'inline',
+        tabCompletion: 'on',
+      });
+      editor.addCommand(m.KeyMod.CtrlCmd | m.KeyCode.KeyS, () => { void saveRef.current(); });
+      editor.addCommand(m.KeyMod.CtrlCmd | m.KeyMod.Shift | m.KeyCode.KeyL, () => { sendToChatRef.current(); });
+      editorRef.current = editor;
+      setMonacoReady(true);
+      syncEditorRef.current();
+    }).catch((e: Error) => {
+      if (!cancelled) setMonacoError(e.message);
+    });
+    return () => {
+      cancelled = true;
+      editorRef.current?.dispose();
+      editorRef.current = null;
+      for (const model of modelsRef.current.values()) model.dispose();
+      modelsRef.current.clear();
+      viewStatesRef.current.clear();
+      shownRelRef.current = '';
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasProject]);
+
+  useEffect(() => {
+    if (monacoReady) monacoRef.current?.editor.setTheme(state.settings.theme === 'light' ? 'lexos-light' : 'lexos-dark');
+  }, [monacoReady, state.settings.theme]);
 
   if (!project) return <Empty title={tr('Belum ada proyek aktif', 'No active project yet')}>{tr('Tambahkan proyek lewat pemilih proyek di bilah atas.', 'Add a project via the project picker in the top bar.')}</Empty>;
 
@@ -393,7 +711,6 @@ export default function Files() {
     setBlameText(bridge.isPreview() ? `${sim}\n${body}` : body);
   };
 
-  const lineCount = activeTab ? activeTab.content.split('\n').length : 0;
   const stagedList = gitStatus.filter((s) => s.x !== ' ' && s.x !== '?');
   const changesList = gitStatus.filter((s) => s.y !== ' ' || s.x === '?');
 
@@ -417,7 +734,7 @@ export default function Files() {
             .then(() => notify(tr('Folder dibuka di file manager.', 'Folder opened in the file manager.')))
             .catch((e: Error) => notify(tr(`Tampilkan gagal: ${e.message}`, `Reveal failed: ${e.message}`)))}><ExternalLink size={13} /> {tr('Tampilkan', 'Reveal')}</button>
         </div>
-        <p className="hint">{tr('Editor ringan: textarea + nomor baris + highlight sederhana (tanpa Monaco, agar bundel kecil).', 'Lightweight editor: textarea + line numbers + simple highlighting (no Monaco, to keep the bundle small).')}</p>
+        <p className="hint">{tr('Editor Monaco: highlight sintaks, minimap, saran kata & snippet (Ctrl+Space), Ctrl+S untuk menyimpan.', 'Monaco editor: syntax highlighting, minimap, word & snippet suggestions (Ctrl+Space), Ctrl+S to save.')}</p>
       </aside>
 
       <section className="editor-area">
@@ -455,29 +772,34 @@ export default function Files() {
           <button className="btn btn-small btn-accent" disabled={!activeTab} onClick={() => void saveActive()} title="Ctrl+S"><Save size={13} /> {tr('Simpan', 'Save')}</button>
         </div>
 
-        {activeTab ? (
-          <div className={`editor-split${mdMode === 'split' && activeTab.rel.endsWith('.md') ? ' split' : ''}`}>
-            {!(mdMode === 'preview' && activeTab.rel.endsWith('.md')) && (
-              <div className="code-editor">
-                <div className="gutter" ref={gutterRef}>{Array.from({ length: lineCount }, (_, i) => <div key={i}>{i + 1}</div>)}</div>
-                <div className="code-wrap">
-                  <pre ref={preRef} aria-hidden dangerouslySetInnerHTML={{ __html: highlight(activeTab.content) + '\n' }} />
-                  <textarea ref={editorRef} spellCheck={false} value={activeTab.content}
-                    aria-label={tr(`Editor ${activeTab.rel}`, `Editor ${activeTab.rel}`)}
-                    onChange={(e) => setTabs((ts) => ts.map((t) => t.rel === activeTab.rel ? { ...t, content: e.target.value } : t))}
-                    onScroll={(e) => {
-                      const ta = e.currentTarget;
-                      if (preRef.current) { preRef.current.scrollTop = ta.scrollTop; preRef.current.scrollLeft = ta.scrollLeft; }
-                      if (gutterRef.current) gutterRef.current.scrollTop = ta.scrollTop;
-                    }} />
-                </div>
-              </div>
-            )}
-            {(mdMode === 'preview' || mdMode === 'split') && activeTab.rel.endsWith('.md') && (
-              <div className="md-preview" dangerouslySetInnerHTML={{ __html: mdToHtml(activeTab.content) }} />
+        <div className={`editor-split${activeTab && mdMode === 'split' && activeTab.rel.endsWith('.md') ? ' split' : ''}`}>
+          {/* Host Monaco selalu terpasang (disembunyikan, bukan dilepas)
+              agar instance/model bertahan saat pratinjau Markdown atau
+              tidak ada tab; automaticLayout menyesuaikan saat tampil lagi. */}
+          <div className="code-editor"
+            style={{ display: activeTab && !(mdMode === 'preview' && activeTab.rel.endsWith('.md')) && !monacoError ? undefined : 'none' }}>
+            <div className="monaco-host" ref={editorHostRef}
+              role="textbox" aria-multiline="true"
+              aria-label={activeTab ? tr(`Editor ${activeTab.rel}`, `Editor ${activeTab.rel}`) : tr('Editor', 'Editor')} />
+            {activeTab && !monacoReady && !monacoError && (
+              <p className="editor-loading hint">{tr('Memuat editor…', 'Loading editor…')}</p>
             )}
           </div>
-        ) : <Empty title={tr('Tidak ada file terbuka', 'No file open')}>{tr('Klik file di penjelajah, atau cari dengan Ctrl+P.', 'Click a file in the explorer, or search with Ctrl+P.')}</Empty>}
+          {activeTab && monacoError && !(mdMode === 'preview' && activeTab.rel.endsWith('.md')) && (
+            <div className="code-editor editor-fallback">
+              <p className="hint">{tr(`Editor Monaco gagal dimuat (${monacoError}); memakai editor teks sederhana.`, `Monaco editor failed to load (${monacoError}); using a plain text editor.`)}</p>
+              <textarea spellCheck={false} value={activeTab.content}
+                aria-label={tr(`Editor ${activeTab.rel}`, `Editor ${activeTab.rel}`)}
+                onChange={(e) => setTabs((ts) => ts.map((t) => t.rel === activeTab.rel ? { ...t, content: e.target.value } : t))} />
+            </div>
+          )}
+          {activeTab && (mdMode === 'preview' || mdMode === 'split') && activeTab.rel.endsWith('.md') && (
+            <div className="md-preview" dangerouslySetInnerHTML={{ __html: mdToHtml(activeTab.content) }} />
+          )}
+          {!activeTab && (
+            <Empty title={tr('Tidak ada file terbuka', 'No file open')}>{tr('Klik file di penjelajah, atau cari dengan Ctrl+P.', 'Click a file in the explorer, or search with Ctrl+P.')}</Empty>
+          )}
+        </div>
 
         <div className="panel-tabs">
           {([['scm', tr('Kontrol Sumber', 'Source Control')], ['graph', tr('Grafik Git', 'Git Graph')], ['search', tr('Pencarian', 'Search')], ['review', tr('Tinjauan', 'Review')], ['blame', 'Blame']] as [Panel, string][]).map(([id, label]) => (

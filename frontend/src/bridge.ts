@@ -7,6 +7,14 @@ export interface DirEntry { name: string; rel: string; isDir: boolean; size: num
 export interface SearchHit { rel: string; line?: number; preview?: string }
 export interface GitResult { stdout: string; stderr: string; exit: number }
 export interface ProcEvent { type: 'stdout' | 'stderr' | 'exit'; data?: string; exit?: number }
+/** Event stream pty:<id> terminal PTY penuh (v2.6.0): data mentah
+ * (ANSI dipertahankan untuk xterm.js), diakhiri exit berkode proses. */
+export type PtyEvent = { type: 'data'; data: string } | { type: 'exit'; exit: number };
+/** Mode sesi terminal dari StartPTY: 'pty' sungguhan (ConPTY/PTY Unix)
+ * atau 'fallback' shell persisten lewat pipa — UI wajib melabeli fallback. */
+export type PtyMode = 'pty' | 'fallback';
+/** Hasil EmbedTexts backend: vektor seurutan dengan texts yang diminta. */
+export interface EmbedResult { embeddings: number[][]; model: string }
 /** Mode konteks proyek pada event done/error chat (kontrak v2.4.0). */
 export type ChatContextMode = 'tools' | 'fallback' | 'none';
 /** Aksi langkah nyata agent bawaan pada event progress (kontrak v2.4.0). */
@@ -120,6 +128,58 @@ function simulateProcess(id: string, command: string, eventPrefix: string) {
   demoTimers.set(id, timer);
 }
 
+
+/* ---------- Simulasi terminal PTY mode pratinjau ([simulasi]) ---------- */
+// Shell pura-pura persisten per id: echo ketikan, prompt, dan segelintir
+// perintah (echo/pwd/cd/clear/exit) agar xterm.js bisa dicoba di browser.
+// Semua keluaran berlabel [simulasi]; tidak ada proses sungguhan.
+interface DemoPty { cwd: string; line: string }
+const demoPtys = new Map<string, DemoPty>();
+function demoPtyEmit(id: string, data: string) {
+  emitLocal(`pty:${id}`, { type: 'data', data } satisfies PtyEvent);
+}
+function demoPtyStart(id: string, cwd: string) {
+  demoPtys.set(id, { cwd: cwd || DEMO_PROJECT_PATH, line: '' });
+  setTimeout(() => {
+    if (!demoPtys.has(id)) return;
+    demoPtyEmit(id, '[simulasi] Terminal pratinjau browser — bukan shell sungguhan.\r\n'
+      + '[simulasi] Coba: echo halo, pwd, cd src, clear, exit.\r\n$ ');
+  }, 60);
+}
+function demoPtyWrite(id: string, data: string) {
+  const sess = demoPtys.get(id);
+  if (!sess) throw new Error(`[simulasi] terminal ${id} tidak berjalan`);
+  for (const ch of data) {
+    if (ch === '\x03') { // Ctrl+C
+      sess.line = '';
+      demoPtyEmit(id, '^C\r\n$ ');
+    } else if (ch === '\r' || ch === '\n') {
+      const cmd = sess.line.trim();
+      sess.line = '';
+      demoPtyEmit(id, '\r\n');
+      if (cmd === 'exit') {
+        demoPtys.delete(id);
+        emitLocal(`pty:${id}`, { type: 'exit', exit: 0 } satisfies PtyEvent);
+        return;
+      }
+      if (/^echo\s+/.test(cmd)) demoPtyEmit(id, cmd.replace(/^echo\s+/, '').replace(/^["']|["']$/g, '') + '\r\n');
+      else if (cmd === 'pwd') demoPtyEmit(id, sess.cwd + '\r\n');
+      else if (/^cd(\s+.*)?$/.test(cmd)) {
+        const target = cmd.replace(/^cd\s*/, '');
+        if (target && target !== '..') sess.cwd = sess.cwd.replace(/\/$/, '') + '/' + target;
+        else if (target === '..') sess.cwd = sess.cwd.replace(/\/[^/]+$/, '') || '/';
+      } else if (cmd === 'clear') demoPtyEmit(id, '\x1b[2J\x1b[H');
+      else if (cmd) demoPtyEmit(id, `[simulasi] perintah dijalankan: ${cmd}\r\n`);
+      demoPtyEmit(id, '$ ');
+    } else if (ch === '\x7f') { // backspace
+      if (sess.line) { sess.line = sess.line.slice(0, -1); demoPtyEmit(id, '\b \b'); }
+    } else if (ch >= ' ') {
+      sess.line += ch;
+      demoPtyEmit(id, ch);
+    }
+  }
+}
+
 export function analyzeLocal(content: string): AnalyzeFinding[] {
   const out: AnalyzeFinding[] = [];
   content.split('\n').forEach((line, i) => {
@@ -179,7 +239,7 @@ export const bridge = {
 
   async appInfo(): Promise<AppInfo> {
     if (isWails()) return parse(await app().AppInfo(), {} as AppInfo);
-    return { version: '2.5.3-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
+    return { version: '2.6.0-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
       shells: [{ id: 'bash', label: 'bash (simulasi)', available: true }, { id: 'powershell', label: 'PowerShell (simulasi)', available: true }, { id: 'cmd', label: 'CMD (simulasi)', available: false }] };
   },
   async getState(): Promise<string> {
@@ -286,6 +346,42 @@ export const bridge = {
   async startProcess(id: string, cwd: string, shell: string, command: string, eventPrefix: string): Promise<void> {
     if (isWails()) { await app().StartProcess(id, cwd, shell, command, eventPrefix); return; }
     simulateProcess(id, command, eventPrefix);
+  },
+  /**
+   * Terminal PTY penuh (v2.6.0): mulai shell interaktif persisten untuk
+   * id; output mentah mengalir ke event pty:<id> (PtyEvent). Return mode
+   * 'pty' (ConPTY/PTY sungguhan) atau 'fallback' (shell persisten lewat
+   * pipa karena PTY gagal — labeli di UI). Pratinjau: simulasi berlabel.
+   */
+  async startPTY(id: string, cwd: string, shell: string, cols: number, rows: number): Promise<{ mode: PtyMode; shell: string }> {
+    if (isWails()) return parse(await app().StartPTY(id, cwd, shell, cols, rows), { mode: 'fallback' as PtyMode, shell });
+    demoPtyStart(id, cwd);
+    return { mode: 'fallback', shell };
+  },
+  /** Teruskan input (ketikan/paste/Ctrl+C) ke shell persisten id. */
+  async writePTY(id: string, data: string): Promise<void> {
+    if (isWails()) { await app().WritePTY(id, data); return; }
+    demoPtyWrite(id, data);
+  },
+  /** Ubah ukuran PTY id (kolom x baris) mengikuti ukuran xterm.js. */
+  async resizePTY(id: string, cols: number, rows: number): Promise<void> {
+    if (isWails()) { await app().ResizePTY(id, cols, rows); return; }
+    // [simulasi] tidak ada PTY sungguhan untuk diubah ukurannya.
+    void id; void cols; void rows;
+  },
+  /** Hentikan shell persisten id beserta pohon anaknya. */
+  async killPTY(id: string): Promise<void> {
+    if (isWails()) { await app().KillPTY(id); return; }
+    if (demoPtys.delete(id)) emitLocal(`pty:${id}`, { type: 'exit', exit: -1 } satisfies PtyEvent);
+  },
+  /**
+   * Embedding teks lewat binding EmbedTexts: reqJSON {baseURL, model,
+   * providerID, texts[]}; API key diambil backend dari secret store.
+   * Pratinjau: error berlabel [simulasi] — vektor tidak pernah dipalsukan.
+   */
+  async embedTexts(req: { baseURL: string; model: string; providerID?: string; texts: string[] }): Promise<EmbedResult> {
+    if (isWails()) return parse(await app().EmbedTexts(JSON.stringify(req)), { embeddings: [], model: req.model } as EmbedResult);
+    throw new Error('[simulasi] embedding hanya tersedia di aplikasi desktop; pratinjau memakai pencarian kata kunci');
   },
   async killProcess(id: string): Promise<void> {
     if (isWails()) { await app().KillProcess(id); return; }
@@ -504,7 +600,7 @@ export const bridge = {
     if (isWails()) return parse(await app().CheckUpdate(url), { ok: false, message: 'Tidak ada respons', updateAvailable: false });
     if (!url) return { ok: false, message: '[simulasi] URL update kosong — pemeriksaan nonaktif di pratinjau.', updateAvailable: false };
     await delay(300);
-    return { ok: true, latest: '2.5.3', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
+    return { ok: true, latest: '2.6.0', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
   },
   async listModels(baseURL: string, providerId: string): Promise<{ ok: boolean; models: string[]; message: string }> {
     if (isWails()) return parse(await app().ListModels(baseURL, providerId), { ok: false, models: [] as string[], message: 'Tidak ada respons' });

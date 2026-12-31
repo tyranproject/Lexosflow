@@ -99,11 +99,21 @@ terpasang di komputermu; setiap menjalankannya meminta persetujuanmu.
 
 ## Batas saat ini
 
-- Editor teks sederhana, bukan Monaco; belum ada autocomplete.
-- Terminal perintah satu-satu, bukan PTY penuh.
-- Memory memakai skor kata kunci lokal, bukan embedding.
-- PDF hasil scan tanpa lapisan teks tidak terbaca (tanpa OCR).
-- Belum ditandatangani digital; butuh WebView2 Runtime.
+- Editor memakai Monaco; belum ada LSP/autocomplete proyek.
+- Terminal PTY penuh untuk shell yang terdeteksi (PowerShell/CMD/WSL).
+- Memory memakai skor kata kunci lokal secara bawaan. Pencarian semantik
+  embedding bersifat opsional: hanya berjalan setelah toggle persetujuan
+  di menu Memory dinyalakan (teks memory dikirim ke provider aktif), dan
+  hanya bila provider mendukung endpoint `/embeddings`; bila tidak,
+  pencarian jatuh kembali ke kata kunci dan dilabeli apa adanya.
+- PDF hasil scan tanpa lapisan teks di-OCR di Windows dari gambar JPEG
+  tertanamnya (Windows.Media.Ocr, maks 20 halaman). Gambar tertanam
+  non-JPEG (mis. FlateDecode/CCITT/JBIG2), PDF yang sebagian halamannya
+  pindai, dan sistem non-Windows tidak ter-OCR; aplikasi menyatakannya
+  beserta saran tindak lanjut.
+- Belum ditandatangani digital (lihat [docs/SIGNING.md](docs/SIGNING.md));
+  butuh WebView2 Runtime — installer memeriksanya dan menawarkan unduh
+  resmi Microsoft bila belum ada, tidak membundelnya.
 
 ## Bangun dari sumber
 

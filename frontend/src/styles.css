@@ -334,21 +334,19 @@ button.chip-file-changed:hover { border-color: var(--accent); }
 .editor-tab.active { background: var(--accent-dark); border-color: var(--accent); }
 .editor-split { flex: 1; display: flex; min-height: 180px; }
 .editor-split.split > * { flex: 1; min-width: 0; }
-.code-editor { flex: 1; display: flex; min-height: 0; background: var(--editor-bg); }
-.gutter {
-  width: 48px; text-align: right; padding: 12px 10px 12px 0; color: var(--gutter); overflow: hidden;
-  font-family: var(--mono); font-size: 13px; line-height: 1.55; border-right: 1px solid var(--border); flex-shrink: 0;
+.code-editor { flex: 1; display: flex; min-height: 0; min-width: 0; position: relative; background: var(--editor-bg); }
+/* Monaco: latar transparan (tema lexos-dark/light) agar permukaan kaca
+   .code-editor terlihat; nomor baris/minimap/saran dari Monaco sendiri. */
+.monaco-host { flex: 1; min-width: 0; min-height: 0; }
+.code-editor .monaco-editor,
+.code-editor .monaco-editor-background,
+.code-editor .monaco-editor .margin { background: transparent; }
+.editor-loading { position: absolute; inset: 0; display: grid; place-items: center; margin: 0; pointer-events: none; }
+.editor-fallback { flex-direction: column; padding: 10px 12px; gap: 8px; }
+.editor-fallback textarea {
+  flex: 1; min-height: 0; resize: none; background: transparent; border: none;
+  font-family: var(--mono); font-size: 13px; line-height: 1.55; white-space: pre;
 }
-.code-wrap { position: relative; flex: 1; min-width: 0; }
-.code-wrap pre, .code-wrap textarea {
-  position: absolute; inset: 0; margin: 0; padding: 12px 14px;
-  font-family: var(--mono); font-size: 13px; line-height: 1.55; white-space: pre; overflow: auto;
-}
-.code-wrap pre { color: var(--text); pointer-events: none; }
-.code-wrap textarea { background: transparent; border: none; border-radius: 0; color: transparent; caret-color: var(--accent); resize: none; }
-.code-wrap textarea::selection { background: var(--selection); }
-.tok-kw { color: var(--tok-kw); } .tok-string { color: var(--tok-string); }
-.tok-comment { color: var(--tok-comment); font-style: italic; } .tok-num { color: var(--tok-num); }
 .md-preview { padding: 16px 22px; overflow-y: auto; line-height: 1.6; flex: 1; }
 .md-preview.bordered { border: 1px solid var(--border); border-radius: 10px; margin-top: 12px; max-height: 420px; }
 .md-preview pre { background: var(--bg); padding: 10px; border-radius: 8px; overflow-x: auto; }
@@ -842,7 +840,6 @@ input:focus, select:focus, textarea:focus {
 }
 .code-head { background: var(--glass-inset); border-color: var(--glass-border-soft); }
 .code-editor { background: var(--glass-code); border-radius: var(--radius-sm); overflow: hidden; }
-.gutter { border-color: var(--glass-border-soft); }
 .term-out, .term-input {
   background: var(--glass-code); border-color: var(--glass-border);
   box-shadow: var(--glass-shadow-sm);

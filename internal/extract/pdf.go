@@ -14,7 +14,7 @@ import (
 // dekompresi FlateDecode bila perlu, lalu baca operator teks Tj, TJ, ',
 // dan " beserta perpindahan baris Td/TD/T*. Ini cukup untuk PDF yang
 // dihasilkan aplikasi (laporan, dokumen ekspor); PDF hasil pindai/gambar
-// tidak memuat operator teks dan dilaporkan ok=false secara jujur.
+// tidak memuat operator teks dan diteruskan ke jalur OCR (ocr.go).
 // Font dengan encoding kustom tanpa ToUnicode bisa menghasilkan teks yang
 // tidak sempurna; itu keterbatasan yang dinyatakan ke pengguna lewat pesan
 // bila hasilnya kosong.
@@ -93,7 +93,10 @@ func extractPDF(data []byte) Result {
 	}
 	res := finish("pdf", sb.String())
 	if !res.OK {
-		res.Message = "Tidak ada teks yang bisa diekstrak dari PDF ini (mungkin hasil pindai/gambar, atau font-nya tidak terbaca). Coba salin teksnya manual atau lampirkan file sumbernya."
+		// Tanpa lapisan teks sama sekali: coba OCR gambar tertanam
+		// (Windows.Media.Ocr di Windows; pesan jujur spesifik di
+		// tempat lain / bila gambarnya bukan JPEG). Lihat ocr.go.
+		return ocrScannedPDF(data)
 	}
 	return res
 }

@@ -30,9 +30,25 @@ export interface Task {
   command: string; queueOrder: number; summary: string; logs: string[];
   feedback: string; pendingQuestion: string;
 }
+/**
+ * Vektor embedding satu memory (v2.6.0) untuk pencarian semantik.
+ * Hanya dibuat bila pengguna menyalakan toggle pencarian semantik di
+ * menu Memory (teks memory dikirim ke provider aktif saat itu).
+ * `hash` = hashString(content) saat vektor dibuat; bila isi memory
+ * berubah, hash tidak cocok dan vektor dianggap basi (tidak dipakai,
+ * dibuat ulang hanya saat toggle aktif). `model` mengikat vektor ke
+ * model embedding-nya: vektor model lain tidak pernah dibandingkan.
+ */
+export interface MemoryEmbedding {
+  model: string;
+  vector: number[];
+  hash: string;
+}
 export interface Memory {
   id: string; kind: string; content: string; pinned: boolean; disabled: boolean;
   promoted: boolean; source: string; createdAt: number; lastUsedAt: number; uses: number;
+  /** Embedding semantik opsional (v2.6.0); absen pada data lama. */
+  embedding?: MemoryEmbedding;
 }
 export interface Activity { id: string; ts: number; text: string }
 export interface DesignBlock { id: string; text: string; color: string; width: number }
@@ -113,6 +129,14 @@ export interface Settings {
   updateURL: string; vibeLevel: 'Nudge' | 'Guarded' | 'Strict';
   /** Tampilan kaca (v2.5.0); opsional untuk state lama. */
   appearance?: Appearance;
+  /**
+   * Model embedding pilihan pengguna untuk pencarian semantik Memory
+   * (v2.6.0). Kosong = saran bawaan menurut provider aktif dipakai di
+   * UI. Toggle persetujuannya sendiri TIDAK disimpan: pencarian
+   * semantik selalu mulai mati setiap aplikasi dibuka, dan teks memory
+   * hanya dikirim ke provider setelah pengguna menyalakannya.
+   */
+  memoryEmbeddingModel?: string;
 }
 export interface AppState {
   version: 2; projects: Project[]; activeProjectId: string;
@@ -481,13 +505,39 @@ function normalizeSession(raw: unknown): Session | null {
   };
 }
 
+/** Batas dimensi vektor embedding yang disimpan di state (v2.6.0). */
+export const MAX_MEMORY_EMBEDDING_DIMS = 4096;
+
+/**
+ * Validasi embedding memory dari state disk/impor: model + hash string
+ * wajar, vektor 1..4096 angka finite. Apa pun yang menyimpang dibuang
+ * (memory-nya tetap hidup, hanya vektornya hilang dan pencarian jatuh
+ * ke kata kunci sampai dibuat ulang dengan toggle semantik aktif).
+ */
+export function normalizeMemoryEmbedding(raw: unknown): MemoryEmbedding | undefined {
+  if (!isObj(raw)) return undefined;
+  const model = asStr(raw.model).trim();
+  const hash = asStr(raw.hash);
+  if (!model || model.length > 256 || !hash || hash.length > 128) return undefined;
+  if (!Array.isArray(raw.vector) || raw.vector.length === 0
+    || raw.vector.length > MAX_MEMORY_EMBEDDING_DIMS) return undefined;
+  const vector: number[] = [];
+  for (const v of raw.vector) {
+    if (typeof v !== 'number' || !Number.isFinite(v) || Math.abs(v) > 1000) return undefined;
+    vector.push(v);
+  }
+  return { model, vector, hash };
+}
+
 function normalizeMemory(raw: unknown): Memory | null {
   if (!isObj(raw) || typeof raw.content !== 'string') return null;
+  const embedding = normalizeMemoryEmbedding(raw.embedding);
   return {
     id: asStr(raw.id) || uid(), kind: asStr(raw.kind, 'Project Learning'),
     content: raw.content, pinned: asBool(raw.pinned), disabled: asBool(raw.disabled),
     promoted: asBool(raw.promoted), source: asStr(raw.source, 'manual'),
     createdAt: asNum(raw.createdAt), lastUsedAt: asNum(raw.lastUsedAt), uses: asNum(raw.uses),
+    ...(embedding ? { embedding } : {}),
   };
 }
 
@@ -632,6 +682,7 @@ function normalizeSettings(raw: unknown): Settings {
     updateURL: asStr(raw.updateURL),
     vibeLevel: raw.vibeLevel === 'Guarded' || raw.vibeLevel === 'Strict' ? raw.vibeLevel : 'Nudge',
     appearance: normalizeAppearance(raw.appearance),
+    memoryEmbeddingModel: asStr(raw.memoryEmbeddingModel).trim().slice(0, 256),
   };
   // Rekonsiliasi: profil aktif yang baseURL/model-nya kosong diisi dari
   // cermin lama, model aktif dipastikan ada di daftar models profil, lalu
@@ -760,6 +811,35 @@ export function relevantMemories(memories: Memory[], query: string, limit = 5): 
 }
 export function houseRules(memories: Memory[]): Memory[] {
   return memories.filter((m) => !m.disabled && (m.promoted || m.kind === 'Project Learning'));
+}
+
+/**
+ * Cosine similarity dua vektor embedding (v2.6.0): -1..1, makin besar
+ * makin mirip makna. Dimensi berbeda / vektor nol -> 0 (tidak mirip),
+ * tidak pernah NaN, agar pengurutan hasil semantik selalu stabil.
+ */
+export function cosineSimilarity(a: number[], b: number[]): number {
+  if (!a.length || a.length !== b.length) return 0;
+  let dot = 0; let normA = 0; let normB = 0;
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
+  }
+  if (normA <= 0 || normB <= 0) return 0;
+  const sim = dot / (Math.sqrt(normA) * Math.sqrt(normB));
+  return Number.isFinite(sim) ? Math.max(-1, Math.min(1, sim)) : 0;
+}
+
+/**
+ * True bila embedding memory masih segar untuk model ini: vektor ada,
+ * modelnya sama, dan hash-nya cocok dengan isi memory saat ini.
+ * Vektor basi/model lain tidak boleh dipakai membandingkan.
+ */
+export function memoryEmbeddingFresh(m: Memory, model: string): boolean {
+  return !!m.embedding && m.embedding.model === model
+    && m.embedding.hash === hashString(m.content)
+    && m.embedding.vector.length > 0;
 }
 
 /** Jawaban lokal berbasis aturan (tanpa API key) — selalu dilabeli jujur di UI. */

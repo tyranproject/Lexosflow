@@ -5,8 +5,10 @@
 //     ekstensi kode umum): divalidasi UTF-8 (UTF-16 ber-BOM dikonversi),
 //     html dibersihkan dari tag.
 //   - PDF: parser sederhana stream konten (FlateDecode atau polos) dengan
-//     operator Tj/TJ/'/". PDF hasil pindai/gambar tidak punya teks dan
-//     dilaporkan jujur ok=false.
+//     operator Tj/TJ/'/". PDF hasil pindai tanpa teks dicoba di-OCR dari
+//     gambar JPEG tertanamnya lewat Windows.Media.Ocr di Windows
+//     (v2.6.0, lihat ocr.go); di luar itu dilaporkan jujur ok=false
+//     dengan alasan spesifik.
 //   - DOCX/XLSX/PPTX: unzip XML lokal (archive/zip + encoding/xml).
 //
 // Batas: input base64 maks ~14 MB (≈10 MB file), teks hasil maks ~200 KB

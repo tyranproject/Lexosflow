@@ -1,8 +1,22 @@
-import { useMemo, useState } from 'react';
-import { Plus, Pin, PinOff, Pencil, Trash2, Ban, CheckCircle2, Merge, Undo2 } from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import { Plus, Pin, PinOff, Pencil, Trash2, Ban, CheckCircle2, Merge, Undo2, Sparkles, Search } from 'lucide-react';
 import { useApp } from '../ctx';
-import { uid, now, memoryScore, keywords, type Memory as Mem } from '../state';
-import { Badge, Empty, Field, Modal } from './ui';
+import {
+  uid, now, memoryScore, keywords, activeProvider, hashString,
+  cosineSimilarity, memoryEmbeddingFresh, type Memory as Mem,
+} from '../state';
+import { Badge, Empty, Field, Modal, Toggle } from './ui';
+
+/** Saran model embedding menurut provider aktif; selalu bisa diubah
+ *  pengguna di kolom model, dan backend menyatakan jujur bila provider
+ *  tidak mendukungnya. */
+function suggestedEmbedModel(baseURL: string): string {
+  const url = baseURL.toLowerCase();
+  if (url.includes('generativelanguage.googleapis.com')) return 'text-embedding-004';
+  if (url.includes('openrouter.ai')) return 'openai/text-embedding-3-small';
+  if (url.includes('localhost') || url.includes('127.0.0.1') || url.includes(':11434')) return 'nomic-embed-text';
+  return 'text-embedding-3-small';
+}
 
 const KINDS = ['Project Learning', 'Keputusan', 'Pola/Konvensi', 'Ide Ditolak', 'Hasil Task'];
 
@@ -19,6 +33,22 @@ const STR_ID = {
   addHint: 'Project Learning otomatis disematkan + jadi house rules yang selalu masuk konteks chat.',
   searchLabel: 'Cari memory', searchPh: 'Cari memory…',
   filterLabel: 'Filter jenis memory', allKinds: 'Semua jenis',
+  semanticTitle: 'Pencarian semantik (embedding)',
+  semanticToggle: 'Aktifkan pencarian semantik',
+  semanticConsent: 'Persetujuan: bila toggle ini aktif, teks memory yang tidak nonaktif dan kata pencarianmu dikirim ke provider aktif untuk dibuatkan embedding (vektor makna), lalu disimpan lokal di state proyek. Bila toggle mati, tidak ada teks memory yang dikirim — pencarian memakai kata kunci lokal saja. Toggle selalu mulai mati setiap aplikasi dibuka.',
+  semanticModelLabel: 'Model embedding',
+  semanticModelHint: 'Harus model embedding yang didukung provider aktif (bukan model chat). Mengganti model membuat embedding lama basi; yang baru dibuat saat toggle aktif.',
+  semanticSearch: 'Cari semantik', semanticBusy: 'Membuat embedding…',
+  modeKeyword: 'Mode pencarian: kata kunci lokal — teks memory tidak dikirim ke mana pun.',
+  modeKeywordFallback: (reason: string) => `Mode pencarian: kata kunci (fallback — semantik tidak tersedia: ${reason})`,
+  modeSemanticBusy: 'Mode pencarian: semantik — sedang membuat embedding di provider aktif…',
+  modeSemanticReady: (model: string, fresh: number, total: number) =>
+    `Mode pencarian: semantik siap (model ${model}; ${fresh}/${total} memory aktif sudah punya embedding). Isi kata pencarian lalu tekan Cari semantik; sampai itu daftar di bawah memakai kata kunci.`,
+  modeSemantic: (model: string) => `Mode pencarian: semantik (model ${model}) — diurutkan menurut kemiripan makna dengan kata pencarian.`,
+  semanticNoBinding: 'binding EmbedTexts belum tersedia di build ini',
+  semanticBadResponse: 'respons embedding dari backend tidak dikenali',
+  similarity: (pct: number) => `kemiripan ${pct}%`,
+  noEmbedding: 'tanpa embedding',
   pinned: 'disematkan', houseRule: 'house rule', disabledBadge: 'nonaktif',
   meta: (source: string, created: string, uses: number, last: string, score: number) =>
     `sumber: ${source} · dibuat ${created} · dipakai ${uses}×${last ? ` · terakhir ${last}` : ''} · skor relevansi dasar ${score}`,
@@ -60,6 +90,22 @@ const STR_EN: typeof STR_ID = {
   addHint: 'Project Learnings are automatically pinned + become house rules that always enter the chat context.',
   searchLabel: 'Search memories', searchPh: 'Search memories…',
   filterLabel: 'Filter memory kind', allKinds: 'All kinds',
+  semanticTitle: 'Semantic search (embeddings)',
+  semanticToggle: 'Enable semantic search',
+  semanticConsent: 'Consent: while this toggle is on, the text of memories that are not disabled and your search words are sent to the active provider to create embeddings (meaning vectors), which are then stored locally in the project state. While the toggle is off, no memory text is sent — search uses local keywords only. The toggle always starts off when the app opens.',
+  semanticModelLabel: 'Embedding model',
+  semanticModelHint: 'Must be an embedding model the active provider supports (not a chat model). Changing the model makes old embeddings stale; new ones are created while the toggle is on.',
+  semanticSearch: 'Semantic search', semanticBusy: 'Creating embeddings…',
+  modeKeyword: 'Search mode: local keywords — memory text is not sent anywhere.',
+  modeKeywordFallback: (reason) => `Search mode: keywords (fallback — semantic unavailable: ${reason})`,
+  modeSemanticBusy: 'Search mode: semantic — creating embeddings at the active provider…',
+  modeSemanticReady: (model, fresh, total) =>
+    `Search mode: semantic ready (model ${model}; ${fresh}/${total} active memories already have embeddings). Type search words and press Semantic search; until then the list below uses keywords.`,
+  modeSemantic: (model) => `Search mode: semantic (model ${model}) — ordered by meaning similarity to the search words.`,
+  semanticNoBinding: 'the EmbedTexts binding is not available in this build',
+  semanticBadResponse: 'the embedding response from the backend was not recognized',
+  similarity: (pct) => `similarity ${pct}%`,
+  noEmbedding: 'no embedding',
   pinned: 'pinned', houseRule: 'house rule', disabledBadge: 'disabled',
   meta: (source, created, uses, last, score) =>
     `source: ${source} · created ${created} · used ${uses}×${last ? ` · last ${last}` : ''} · base relevance score ${score}`,
@@ -103,6 +149,14 @@ export default function Memory() {
     groups: { keep: Mem; remove: Mem[] }[]; promote: Mem[];
   } | null>(null);
   const [consolidateUndo, setConsolidateUndo] = useState<Mem[] | null>(null);
+  // Pencarian semantik (v2.6.0): toggle persetujuan, selalu mulai mati.
+  // Teks memory/kueri HANYA dikirim ke provider aktif saat toggle ini
+  // aktif (toggleSemantic/runSemanticSearch); tidak ada jalur lain.
+  const [semanticOn, setSemanticOn] = useState(false);
+  const [semanticBusy, setSemanticBusy] = useState(false);
+  const [semanticError, setSemanticError] = useState('');
+  const [queryVector, setQueryVector] = useState<{ model: string; query: string; vector: number[] } | null>(null);
+  const semanticRunRef = useRef(0);
 
   const stats = useMemo(() => {
     if (!per) return null;
@@ -188,9 +242,126 @@ export default function Memory() {
     notify(L.undone);
   };
 
-  const filtered = per.memories.filter((m) =>
-    (kindFilter === 'semua' || m.kind === kindFilter) &&
-    m.content.toLowerCase().includes(query.toLowerCase()));
+  /* ---------- Pencarian semantik (embedding, v2.6.0) ---------- */
+  const profile = activeProvider(state.settings);
+  const embedModel = state.settings.memoryEmbeddingModel?.trim() || suggestedEmbedModel(profile.baseURL);
+  const enabledMemories = per.memories.filter((m) => !m.disabled);
+  const freshCount = enabledMemories.filter((m) => memoryEmbeddingFresh(m, embedModel)).length;
+
+  // Satu-satunya jalur pengiriman teks memory ke provider: binding
+  // EmbedTexts backend (chat.EmbedTexts). Bila binding belum ada di
+  // build ini, lempar error berlabel jelas -> UI fallback kata kunci.
+  const embedTexts = async (texts: string[]): Promise<number[][]> => {
+    const fn = (window as any).go?.main?.App?.EmbedTexts;
+    if (typeof fn !== 'function') throw new Error(L.semanticNoBinding);
+    const raw = await fn(JSON.stringify({
+      baseURL: profile.baseURL, providerID: profile.id, providerId: profile.id,
+      model: embedModel, texts,
+    }));
+    const parsed = JSON.parse(raw) as { embeddings?: unknown };
+    if (!Array.isArray(parsed.embeddings) || parsed.embeddings.length !== texts.length
+      || parsed.embeddings.some((v) => !Array.isArray(v) || v.length === 0
+        || v.some((x) => typeof x !== 'number' || !Number.isFinite(x)))) {
+      throw new Error(L.semanticBadResponse);
+    }
+    return parsed.embeddings as number[][];
+  };
+  const semanticErrorText = (e: unknown): string => {
+    const msg = e instanceof Error ? e.message : String(e);
+    // Buang awalan kode terstruktur backend "[provider:<kode>] ".
+    return msg.replace(/^\[provider:[^\]]+\]\s*/, '');
+  };
+  // Buat embedding untuk memory aktif yang belum punya / basi (model
+  // atau isi berubah), per batch 32. Memory nonaktif tidak dikirim.
+  const ensureEmbeddings = async () => {
+    const targets = enabledMemories.filter((m) => !memoryEmbeddingFresh(m, embedModel));
+    for (let i = 0; i < targets.length; i += 32) {
+      const batch = targets.slice(i, i + 32);
+      const vectors = await embedTexts(batch.map((m) => m.content));
+      const projectId = project.id;
+      update((d) => {
+        const pp = d.perProject[projectId];
+        if (!pp) return;
+        batch.forEach((target, j) => {
+          const m = pp.memories.find((x) => x.id === target.id);
+          // Isi berubah di tengah jalan: jangan pasang vektor basi.
+          if (!m || hashString(m.content) !== hashString(target.content)) return;
+          m.embedding = {
+            model: embedModel,
+            // Bulatkan agar state tidak membengkak; cosine tidak
+            // berubah berarti pada 6 desimal.
+            vector: vectors[j].map((v) => Math.round(v * 1e6) / 1e6),
+            hash: hashString(m.content),
+          };
+        });
+      });
+    }
+  };
+  const toggleSemantic = async (on: boolean) => {
+    setSemanticOn(on);
+    setSemanticError('');
+    const run = ++semanticRunRef.current;
+    if (!on) { setQueryVector(null); setSemanticBusy(false); return; }
+    setSemanticBusy(true);
+    try {
+      await ensureEmbeddings();
+    } catch (e) {
+      if (semanticRunRef.current === run) setSemanticError(semanticErrorText(e));
+    } finally {
+      if (semanticRunRef.current === run) setSemanticBusy(false);
+    }
+  };
+  const runSemanticSearch = async () => {
+    if (!semanticOn || semanticBusy || !query.trim()) return;
+    const run = ++semanticRunRef.current;
+    setSemanticBusy(true);
+    setSemanticError('');
+    try {
+      await ensureEmbeddings();
+      const [vector] = await embedTexts([query.trim()]);
+      if (semanticRunRef.current === run) {
+        setQueryVector({ model: embedModel, query: query.trim(), vector });
+      }
+    } catch (e) {
+      if (semanticRunRef.current === run) {
+        setQueryVector(null);
+        setSemanticError(semanticErrorText(e));
+      }
+    } finally {
+      if (semanticRunRef.current === run) setSemanticBusy(false);
+    }
+  };
+
+  const kindFiltered = per.memories.filter((m) => kindFilter === 'semua' || m.kind === kindFilter);
+  const semanticActive = semanticOn && !semanticError && !!queryVector
+    && queryVector.model === embedModel && queryVector.query === query.trim() && !!query.trim();
+  const similarityById = new Map<string, number>();
+  let filtered: Mem[];
+  if (semanticActive && queryVector) {
+    // Urut kemiripan makna (cosine); yang tanpa embedding segar
+    // (nonaktif/basi) turun ke bawah dan dilabeli apa adanya.
+    filtered = [...kindFiltered].sort((a, b) => {
+      const sim = (m: Mem) => (memoryEmbeddingFresh(m, embedModel) && m.embedding
+        ? cosineSimilarity(queryVector.vector, m.embedding.vector) : -Infinity);
+      return sim(b) - sim(a);
+    });
+    for (const m of filtered) {
+      if (memoryEmbeddingFresh(m, embedModel) && m.embedding) {
+        similarityById.set(m.id, cosineSimilarity(queryVector.vector, m.embedding.vector));
+      }
+    }
+  } else {
+    filtered = kindFiltered.filter((m) => m.content.toLowerCase().includes(query.toLowerCase()));
+  }
+  const modeLabel = !semanticOn
+    ? L.modeKeyword
+    : semanticBusy
+      ? L.modeSemanticBusy
+      : semanticError
+        ? L.modeKeywordFallback(semanticError)
+        : semanticActive
+          ? L.modeSemantic(embedModel)
+          : L.modeSemanticReady(embedModel, freshCount, enabledMemories.length);
 
   return (
     <div className="page">
@@ -217,6 +388,34 @@ export default function Memory() {
         <p className="hint">{L.addHint}</p>
       </section>
 
+      <section className="panel">
+        <div className="row">
+          <Sparkles size={15} />
+          <strong>{L.semanticTitle}</strong>
+          <span className="spacer" />
+          <span>{L.semanticToggle}</span>
+          <Toggle label={L.semanticToggle} checked={semanticOn} onChange={(v) => void toggleSemantic(v)} />
+        </div>
+        <p className="hint">{L.semanticConsent}</p>
+        <div className="row">
+          <label className="hint" htmlFor="memory-embed-model">{L.semanticModelLabel}</label>
+          <input id="memory-embed-model" className="inline-input grow" aria-label={L.semanticModelLabel}
+            value={state.settings.memoryEmbeddingModel ?? ''} placeholder={suggestedEmbedModel(profile.baseURL)}
+            onChange={(e) => {
+              const value = e.target.value;
+              setQueryVector(null);
+              setSemanticError('');
+              update((d) => { d.settings.memoryEmbeddingModel = value; });
+            }} />
+          <button className="btn btn-small" disabled={!semanticOn || semanticBusy || !query.trim()}
+            onClick={() => void runSemanticSearch()}>
+            <Search size={14} /> {semanticBusy ? L.semanticBusy : L.semanticSearch}
+          </button>
+        </div>
+        <p className="hint">{L.semanticModelHint}</p>
+        <p className="hint" aria-live="polite">{modeLabel}</p>
+      </section>
+
       <div className="toolbar">
         <input className="inline-input grow" aria-label={L.searchLabel} placeholder={L.searchPh} value={query} onChange={(e) => setQuery(e.target.value)} />
         <select aria-label={L.filterLabel} value={kindFilter} onChange={(e) => setKindFilter(e.target.value)}>
@@ -232,6 +431,9 @@ export default function Memory() {
             {m.pinned && <Badge tone="ok">{L.pinned}</Badge>}
             {m.promoted && <Badge tone="ok">{L.houseRule}</Badge>}
             {m.disabled && <Badge tone="danger">{L.disabledBadge}</Badge>}
+            {semanticActive && (similarityById.has(m.id)
+              ? <Badge tone="ok">{L.similarity(Math.round((similarityById.get(m.id) ?? 0) * 100))}</Badge>
+              : <Badge tone="warn">{L.noEmbedding}</Badge>)}
             <span className="hint">{L.meta(m.source, age(m.createdAt), m.uses, m.lastUsedAt ? age(m.lastUsedAt) : '', memoryScore(m, keywords(query)))}</span>
           </div>
           <p>{m.content}</p>
@@ -242,7 +444,9 @@ export default function Memory() {
               {m.disabled ? <CheckCircle2 size={13} /> : <Ban size={13} />} {m.disabled ? L.enable : L.disable}</button>
             <button className="btn btn-small" onClick={() => {
               const v = window.prompt(L.editPrompt, m.content);
-              if (v?.trim()) patch(m.id, (x) => { x.content = v.trim(); });
+              // Isi berubah: embedding lama basi, buang sekarang juga
+              // (hash juga akan menolaknya bila ada yang tersisa).
+              if (v?.trim()) patch(m.id, (x) => { x.content = v.trim(); delete x.embedding; });
             }}><Pencil size={13} /> {L.edit}</button>
             <button className="btn btn-small btn-danger" onClick={async () => {
               if (await approve(L.deleteTitle, m.content)) {

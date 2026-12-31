@@ -42,6 +42,10 @@ export function DetectCLI(arg1) {
   return window['go']['main']['App']['DetectCLI'](arg1);
 }
 
+export function EmbedTexts(arg1) {
+  return window['go']['main']['App']['EmbedTexts'](arg1);
+}
+
 export function EnsureSampleProject() {
   return window['go']['main']['App']['EnsureSampleProject']();
 }
@@ -76,6 +80,10 @@ export function HasSecret(arg1) {
 
 export function ImportState() {
   return window['go']['main']['App']['ImportState']();
+}
+
+export function KillPTY(arg1) {
+  return window['go']['main']['App']['KillPTY'](arg1);
 }
 
 export function KillProcess(arg1) {
@@ -134,6 +142,10 @@ export function ReadFile(arg1, arg2) {
   return window['go']['main']['App']['ReadFile'](arg1, arg2);
 }
 
+export function ResizePTY(arg1, arg2, arg3) {
+  return window['go']['main']['App']['ResizePTY'](arg1, arg2, arg3);
+}
+
 export function RevealInFolder(arg1) {
   return window['go']['main']['App']['RevealInFolder'](arg1);
 }
@@ -158,6 +170,10 @@ export function SetSecret(arg1, arg2) {
   return window['go']['main']['App']['SetSecret'](arg1, arg2);
 }
 
+export function StartPTY(arg1, arg2, arg3, arg4, arg5) {
+  return window['go']['main']['App']['StartPTY'](arg1, arg2, arg3, arg4, arg5);
+}
+
 export function StartProcess(arg1, arg2, arg3, arg4, arg5) {
   return window['go']['main']['App']['StartProcess'](arg1, arg2, arg3, arg4, arg5);
 }
@@ -168,4 +184,8 @@ export function TestConnection(arg1, arg2, arg3) {
 
 export function WriteFile(arg1, arg2, arg3) {
   return window['go']['main']['App']['WriteFile'](arg1, arg2, arg3);
+}
+
+export function WritePTY(arg1, arg2) {
+  return window['go']['main']['App']['WritePTY'](arg1, arg2);
 }
