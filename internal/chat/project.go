@@ -305,10 +305,10 @@ func (r *runner) mapErr(err error) error {
 		return nil
 	}
 	if r.parent.Err() != nil {
-		return fmt.Errorf("chat dibatalkan: %w", r.parent.Err())
+		return failf(ctxFailureCode(r.parent.Err()), "chat dibatalkan")
 	}
 	if errors.Is(r.ctx.Err(), context.DeadlineExceeded) {
-		return fmt.Errorf("batas waktu total chat tercapai (%s); jawaban sebagian yang sudah diterima dipertahankan. Coba lagi atau persempit pertanyaan", formatDuration(r.opts.totalTimeout))
+		return failf("timeout", "batas waktu total chat tercapai (%s); jawaban sebagian yang sudah diterima dipertahankan. Coba lagi atau persempit pertanyaan", formatDuration(r.opts.totalTimeout))
 	}
 	return err
 }
@@ -348,7 +348,7 @@ func (c *Client) CompleteWithProject(ctx context.Context, req Request, apiKey st
 	}
 	if strings.TrimSpace(apiKey) == "" && !isLocalBase(base) {
 		return Result{FilesRead: []string{}, FilesChanged: []string{}, ContextMode: ContextModeNone},
-			errors.New("API key belum diatur; isi di Settings → Providers")
+			failf("missing_api_key", "API key belum diatur; isi di Settings → Providers")
 	}
 	effort, _ := normalizeEffort(req.Effort)
 	totalCtx, cancel := context.WithTimeout(ctx, opts.totalTimeout)
@@ -404,7 +404,7 @@ func (r *runner) runProject() (Result, error) {
 		}
 		if len(reply.toolCalls) == 0 {
 			if strings.TrimSpace(reply.content) == "" {
-				return r.result(""), errors.New("provider mengembalikan jawaban kosong; coba lagi atau ganti model")
+				return r.result(""), failf("invalid_response", "provider mengembalikan jawaban kosong; coba lagi atau ganti model")
 			}
 			r.chunkFinal(reply.content)
 			return r.result(reply.content), nil
@@ -436,7 +436,7 @@ func (r *runner) runProject() (Result, error) {
 				return r.result(r.partial.String()), r.mapErr(err)
 			}
 			if strings.TrimSpace(reply.content) == "" {
-				return r.result(""), errors.New("provider mengembalikan jawaban kosong setelah batas langkah tool; coba lagi atau persempit pertanyaan")
+				return r.result(""), failf("invalid_response", "provider mengembalikan jawaban kosong setelah batas langkah tool; coba lagi atau persempit pertanyaan")
 			}
 			r.chunkFinal(reply.content)
 			return r.result(reply.content), nil
@@ -886,12 +886,12 @@ func (c *Client) doChatRequest(ctx context.Context, base string, req Request, ap
 	resp, err := c.httpClient().Do(httpReq)
 	if err != nil {
 		if timedOut.Load() && ctx.Err() == nil {
-			return providerReply{}, fmt.Errorf("%w: provider tidak merespons dalam %s (batas per permintaan); coba lagi atau periksa provider/model", errRequestTimeout, formatDuration(requestTimeout))
+			return providerReply{}, fmt.Errorf("[provider:timeout] %w dalam %s (batas per permintaan); coba lagi atau periksa provider/model", errRequestTimeout, formatDuration(requestTimeout))
 		}
 		if ctx.Err() != nil {
-			return providerReply{}, ctx.Err()
+			return providerReply{}, failf(ctxFailureCode(ctx.Err()), "chat dibatalkan atau kehabisan waktu")
 		}
-		return providerReply{}, fmt.Errorf("menghubungi provider: %w", err)
+		return providerReply{}, failf("network", "menghubungi provider: %s", redactSecret(err.Error(), apiKey))
 	}
 	defer resp.Body.Close()
 	if stream && resp.StatusCode == http.StatusOK &&
@@ -904,39 +904,42 @@ func (c *Client) doChatRequest(ctx context.Context, base string, req Request, ap
 		snippet, rerr := io.ReadAll(io.LimitReader(resp.Body, 2048))
 		if rerr != nil {
 			if timedOut.Load() && ctx.Err() == nil {
-				return providerReply{}, fmt.Errorf("%w: provider tidak merespons dalam %s (batas per permintaan)", errRequestTimeout, formatDuration(requestTimeout))
+				return providerReply{}, fmt.Errorf("[provider:timeout] %w dalam %s (batas per permintaan)", errRequestTimeout, formatDuration(requestTimeout))
 			}
-			return providerReply{}, fmt.Errorf("provider menolak (HTTP %d) dan isi respons gagal dibaca: %w", resp.StatusCode, rerr)
+			return providerReply{}, &providerFailure{code: httpErrorCode(resp.StatusCode), status: resp.StatusCode,
+				retry:   parseRetryAfter(resp.Header),
+				message: fmt.Sprintf("provider menolak (HTTP %d) dan isi respons gagal dibaca: %s", resp.StatusCode, redactSecret(rerr.Error(), apiKey))}
 		}
 		return providerReply{}, &providerError{
-			status:  resp.StatusCode,
-			snippet: redactSecret(strings.TrimSpace(string(snippet)), apiKey),
+			status:     resp.StatusCode,
+			snippet:    redactSecret(strings.TrimSpace(string(snippet)), apiKey),
+			retryAfter: parseRetryAfter(resp.Header),
 		}
 	}
 	if stream && !strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
 		text, err := ParseSSE(io.LimitReader(resp.Body, maxResponseBytes), onChunk)
 		if err != nil && ctx.Err() != nil {
-			return providerReply{content: text}, ctx.Err()
+			return providerReply{content: text}, failf(ctxFailureCode(ctx.Err()), "chat dibatalkan atau kehabisan waktu")
 		}
-		return providerReply{content: text}, err
+		return providerReply{content: text}, redactErr(err, apiKey)
 	}
 	// Respons JSON biasa (non-stream, atau provider mengabaikan stream).
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		if timedOut.Load() && ctx.Err() == nil {
-			return providerReply{}, fmt.Errorf("%w: provider tidak merespons dalam %s (batas per permintaan); coba lagi atau periksa provider/model", errRequestTimeout, formatDuration(requestTimeout))
+			return providerReply{}, fmt.Errorf("[provider:timeout] %w dalam %s (batas per permintaan); coba lagi atau periksa provider/model", errRequestTimeout, formatDuration(requestTimeout))
 		}
 		if ctx.Err() != nil {
-			return providerReply{}, ctx.Err()
+			return providerReply{}, failf(ctxFailureCode(ctx.Err()), "chat dibatalkan atau kehabisan waktu")
 		}
-		return providerReply{}, fmt.Errorf("membaca respons provider: %w", err)
+		return providerReply{}, failf("network", "membaca respons provider: %s", redactSecret(err.Error(), apiKey))
 	}
 	if len(data) > maxResponseBytes {
-		return providerReply{}, fmt.Errorf("respons provider terlalu besar (maks %d MB)", maxResponseBytes>>20)
+		return providerReply{}, failf("invalid_response", "respons provider terlalu besar (maks %d MB)", maxResponseBytes>>20)
 	}
 	reply, err := parseChatJSON(data)
 	if err != nil {
-		return providerReply{}, err
+		return providerReply{}, redactErr(err, apiKey)
 	}
 	if stream && reply.content != "" && onChunk != nil {
 		onChunk(reply.content)
@@ -959,13 +962,13 @@ func parseChatJSON(data []byte) (providerReply, error) {
 		} `json:"error"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
-		return providerReply{}, errors.New("respons provider tidak dikenali")
+		return providerReply{}, failf("invalid_response", "respons provider tidak dikenali")
 	}
 	if parsed.Error != nil && parsed.Error.Message != "" {
-		return providerReply{}, fmt.Errorf("provider error: %s", parsed.Error.Message)
+		return providerReply{}, failf("provider_error", "provider error: %s", parsed.Error.Message)
 	}
 	if len(parsed.Choices) == 0 {
-		return providerReply{}, errors.New("respons provider tidak dikenali")
+		return providerReply{}, failf("invalid_response", "respons provider tidak dikenali")
 	}
 	msg := parsed.Choices[0].Message
 	reply := providerReply{toolCalls: msg.ToolCalls}

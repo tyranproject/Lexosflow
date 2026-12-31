@@ -152,12 +152,125 @@ export function defaultProviderProfile(): ProviderProfile {
  *  batas ini gambar ditolak di Settings dan dibuang saat normalisasi,
  *  agar state/workspace tidak membengkak diam-diam. */
 export const MAX_BG_IMAGE_DATA_URL_LENGTH = 1_500_000;
-const BG_IMAGE_RE = /^data:image\/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i;
-/** True bila string adalah data URL gambar raster yang aman + dalam batas. */
+/** Batas dimensi gambar latar (sama dengan backend internal/store):
+ *  file mungil bisa mendeklarasikan dimensi raksasa (mis. PNG 45 byte
+ *  20000x20000 = decode 1,6 GB) yang membuat WebView2 force close saat
+ *  gambar dipasang sebagai latar layar penuh + backdrop blur, sebelum
+ *  autosave sempat menyimpan. Karena itu dimensi header WAJIB diperiksa,
+ *  bukan hanya ukuran file. 3840x2160 (8,3 MP) lolos dengan lega. */
+export const MAX_BG_IMAGE_DIMENSION = 8192;
+export const MAX_BG_IMAGE_PIXELS = 16_777_216;
+const BG_IMAGE_RE = /^data:image\/(png|jpeg|jpg|gif|webp);base64,([A-Za-z0-9+/]+={0,2})$/i;
+
+export interface BgImageInfo { format: string; width: number; height: number }
+
+/** Decode potongan awal base64 menjadi byte (untuk membaca header saja). */
+function decodeB64Prefix(payload: string, maxChars: number): Uint8Array | null {
+  const slice = payload.slice(0, Math.min(payload.length, maxChars));
+  const usable = slice.length - (slice.length % 4);
+  if (usable <= 0) return null;
+  try {
+    const bin = atob(slice.slice(0, usable));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  } catch { return null; }
+}
+const u16be = (b: Uint8Array, o: number) => (b[o] << 8) | b[o + 1];
+const u16le = (b: Uint8Array, o: number) => b[o] | (b[o + 1] << 8);
+const u32be = (b: Uint8Array, o: number) => b[o] * 0x1000000 + ((b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]);
+const ascii = (b: Uint8Array, o: number, n: number) => String.fromCharCode(...b.subarray(o, o + n));
+
+/** Dimensi dari header JPEG: pindai segmen sampai SOF0..SOF15 (selain
+ *  DHT/JPG/DAC). Null bila tidak ditemukan dalam byte yang tersedia. */
+function jpegDimensions(b: Uint8Array): { width: number; height: number } | null {
+  if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8) return null;
+  let o = 2;
+  while (o + 4 <= b.length) {
+    if (b[o] !== 0xff) return null;
+    let marker = b[o + 1];
+    while (marker === 0xff && o + 2 < b.length) { o++; marker = b[o + 1]; } // padding FF
+    if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { o += 2; continue; }
+    if (marker === 0xd9 || marker === 0xda) return null; // EOI/SOS sebelum SOF
+    const segLen = u16be(b, o + 2);
+    if (segLen < 2) return null;
+    const isSof = marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+    if (isSof) {
+      if (o + 9 > b.length) return null;
+      return { height: u16be(b, o + 5), width: u16be(b, o + 7) };
+    }
+    o += 2 + segLen;
+  }
+  return null;
+}
+
+/**
+ * Info gambar latar dari header-nya saja (format terdeteksi dari magic
+ * bytes, bukan dari MIME deklarasi). Null bila bukan data URL gambar
+ * raster yang utuh; dimensi yang dikembalikan BISA melebihi batas aman
+ * (periksa MAX_BG_IMAGE_DIMENSION/PIXELS). Dipakai isValidBgImage dan
+ * bisa dipakai Settings
+ * untuk pesan penolakan yang spesifik (format vs ukuran vs dimensi).
+ */
+export function bgImageInfo(value: unknown): BgImageInfo | null {
+  if (typeof value !== 'string' || value.length > MAX_BG_IMAGE_DATA_URL_LENGTH) return null;
+  const m = BG_IMAGE_RE.exec(value);
+  if (!m || m[2].length % 4 !== 0) return null;
+  const declared = m[1].toLowerCase() === 'jpg' ? 'jpeg' : m[1].toLowerCase();
+  const payload = m[2];
+  // Header PNG/GIF/WebP ada di ~30 byte pertama; JPEG dipindai progresif
+  // (metadata EXIF/ICC bisa besar) sampai SOF ditemukan atau payload habis.
+  let head = decodeB64Prefix(payload, 256);
+  if (!head || head.length < 12) return null;
+  let info: BgImageInfo | null = null;
+  if (head[0] === 0x89 && ascii(head, 1, 3) === 'PNG' && ascii(head, 12, 4) === 'IHDR') {
+    info = { format: 'png', width: u32be(head, 16), height: u32be(head, 20) };
+  } else if (ascii(head, 0, 6) === 'GIF87a' || ascii(head, 0, 6) === 'GIF89a') {
+    info = { format: 'gif', width: u16le(head, 6), height: u16le(head, 8) };
+  } else if (ascii(head, 0, 4) === 'RIFF' && ascii(head, 8, 4) === 'WEBP') {
+    const chunk = ascii(head, 12, 4);
+    if (chunk === 'VP8X' && head.length >= 30) {
+      info = {
+        format: 'webp',
+        width: 1 + head[24] + (head[25] << 8) + (head[26] << 16),
+        height: 1 + head[27] + (head[28] << 8) + (head[29] << 16),
+      };
+    } else if (chunk === 'VP8L' && head.length >= 25 && head[20] === 0x2f) {
+      const bits = head[21] + (head[22] << 8) + (head[23] << 16) + head[24] * 0x1000000;
+      info = { format: 'webp', width: 1 + (bits % 16384), height: 1 + (Math.floor(bits / 16384) % 16384) };
+    } else if (chunk === 'VP8 ' && head.length >= 30 && head[23] === 0x9d && head[24] === 0x01 && head[25] === 0x2a) {
+      info = { format: 'webp', width: u16le(head, 26) & 0x3fff, height: u16le(head, 28) & 0x3fff };
+    }
+  } else if (head[0] === 0xff && head[1] === 0xd8) {
+    let dims = jpegDimensions(head);
+    let chars = 256;
+    while (!dims && chars < payload.length) {
+      chars = Math.min(payload.length, chars * 8);
+      head = decodeB64Prefix(payload, chars);
+      if (!head) return null;
+      dims = jpegDimensions(head);
+    }
+    if (dims) info = { format: 'jpeg', ...dims };
+  }
+  if (!info || info.format !== declared || info.width <= 0 || info.height <= 0) return null;
+  return info;
+}
+
+/** True bila string adalah data URL gambar latar yang aman: format
+ *  raster yang magic bytes-nya cocok, dalam batas panjang data URL, dan
+ *  dimensi deklarasi dalam batas aman render. Hasil terakhir di-cache
+ *  karena appearanceOf() memanggil ini pada setiap render Settings. */
+let bgImageCache: { value: string; valid: boolean } | null = null;
 export function isValidBgImage(value: unknown): value is string {
-  return typeof value === 'string'
-    && value.length <= MAX_BG_IMAGE_DATA_URL_LENGTH
-    && BG_IMAGE_RE.test(value);
+  if (typeof value !== 'string') return false;
+  if (bgImageCache && bgImageCache.value === value) return bgImageCache.valid;
+  const info = bgImageInfo(value);
+  const valid = !!info
+    && info.width <= MAX_BG_IMAGE_DIMENSION
+    && info.height <= MAX_BG_IMAGE_DIMENSION
+    && info.width * info.height <= MAX_BG_IMAGE_PIXELS;
+  bgImageCache = { value, valid };
+  return valid;
 }
 export function defaultAppearance(): Required<Omit<Appearance, 'bgImage'>> & Pick<Appearance, 'bgImage'> {
   return {

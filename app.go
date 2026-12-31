@@ -31,7 +31,7 @@ import (
 )
 
 // Version adalah versi aplikasi Lexosflow.
-const Version = "2.5.0"
+const Version = "2.5.1"
 
 // App adalah binding Wails (window.go.main.App). Semua method bertukar JSON
 // string sesuai CONTRACT.md; kegagalan dikembalikan sebagai error.
@@ -197,7 +197,10 @@ func (a *App) GetState() (string, error) {
 	return a.store.Load()
 }
 
-// SaveState menulis state atomik; JSON tidak valid / >20MB ditolak.
+// SaveState menulis state atomik; JSON tidak valid / >20MB ditolak, begitu
+// pula gambar latar (settings.appearance.bgImage) yang terlalu besar,
+// formatnya salah, atau dimensinya melebihi batas aman render — dengan
+// error jelas dan tanpa menimpa state lama (lihat internal/store).
 func (a *App) SaveState(stateJSON string) error {
 	if err := a.ready(); err != nil {
 		return err
@@ -639,7 +642,9 @@ func (a *App) ExtractFile(name, base64Content string) (string, error) {
 //     (tunggu maks 120 dtk)
 //   - {type:"done", note?, filesRead, filesChanged,
 //     contextMode:"tools"|"fallback"|"none"}
-//   - {type:"error", data, filesRead, filesChanged, contextMode}
+//   - {type:"error", data, code?, status?, retryAfterSeconds?, filesRead, filesChanged, contextMode}
+//     code terstruktur: http_<status>|timeout|cancelled|network|provider_error|
+//     invalid_response|missing_api_key (data juga berawalan "[provider:<code>]")
 //
 // Tanpa projectPath perilakunya chat streaming biasa (contextMode "none").
 // Batas waktu total 3 menit, per permintaan provider 90 detik; Stop
@@ -659,27 +664,47 @@ func (a *App) ChatComplete(reqJSON string) (string, error) {
 		data, _ := json.Marshal(payload)
 		a.emit("chat:"+req.ID, string(data))
 	}
-	emitError := func(data string, filesRead, filesChanged []string, contextMode string) {
+	// emitError menyertakan kode/status/Retry-After terstruktur dari
+	// backend (chat.ErrorInfo) agar frontend bisa menerjemahkan error
+	// provider (401/429/503/timeout/...) tanpa mengurai teks pesan.
+	// Pesan data sendiri juga berawalan "[provider:<kode>]".
+	emitError := func(err error, filesRead, filesChanged []string, contextMode string) {
 		if filesRead == nil {
 			filesRead = []string{}
 		}
 		if filesChanged == nil {
 			filesChanged = []string{}
 		}
-		emitPayload(map[string]any{
-			"type": "error", "data": data,
+		payload := map[string]any{
+			"type": "error", "data": err.Error(),
 			"filesRead": filesRead, "filesChanged": filesChanged,
 			"contextMode": contextMode,
-		})
+		}
+		code, status, retry := chat.ErrorInfo(err)
+		if code == "" && strings.HasPrefix(err.Error(), "[provider:") {
+			if end := strings.Index(err.Error(), "]"); end > len("[provider:") {
+				code = err.Error()[len("[provider:"):end]
+			}
+		}
+		if code != "" {
+			payload["code"] = code
+			if status != 0 {
+				payload["status"] = status
+			}
+			if retry > 0 {
+				payload["retryAfterSeconds"] = retry
+			}
+		}
+		emitPayload(payload)
 	}
 	apiKey, err := a.providerKey(req.ProviderID)
 	if err != nil {
-		emitError(err.Error(), nil, nil, chat.ContextModeNone)
+		emitError(err, nil, nil, chat.ContextModeNone)
 		return "", err
 	}
 	if strings.TrimSpace(apiKey) == "" && !chat.IsLocalBaseURL(req.BaseURL) {
-		err := errors.New("API key belum diatur; isi di Settings → Providers")
-		emitError(err.Error(), nil, nil, chat.ContextModeNone)
+		err := errors.New("[provider:missing_api_key] API key belum diatur; isi di Settings → Providers")
+		emitError(err, nil, nil, chat.ContextModeNone)
 		return "", err
 	}
 	// Daftarkan pembatalan agar CancelChat (tombol Stop) menghentikan
@@ -751,7 +776,7 @@ func (a *App) ChatComplete(reqJSON string) (string, error) {
 		},
 	})
 	if err != nil {
-		emitError(err.Error(), res.FilesRead, res.FilesChanged, res.ContextMode)
+		emitError(err, res.FilesRead, res.FilesChanged, res.ContextMode)
 		return "", err
 	}
 	done := map[string]any{
@@ -886,12 +911,13 @@ func (a *App) CancelChat() error {
 // ListModels mengambil daftar model provider (GET {baseURL}/models)
 // memakai API key profil providerID (v2.3.0: "provider:<id>", fallback
 // legacy "provider"). Hasil JSON selalu
-// {"ok":bool,"models":[string],"message":string}; kegagalan provider
+// {"ok":bool,"models":[string],"message":string,"code"?,"status"?,
+// "retryAfterSeconds"?}; kegagalan provider
 // dilaporkan ok=false + pesan jelas, bukan error binding, agar frontend
 // tetap bisa menawarkan isian model manual.
 func (a *App) ListModels(baseURL, providerID string) (string, error) {
 	fail := func(msg string) (string, error) {
-		return jsonString(chat.ModelsResult{OK: false, Models: []string{}, Message: msg})
+		return jsonString(chat.ModelsResult{OK: false, Models: []string{}, Message: msg, Code: "invalid_request"})
 	}
 	if err := a.ready(); err != nil {
 		return fail("Penyimpanan aplikasi belum siap: " + err.Error())
@@ -912,7 +938,7 @@ func (a *App) TestConnection(baseURL, model, providerID string) (string, error) 
 	}
 	apiKey, err := a.providerKey(providerID)
 	if err != nil {
-		return jsonString(chat.TestResult{OK: false, Message: "Gagal membaca API key tersimpan: " + err.Error()})
+		return jsonString(chat.TestResult{OK: false, Message: "Gagal membaca API key tersimpan: " + err.Error(), Code: "secret_read_failed"})
 	}
 	res := a.chat.TestConnection(context.Background(), baseURL, model, apiKey)
 	return jsonString(res)
@@ -927,7 +953,7 @@ func (a *App) TestConnection(baseURL, model, providerID string) (string, error) 
 // ok=false + pesan jelas, bukan error binding.
 func (a *App) GenerateImage(reqJSON string) (string, error) {
 	fail := func(msg string) (string, error) {
-		return jsonString(chat.ImageResult{OK: false, Message: msg})
+		return jsonString(chat.ImageResult{OK: false, Message: msg, Code: "invalid_request"})
 	}
 	if err := a.ready(); err != nil {
 		return fail("Penyimpanan aplikasi belum siap: " + err.Error())

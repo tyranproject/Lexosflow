@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { KeyRound, PlugZap, Download, Upload, RotateCcw, RefreshCw, SendHorizonal, Plus, Trash2, Check, Palette, Languages, Server, Bug, Database, Image as ImageIcon } from 'lucide-react';
+import { KeyRound, PlugZap, Download, Upload, RotateCcw, RefreshCw, SendHorizonal, Plus, Trash2, Check, Palette, Languages, Server, Bug, Database, Image as ImageIcon, ChevronDown } from 'lucide-react';
 import { useApp } from '../ctx';
 import { bridge, type McpAudit } from '../bridge';
 import {
@@ -80,6 +80,102 @@ const normalizeBaseURL = (url: string) => url.trim().toLowerCase().replace(/\/+$
 /** Seksi navigasi Settings (v2.5.0); semua fitur lama tetap ada di salah satu seksi. */
 type Section = 'provider' | 'appearance' | 'languageTheme' | 'mcp' | 'update' | 'feedback' | 'data';
 const BG_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+/** Batas dimensi gambar latar. File terkompresi kecil bisa berdimensi
+ *  raksasa (mis. PNG 20000×20000 < 1 MB); saat didekode sebagai latar CSS
+ *  bitmap-nya bisa ratusan MB–GB dan membuat WebView force close. Karena
+ *  itu dimensi dibaca dari header file SEBELUM file dibaca penuh/didekode. */
+const MAX_BG_DIMENSION = 4096;
+const MAX_BG_PIXELS = MAX_BG_DIMENSION * MAX_BG_DIMENSION;
+/** Cukup untuk header PNG/GIF/WebP dan penanda SOF JPEG pada umumnya. */
+const BG_HEADER_BYTES = 262_144;
+const BG_EXT_TYPES: Record<string, string> = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+  webp: 'image/webp', gif: 'image/gif',
+};
+
+/** Tipe gambar dari MIME file; bila MIME kosong/generik (terjadi di sebagian
+ *  WebView/OS), jatuh ke ekstensi. Magic bytes tetap diverifikasi terpisah,
+ *  jadi ekstensi saja tidak pernah cukup untuk diterima. */
+function resolveBgImageType(file: File): string | null {
+  if (BG_IMAGE_TYPES.includes(file.type)) return file.type;
+  if (file.type && file.type !== 'application/octet-stream') return null;
+  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
+  return BG_EXT_TYPES[ext] ?? null;
+}
+
+const u16le = (b: Uint8Array, o: number) => b[o] | (b[o + 1] << 8);
+const u16be = (b: Uint8Array, o: number) => (b[o] << 8) | b[o + 1];
+const u24le = (b: Uint8Array, o: number) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16);
+const u32be = (b: Uint8Array, o: number) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+const ascii = (b: Uint8Array, o: number, n: number) =>
+  String.fromCharCode(...b.subarray(o, o + n));
+
+/** Verifikasi magic bytes + baca dimensi dari header, TANPA mendekode gambar.
+ *  Null = isi file tidak cocok/rusak/dimensi tidak terbaca dari header. */
+function parseBgImageHeader(type: string, b: Uint8Array): { width: number; height: number } | null {
+  try {
+    if (type === 'image/png') {
+      const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+      if (b.length < 24 || !sig.every((v, i) => b[i] === v) || ascii(b, 12, 4) !== 'IHDR') return null;
+      return { width: u32be(b, 16), height: u32be(b, 20) };
+    }
+    if (type === 'image/gif') {
+      if (b.length < 10 || !['GIF87a', 'GIF89a'].includes(ascii(b, 0, 6))) return null;
+      return { width: u16le(b, 6), height: u16le(b, 8) };
+    }
+    if (type === 'image/jpeg') {
+      if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8) return null;
+      let o = 2;
+      while (o + 4 <= b.length) {
+        if (b[o] !== 0xff) return null;
+        let marker = b[o + 1];
+        while (marker === 0xff && o + 2 < b.length) { o++; marker = b[o + 1]; }
+        // Penanda tanpa payload: TEM, RSTn, SOI, EOI.
+        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) { o += 2; continue; }
+        const len = u16be(b, o + 2);
+        if (len < 2) return null;
+        // SOF0/SOF1/SOF2 (bukan DHT C4, JPG C8, DAC CC): presisi, tinggi, lebar.
+        if (marker >= 0xc0 && marker <= 0xc2) {
+          if (o + 9 > b.length) return null;
+          return { width: u16be(b, o + 7), height: u16be(b, o + 5) };
+        }
+        o += 2 + len;
+      }
+      return null;
+    }
+    if (type === 'image/webp') {
+      if (b.length < 21 || ascii(b, 0, 4) !== 'RIFF' || ascii(b, 8, 4) !== 'WEBP') return null;
+      const chunk = ascii(b, 12, 4);
+      if (chunk === 'VP8X') {
+        if (b.length < 30) return null;
+        return { width: u24le(b, 24) + 1, height: u24le(b, 27) + 1 };
+      }
+      if (chunk === 'VP8L') {
+        if (b.length < 25 || b[20] !== 0x2f) return null;
+        const bits = (b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24)) >>> 0;
+        return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+      }
+      if (chunk === 'VP8 ') {
+        if (b.length < 30 || b[23] !== 0x9d || b[24] !== 0x01 || b[25] !== 0x2a) return null;
+        return { width: u16le(b, 26) & 0x3fff, height: u16le(b, 28) & 0x3fff };
+      }
+      return null;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+const errorMessage = (e: unknown): string =>
+  e instanceof Error && e.message ? e.message : String(e ?? 'unknown error');
+
+/** Rapikan daftar model dari provider sebelum disimpan ke profil:
+ *  hanya string non-kosong, tanpa duplikat, maks 500 (selaras state.ts). */
+const sanitizeModels = (models: unknown): string[] => Array.isArray(models)
+  ? [...new Set(models.filter((m): m is string => typeof m === 'string')
+    .map((m) => m.trim()).filter(Boolean))].slice(0, 500)
+  : [];
 
 const STR_ID = {
   data: 'data', secret: 'secret',
@@ -95,7 +191,11 @@ const STR_ID = {
   profileNamePh: 'mis. 9Router, OpenRouter, Gemini, Ollama',
   baseURL: 'Base URL (OpenAI-compatible)',
   model: 'Model',
-  modelHint: 'Ketik manual, atau klik Refresh untuk mengambil daftar model profil ini dari provider.',
+  modelHint: 'Ketik manual, pilih dari daftar (tombol panah menampilkan semua model), atau klik Refresh untuk mengambil daftar model profil ini dari provider.',
+  showAllModels: 'Tampilkan semua model',
+  hideModels: 'Sembunyikan daftar model',
+  modelListLabel: (n: number) => `Daftar model (${n}) — klik untuk memilih`,
+  noModelsYet: 'Belum ada daftar model. Klik Refresh untuk mengambilnya dari provider, atau ketik nama model manual.',
   fetching: 'Mengambil…', refresh: 'Refresh',
   apiKeyHint: 'API key profil ini disimpan di secret store OS lewat backend; tidak pernah masuk state, file, atau kembali ke frontend.',
   keySavedPh: '•••••••• (sudah tersimpan untuk profil ini)',
@@ -226,7 +326,11 @@ const STR_EN: typeof STR_ID = {
   profileNamePh: 'e.g. 9Router, OpenRouter, Gemini, Ollama',
   baseURL: 'Base URL (OpenAI-compatible)',
   model: 'Model',
-  modelHint: 'Type manually, or click Refresh to fetch this profile’s model list from the provider.',
+  modelHint: 'Type manually, pick from the list (the arrow button shows every model), or click Refresh to fetch this profile’s model list from the provider.',
+  showAllModels: 'Show all models',
+  hideModels: 'Hide model list',
+  modelListLabel: (n) => `Model list (${n}) — click to select`,
+  noModelsYet: 'No model list yet. Click Refresh to fetch it from the provider, or type the model name manually.',
   fetching: 'Fetching…', refresh: 'Refresh',
   apiKeyHint: 'This profile’s API key is stored in the OS secret store via the backend; it never enters state, files, or returns to the frontend.',
   keySavedPh: '•••••••• (already saved for this profile)',
@@ -367,7 +471,10 @@ export default function Settings() {
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [presetMsg, setPresetMsg] = useState('');
   const [section, setSection] = useState<Section>('provider');
+  const [modelListOpen, setModelListOpen] = useState(false);
   const [appearanceMsg, setAppearanceMsg] = useState('');
+  const [bgBusy, setBgBusy] = useState(false);
+  const bgBusyRef = useRef(false);
   const bgFileRef = useRef<HTMLInputElement>(null);
   const [feedbackCat, setFeedbackCat] = useState<'bug' | 'feature' | 'question'>('bug');
   const [feedbackText, setFeedbackText] = useState('');
@@ -384,8 +491,9 @@ export default function Settings() {
   const selected = profiles.find((p) => p.id === selectedId) ?? active;
   const selectedLabel = selected.name.trim() || providerFallback;
   const selectedHasKey = !!hasKeys[selected.id];
+  const selectedModels = sanitizeModels(selected.models);
   const profileIdsKey = profiles.map((p) => p.id).join(',');
-  /* Tampilan kaca efektif (state lama tanpa appearance -> default). */
+  /* Tampilan latar efektif (state lama tanpa appearance -> default). */
   const appearance = appearanceOf(s);
 
   const refreshMcp = useCallback(async () => {
@@ -432,12 +540,21 @@ export default function Settings() {
     d.settings.appearance = { ...appearanceOf(d.settings), ...partial };
   });
 
-  /** Baca gambar latar dari file sebagai data URL dengan batas ukuran jujur:
-   *  file > ±1,1 MB (data URL > ±1,5 MB) ditolak dengan pesan, latar utuh. */
+  /** Pilih gambar latar dengan aman. Urutan validasi SENGAJA sebelum file
+   *  dibaca penuh/didekode: (1) tipe + ukuran dari metadata File,
+   *  (2) magic bytes + dimensi dari header saja (maks 256 KB pertama),
+   *  (3) baru baca penuh sebagai data URL dan validasi hasilnya.
+   *  Semua kegagalan -> pesan dwibahasa, latar lama utuh, state tidak
+   *  pernah menerima data raksasa/rusak. */
   const onBgImageFile = async (file?: File) => {
-    if (!file) return;
-    if (!BG_IMAGE_TYPES.includes(file.type)) {
+    if (!file || bgBusyRef.current) return;
+    const type = resolveBgImageType(file);
+    if (!type) {
       setAppearanceMsg(tt('settings.appearance.imageWrongType', { name: file.name }));
+      return;
+    }
+    if (file.size === 0) {
+      setAppearanceMsg(tt('settings.appearance.imageCorrupt', { name: file.name }));
       return;
     }
     const maxFileBytes = Math.floor(MAX_BG_IMAGE_DATA_URL_LENGTH * 3 / 4);
@@ -447,25 +564,66 @@ export default function Settings() {
       }));
       return;
     }
+    bgBusyRef.current = true;
+    setBgBusy(true);
+    setAppearanceMsg(tt('settings.appearance.imageProcessing'));
     try {
-      const dataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result ?? ''));
-        reader.onerror = () => reject(reader.error ?? new Error(file.name));
-        reader.readAsDataURL(file);
-      });
-      if (!isValidBgImage(dataUrl)) {
-        setAppearanceMsg(tt('settings.appearance.imageTooBig', {
-          name: file.name, size: (file.size / 1_000_000).toFixed(2),
+      // Header saja: tolak file menyamar/rusak dan dimensi raksasa
+      // (penyebab dugaan force close saat decode) sebelum baca penuh.
+      const header = new Uint8Array(
+        await file.slice(0, Math.min(file.size, BG_HEADER_BYTES)).arrayBuffer(),
+      );
+      const dims = parseBgImageHeader(type, header);
+      if (!dims || dims.width <= 0 || dims.height <= 0) {
+        setAppearanceMsg(tt('settings.appearance.imageCorrupt', { name: file.name }));
+        return;
+      }
+      if (dims.width > MAX_BG_DIMENSION || dims.height > MAX_BG_DIMENSION
+        || dims.width * dims.height > MAX_BG_PIXELS) {
+        setAppearanceMsg(tt('settings.appearance.imageDimensionsTooBig', {
+          name: file.name, width: dims.width, height: dims.height,
         }));
         return;
       }
-      setAppearance({ bgPreset: 'image', bgImage: dataUrl });
+      const rawDataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        const timer = window.setTimeout(() => {
+          try { reader.abort(); } catch { /* abaikan */ }
+          reject(new Error('timeout'));
+        }, 15_000);
+        const done = (fn: () => void) => { window.clearTimeout(timer); fn(); };
+        reader.onload = () => done(() => resolve(String(reader.result ?? '')));
+        reader.onerror = () => done(() => reject(reader.error ?? new Error(file.name)));
+        reader.onabort = () => done(() => reject(new Error('aborted')));
+        try { reader.readAsDataURL(file); } catch (e) { done(() => reject(e)); }
+      });
+      // MIME file bisa kosong/generik: paksa prefix sesuai tipe terverifikasi.
+      const dataUrl = rawDataUrl.replace(/^data:[^;,]*;base64,/, `data:${type};base64,`);
+      const dataUrlTooLong = dataUrl.length > MAX_BG_IMAGE_DATA_URL_LENGTH;
+      if (!isValidBgImage(dataUrl)) {
+        setAppearanceMsg(dataUrlTooLong
+          ? tt('settings.appearance.imageTooBig', {
+            name: file.name, size: (file.size / 1_000_000).toFixed(2),
+          })
+          : tt('settings.appearance.imageCorrupt', { name: file.name }));
+        return;
+      }
+      try {
+        setAppearance({ bgPreset: 'image', bgImage: dataUrl });
+      } catch (e) {
+        setAppearanceMsg(tt('settings.appearance.imageSaveFailed', {
+          name: file.name, message: errorMessage(e),
+        }));
+        return;
+      }
       setAppearanceMsg(tt('settings.appearance.imageSaved'));
     } catch (e) {
       setAppearanceMsg(tt('settings.appearance.imageReadFailed', {
-        name: file.name, message: (e as Error).message,
+        name: file.name, message: errorMessage(e),
       }));
+    } finally {
+      bgBusyRef.current = false;
+      setBgBusy(false);
     }
   };
 
@@ -491,6 +649,7 @@ export default function Settings() {
 
   const selectProfile = (id: string) => {
     setSelectedId(id);
+    setModelListOpen(false);
     setApiKey('');
     setTestResult('');
     setModelMsg('');
@@ -598,7 +757,10 @@ export default function Settings() {
       const r = await bridge.testConnection(profile.baseURL, profile.model, profile.id);
       const note = keySaved ? L.keySavedBeforeTest : '';
       setTestResult(`${r.ok ? '✓' : '✗'} ${profile.name.trim() || providerFallback}: ${r.message}${note}`);
-      if (r.models?.length) mutateProfile(profile.id, (p) => { p.models = r.models as string[]; });
+      if (r.models?.length) {
+        const models = sanitizeModels(r.models);
+        if (models.length) mutateProfile(profile.id, (p) => { p.models = models; });
+      }
     } catch (e) { setTestResult(`✗ ${profile.name.trim() || providerFallback}: ${(e as Error).message}`); }
   };
   const refreshModels = async () => {
@@ -610,9 +772,11 @@ export default function Settings() {
       const note = keySaved ? L.keySavedNote : '';
       const r = await bridge.listModels(profile.baseURL, profile.id);
       if (r.ok) {
-        mutateProfile(profile.id, (p) => { p.models = r.models; });
-        setModelMsg((r.models.length
-          ? L.modelsFound(r.models.length, profile.name.trim() || providerFallback)
+        const models = sanitizeModels(r.models);
+        mutateProfile(profile.id, (p) => { p.models = models; });
+        setModelListOpen(models.length > 0);
+        setModelMsg((models.length
+          ? L.modelsFound(models.length, profile.name.trim() || providerFallback)
           : L.modelsNone(profile.name.trim() || providerFallback)) + note);
       } else {
         setModelMsg(L.modelsFailed(profile.name.trim() || providerFallback, r.message) + note);
@@ -734,7 +898,7 @@ export default function Settings() {
   const pickPreset = (preset: BgPreset) => {
     if (preset === 'image' && !appearance.bgImage) {
       /* Belum ada gambar: preset ini membuka pemilih file, bukan tombol mati. */
-      bgFileRef.current?.click();
+      if (!bgBusyRef.current) bgFileRef.current?.click();
       return;
     }
     setAppearance({ bgPreset: preset });
@@ -746,10 +910,18 @@ export default function Settings() {
       <div className="toolbar"><strong>{tt('settings.title')}</strong>
         <span className="hint">{appInfo ? `v${appInfo.version} · ${appInfo.os}/${appInfo.arch} · ${L.data}: ${appInfo.dataDir} · ${L.secret}: ${appInfo.secretBackend}` : ''}</span></div>
 
-      <nav className="row-wrap" aria-label={tt('settings.sectionsLabel')} style={{ marginBottom: 12 }}>
+      {/* Navigasi seksi: padding sejajar panel (var(--pad)), tidak menempel
+          tepi kiri; satu baris yang bisa digeser horizontal bila sempit. */}
+      <nav aria-label={tt('settings.sectionsLabel')} style={{
+        display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'nowrap',
+        overflowX: 'auto', overflowY: 'hidden', maxWidth: '100%',
+        boxSizing: 'border-box', padding: '6px var(--pad) 10px', marginBottom: 2,
+        scrollbarWidth: 'thin',
+      }}>
         {SECTIONS.map((sec) => (
           <button key={sec.id} type="button" aria-pressed={section === sec.id}
             className={`btn btn-small${section === sec.id ? ' btn-accent' : ''}`}
+            style={{ flexShrink: 0, whiteSpace: 'nowrap' }}
             onClick={() => setSection(sec.id)}>
             {sec.icon} {sec.label}
           </button>
@@ -807,14 +979,67 @@ export default function Settings() {
               onChange={(e) => mutateProfile(selected.id, (p) => { p.baseURL = e.target.value; })} />
           </Field>
           <Field label={L.model} hint={modelMsg || L.modelHint}>
-            <div className="row">
-              <input className="grow" value={selected.model} list={`model-list-${selected.id}`} aria-label={L.model}
-                onChange={(e) => mutateProfile(selected.id, (p) => { p.model = e.target.value; })} />
-              <datalist id={`model-list-${selected.id}`}>{selected.models.map((m) => <option key={m} value={m} />)}</datalist>
-              <button type="button" className="btn btn-small" disabled={refreshingModels}
-                onClick={() => void refreshModels()}>
-                <RefreshCw size={14} /> {refreshingModels ? L.fetching : L.refresh}
-              </button>
+            {/* BUKAN <datalist>: browser memfilter opsi datalist mengikuti
+                teks input, jadi setelah satu model terpilih daftar hanya
+                menampilkan model itu. Daftar kustom ini selalu menampilkan
+                SELURUH model profil; input tetap bebas diketik manual. */}
+            <div style={{ position: 'relative' }}
+              onBlur={(e) => {
+                if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setModelListOpen(false);
+              }}>
+              <div className="row" style={{ margin: 0 }}>
+                <input className="grow" value={selected.model} aria-label={L.model}
+                  autoComplete="off" spellCheck={false}
+                  onChange={(e) => mutateProfile(selected.id, (p) => { p.model = e.target.value; })}
+                  onKeyDown={(e) => { if (e.key === 'Escape') setModelListOpen(false); }} />
+                <button type="button" className="btn btn-small"
+                  aria-haspopup="listbox" aria-expanded={modelListOpen}
+                  aria-label={modelListOpen ? L.hideModels : L.showAllModels}
+                  title={modelListOpen ? L.hideModels : L.showAllModels}
+                  onClick={() => setModelListOpen((open) => !open)}>
+                  <ChevronDown size={14} style={{
+                    transform: modelListOpen ? 'rotate(180deg)' : undefined,
+                    transition: 'transform .15s ease',
+                  }} />
+                </button>
+                <button type="button" className="btn btn-small" disabled={refreshingModels}
+                  onClick={() => void refreshModels()}>
+                  <RefreshCw size={14} /> {refreshingModels ? L.fetching : L.refresh}
+                </button>
+              </div>
+              {modelListOpen && (
+                <div role="listbox" aria-label={L.modelListLabel(selectedModels.length)}
+                  style={{
+                    position: 'absolute', top: 'calc(100% + 6px)', left: 0, right: 0, zIndex: 30,
+                    maxHeight: 260, overflowY: 'auto', padding: 6, borderRadius: 12,
+                    border: '1px solid var(--border)', background: 'var(--bg-2)',
+                    boxShadow: '0 12px 32px var(--shadow)',
+                  }}>
+                  {selectedModels.length === 0
+                    ? <p className="hint" style={{ margin: 6 }}>{L.noModelsYet}</p>
+                    : selectedModels.map((m) => {
+                      const isCurrent = m === selected.model;
+                      return (
+                        <button key={m} type="button" role="option" aria-selected={isCurrent}
+                          className="btn btn-small"
+                          style={{
+                            display: 'flex', width: '100%', justifyContent: 'space-between',
+                            textAlign: 'left', marginBottom: 4, whiteSpace: 'normal',
+                            wordBreak: 'break-all',
+                            borderColor: isCurrent ? s.accent : undefined,
+                            fontWeight: isCurrent ? 600 : undefined,
+                          }}
+                          onClick={() => {
+                            mutateProfile(selected.id, (p) => { p.model = m; });
+                            setModelListOpen(false);
+                          }}>
+                          <span className="mono">{m}</span>
+                          {isCurrent && <Check size={14} aria-hidden="true" />}
+                        </button>
+                      );
+                    })}
+                </div>
+              )}
             </div>
           </Field>
         </div>
@@ -902,8 +1127,11 @@ export default function Settings() {
           </Field>
           <Field label={tt('settings.appearance.imageLabel')} hint={tt('settings.appearance.imageHint')}>
             <div className="row-wrap">
-              <button type="button" className="btn btn-small" onClick={() => bgFileRef.current?.click()}>
-                <ImageIcon size={14} /> {tt('settings.appearance.chooseImage')}
+              <button type="button" className="btn btn-small" disabled={bgBusy}
+                onClick={() => bgFileRef.current?.click()}>
+                <ImageIcon size={14} /> {bgBusy
+                  ? tt('settings.appearance.imageProcessing')
+                  : tt('settings.appearance.chooseImage')}
               </button>
               <input ref={bgFileRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden
                 aria-label={tt('settings.appearance.chooseImage')}

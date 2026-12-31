@@ -25,13 +25,13 @@
 package store
 
 import (
-	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -111,27 +111,50 @@ func (s *JSONStore) Revision() int64 {
 }
 
 // validateState memeriksa stateJSON: ukuran, JSON valid, objek di level
-// atas, dan version (bila ada) bilangan bulat 0..MaxStateVersion.
+// atas, dan version (bila ada) bilangan bulat 0..MaxStateVersion. Dipakai
+// jalur Load/backup: gambar latar TIDAK diperiksa di sini agar state lama
+// yang berisi gambar berbahaya tidak dikarantina (lihat bgimage.go).
 func validateState(stateJSON string) error {
+	return validateStateInternal(stateJSON, false)
+}
+
+// validateStateForSave seperti validateState, ditambah validasi gambar
+// latar (settings.appearance.bgImage): Save menolak gambar yang terlalu
+// besar/format salah/berdimensi raksasa dengan error jelas, tanpa
+// menimpa state lama.
+func validateStateForSave(stateJSON string) error {
+	return validateStateInternal(stateJSON, true)
+}
+
+func validateStateInternal(stateJSON string, checkBgImage bool) error {
 	if len(stateJSON) > MaxStateBytes {
 		return fmt.Errorf("state terlalu besar: %d byte (maks %d)", len(stateJSON), MaxStateBytes)
 	}
-	trimmed := bytes.TrimSpace([]byte(stateJSON))
+	trimmed := strings.TrimSpace(stateJSON)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
 		return errors.New("state bukan objek JSON")
 	}
-	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(trimmed, &obj); err != nil {
+	// Hanya version + settings yang ditahan; field lain (chat, gambar
+	// pesan, artefak) cukup divalidasi sintaksnya oleh decoder tanpa
+	// disalin ke map, agar autosave state besar tidak menggandakan memori.
+	var obj struct {
+		Version  json.RawMessage `json:"version"`
+		Settings json.RawMessage `json:"settings"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
 		return fmt.Errorf("state bukan JSON valid: %w", err)
 	}
-	if raw, ok := obj["version"]; ok {
+	if len(obj.Version) > 0 {
 		var v float64
-		if err := json.Unmarshal(raw, &v); err != nil || v != math.Trunc(v) || v < 0 {
-			return fmt.Errorf("field version state tidak valid: %s", string(raw))
+		if err := json.Unmarshal(obj.Version, &v); err != nil || v != math.Trunc(v) || v < 0 {
+			return fmt.Errorf("field version state tidak valid: %s", string(obj.Version))
 		}
 		if v > MaxStateVersion {
 			return fmt.Errorf("versi state %d lebih baru dari yang dikenali aplikasi ini (maks %d); perbarui Lexosflow, state tidak ditimpa", int(v), MaxStateVersion)
 		}
+	}
+	if checkBgImage {
+		return validateBgImageInState(obj.Settings)
 	}
 	return nil
 }
@@ -231,7 +254,7 @@ func syncDir(dir string) {
 // korup, file itu dikarantina (bukan dijadikan backup, agar backup bagus
 // sebelumnya tidak tertimpa). Pemanggil wajib memegang s.mu.
 func (s *JSONStore) saveLocked(stateJSON string) error {
-	if err := validateState(stateJSON); err != nil {
+	if err := validateStateForSave(stateJSON); err != nil {
 		return err
 	}
 	if prev, err := os.ReadFile(s.path); err == nil {

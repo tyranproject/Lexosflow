@@ -9,7 +9,7 @@ import {
 import { bridge, type AppInfo } from './bridge';
 import {
   demoState, emptyState, emptyPerProject, normalizeState, uid, EXT_META, activeModel, activeProvider,
-  type AppState, type ExtId, type View,
+  type AppState, type ExtId, type View, isValidBgImage,
 } from './state';
 import { t, type Lang } from './i18n';
 import { Ctx, type AppCtx } from './ctx';
@@ -63,8 +63,8 @@ function readAppearance(settings: unknown): Required<AppearanceLike> {
 }
 /* Hanya skema aman untuk latar gambar/warna dari pengaturan pengguna. */
 function safeBgImageUrl(value: string): string {
-  if (/^(data:image\/|blob:|https?:\/\/)/i.test(value)) return value;
-  return '';
+  // Hanya data URL gambar yang lolos validasi format+dimensi (anti force close).
+  return isValidBgImage(value) ? value : '';
 }
 
 interface ApprovalReq { id: string; title: string; detail: string; resolve: (v: boolean) => void }

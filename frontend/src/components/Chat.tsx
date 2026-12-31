@@ -41,6 +41,121 @@ function providerInitial(name: string): string {
 function effortLabel(lang: Lang, effort: Effort): string {
   return t(lang, effort === 'low' ? 'picker.levelLow' : effort === 'high' ? 'picker.levelHigh' : 'picker.levelMedium');
 }
+/** Teks dwibahasa lokal Chat.tsx (tanpa menambah kunci i18n.ts). */
+function tr(lang: Lang, id: string, en: string): string {
+  return lang === 'en' ? en : id;
+}
+
+/* ---------------- Error provider yang ramah (v2.5.1) ----------------
+   Error mentah provider disimpan di pesan dengan penanda ini; render
+   menerjemahkannya jadi kalimat jelas dwibahasa + tombol Coba lagi,
+   JSON/teks mentah hanya tampil di lipatan "Detail teknis".
+   Pesan error lama (prefix i18n chat.streamError/chat.error/chat.failed
+   dan image.failed) juga dikenali agar riwayat lama ikut ramah. */
+const PROVIDER_ERROR_MARKER = '[[lexosflow-provider-error]]';
+const PROVIDER_IMAGE_ERROR_MARKER = '[[lexosflow-provider-error:image]]';
+function stripProviderCode(raw: string): string {
+  // Kontrak mesin backend: awalan [provider:<kode>] tidak ditampilkan ke pengguna.
+  return raw.replace(/^\[provider:[a-z0-9_]+\]\s*/i, '').trim();
+}
+function providerErrorContent(raw: string, image = false): string {
+  return `${image ? PROVIDER_IMAGE_ERROR_MARKER : PROVIDER_ERROR_MARKER}\n${stripProviderCode(raw) || 'unknown error'}`;
+}
+/** Isi mentah error bila pesan ini pesan error provider, selain itu null.
+    image=true bila gagalnya dari mode Buat gambar (Coba lagi mengulang
+    pembuatan gambar, bukan chat). */
+function parseProviderError(role: Message['role'], content: string): { raw: string; image: boolean } | null {
+  const text = content.trim();
+  if (text.startsWith(PROVIDER_IMAGE_ERROR_MARKER)) {
+    return { raw: stripProviderCode(text.slice(PROVIDER_IMAGE_ERROR_MARKER.length)) || 'unknown error', image: true };
+  }
+  if (text.startsWith(PROVIDER_ERROR_MARKER)) {
+    return { raw: stripProviderCode(text.slice(PROVIDER_ERROR_MARKER.length)) || 'unknown error', image: false };
+  }
+  if (role === 'system') {
+    const legacy = /^(?:Error streaming|Streaming error):\s*([\s\S]+)$/.exec(text);
+    if (legacy) return { raw: stripProviderCode(legacy[1]), image: false };
+  }
+  if (role === 'assistant') {
+    const image = /^(?:Gagal membuat gambar|Failed to create image):\s*([\s\S]+?)(?:\n\n(?:Mode Buat gambar|Create image mode)[\s\S]*)?$/.exec(text);
+    if (image) return { raw: stripProviderCode(image[1]), image: true };
+  }
+  return null;
+}
+type ProviderErrorKind = 'queue' | 'rate' | 'auth' | 'model' | 'timeout' | 'network' | 'server' | 'request' | 'unknown';
+interface ProviderErrorInfo { kind: ProviderErrorKind; status: number | null; title: string; body: string; hint: string }
+function classifyProviderError(lang: Lang, raw: string): ProviderErrorInfo {
+  const text = raw.toLowerCase();
+  const statusMatch = /(?:http|status(?:\s*code)?|code|error)\D{0,4}([1-5]\d\d)\b/.exec(text)
+    ?? /"status"\s*:\s*([1-5]\d\d)\b/.exec(text)
+    ?? /(?:^|[\s:(\[])(400|401|403|404|422|429|500|502|503|504)\b/.exec(text);
+  const status = statusMatch ? Number(statusMatch[1]) : null;
+  const has = (...needles: string[]) => needles.some((n) => text.includes(n));
+  let kind: ProviderErrorKind = 'unknown';
+  if (has('queue full', 'queue is full', 'antrean penuh', 'antrian penuh', 'too many requests in queue',
+    'server busy', 'server is busy', 'overloaded', 'capacity', 'sedang sibuk', 'antrean')) kind = 'queue';
+  else if (status === 429 || has('rate limit', 'rate_limit', 'too many requests', 'quota exceeded',
+    'quota', 'batas permintaan', 'terlalu banyak permintaan')) kind = 'rate';
+  else if (status === 401 || status === 403 || has('unauthorized', 'forbidden', 'invalid api key',
+    'invalid_api_key', 'authentication', 'auth failed', 'api key tidak valid', 'tidak terotorisasi')) kind = 'auth';
+  else if (has('model not found', 'unknown model', 'model does not exist', 'model tidak ditemukan',
+    'no such model', 'invalid model') || status === 404) kind = 'model';
+  else if (has('timeout', 'timed out', 'deadline exceeded', 'waktu habis', 'melebihi batas waktu')) kind = 'timeout';
+  else if (has('network', 'fetch failed', 'econnrefused', 'econnreset', 'enotfound', 'no such host',
+    'connection refused', 'connection reset', 'dial tcp', 'dns', 'certificate', 'sertifikat',
+    'tls', 'jaringan', 'koneksi gagal', 'tidak dapat terhubung', 'terputus', 'interrupted')) kind = 'network';
+  else if (has('service unavailable', 'layanan tidak tersedia')) kind = 'queue';
+  else if (has('bad gateway', 'internal server error', 'server error')) kind = 'server';
+  else if (status !== null && status >= 500) kind = status === 503 ? 'queue' : 'server';
+  else if (status === 400 || status === 422 || has('invalid request', 'bad request', 'permintaan tidak valid')) kind = 'request';
+  const copy: Record<ProviderErrorKind, [string, string, string, string, string, string]> = {
+    // [judul ID, isi ID, saran ID, judul EN, isi EN, saran EN]
+    queue: ['Provider sedang penuh', 'Antrean provider penuh atau servernya sedang sibuk, jadi pesanmu belum diproses.',
+      'Tunggu sebentar lalu coba lagi, atau ganti provider/model lewat pemilih di composer.',
+      'Provider is full right now', 'The provider queue is full or its server is busy, so your message was not processed yet.',
+      'Wait a moment and try again, or switch provider/model in the composer picker.'],
+    rate: ['Batas permintaan tercapai', 'Provider membatasi jumlah permintaan (rate limit/kuota), jadi pesanmu ditolak untuk sementara.',
+      'Tunggu beberapa saat lalu coba lagi. Bila sering terjadi, periksa kuota akun provider atau ganti provider/model.',
+      'Request limit reached', 'The provider is rate-limiting requests (rate limit/quota), so your message was rejected for now.',
+      'Wait a bit and try again. If this keeps happening, check your provider account quota or switch provider/model.'],
+    auth: ['API key ditolak provider', 'Provider menolak akses: API key salah, kedaluwarsa, atau tidak punya izin untuk model ini.',
+      'Periksa API key provider aktif di Pengaturan, lalu coba lagi.',
+      'API key rejected by provider', 'The provider denied access: the API key is wrong, expired, or not allowed for this model.',
+      'Check the active provider API key in Settings, then try again.'],
+    model: ['Model tidak ditemukan', 'Provider tidak mengenali model yang dipilih, atau alamat endpoint (Base URL) tidak ditemukan.',
+      'Pilih model lain lewat pemilih di composer, atau periksa Base URL provider di Pengaturan.',
+      'Model not found', 'The provider does not recognize the selected model, or the endpoint address (Base URL) was not found.',
+      'Pick another model in the composer picker, or check the provider Base URL in Settings.'],
+    timeout: ['Provider terlalu lama merespons', 'Permintaan ke provider melewati batas waktu sebelum jawaban selesai.',
+      'Coba lagi; bila berulang, ganti model/provider yang lebih cepat atau periksa koneksi internet.',
+      'Provider took too long', 'The request to the provider timed out before the answer finished.',
+      'Try again; if it repeats, switch to a faster model/provider or check your internet connection.'],
+    network: ['Koneksi ke provider gagal', 'Lexosflow tidak berhasil terhubung ke provider (jaringan, alamat, atau sertifikat bermasalah).',
+      'Periksa koneksi internet dan Base URL provider di Pengaturan, lalu coba lagi.',
+      'Could not reach the provider', 'Lexosflow could not connect to the provider (network, address, or certificate problem).',
+      'Check your internet connection and the provider Base URL in Settings, then try again.'],
+    server: ['Provider bermasalah', 'Server provider mengalami gangguan internal saat memproses pesanmu.',
+      'Ini bukan kesalahan di komputermu. Tunggu sebentar lalu coba lagi, atau ganti provider/model.',
+      'Provider problem', 'The provider server hit an internal problem while processing your message.',
+      'This is not a fault on your computer. Wait a moment and try again, or switch provider/model.'],
+    request: ['Permintaan ditolak provider', 'Provider menolak isi permintaan ini, biasanya karena model tidak mendukung salah satu isinya (mis. gambar atau level).',
+      'Coba ganti model/level, atau kirim tanpa lampiran gambar.',
+      'Request rejected by provider', 'The provider rejected this request, usually because the model does not support part of it (e.g. images or the level).',
+      'Try another model/level, or send without image attachments.'],
+    unknown: ['Gagal menghubungi provider', 'Terjadi kesalahan saat meminta jawaban ke provider dan pesanmu belum terjawab.',
+      'Coba lagi; bila berulang, ganti provider/model atau lihat detail teknis di bawah.',
+      'Could not get an answer', 'Something went wrong while asking the provider and your message was not answered yet.',
+      'Try again; if it repeats, switch provider/model or open the technical details below.'],
+  };
+  const c = copy[kind];
+  return { kind, status, title: tr(lang, c[0], c[3]), body: tr(lang, c[1], c[4]), hint: tr(lang, c[2], c[5]) };
+}
+
+/** Payload satu pengiriman chat; dipakai send() dan Coba lagi. */
+interface SendPayload {
+  promptText: string; attachments: Attachment[]; imageUris: string[];
+  unreadableNotes: { rel: string; content: string }[];
+}
 
 /** Langkah nyata agent bawaan yang sedang berjalan (event progress v2.4.0). */
 interface LiveProgress {
@@ -585,13 +700,15 @@ export default function Chat() {
         });
         setModelMsg(t(lang, 'picker.refreshed', { count: models.length, provider: profile.name }));
       } else {
+        const info = classifyProviderError(lang, r.message || '');
         setModelMsg(t(lang, 'picker.refreshFailed', {
           provider: profile.name,
-          message: r.message || t(lang, 'picker.noMatch'),
+          message: r.message ? `${info.title}. ${info.hint}` : t(lang, 'picker.noMatch'),
         }));
       }
     } catch (e) {
-      setModelMsg(t(lang, 'picker.refreshFailed', { provider: profile.name, message: (e as Error).message }));
+      const info = classifyProviderError(lang, (e as Error).message);
+      setModelMsg(t(lang, 'picker.refreshFailed', { provider: profile.name, message: `${info.title}. ${info.hint}` }));
     } finally { setModelLoading(false); }
   };
 
@@ -798,15 +915,17 @@ export default function Chat() {
   };
 
   /* ---------- Mode Buat gambar (provider aktif) ---------- */
-  const sendImagePrompt = async (prompt: string) => {
+  const sendImagePrompt = async (prompt: string, appendUser = true) => {
     if (!model) {
       setComposerMsg(t(lang, 'image.emptyModel'));
       return;
     }
-    setInput('');
-    setImageMode(false);
-    appendMsg({ id: uid(), role: 'user', content: prompt, ts: now() });
-    if (isDefaultTitle(session.title)) patchSession((s) => { s.title = prompt.slice(0, 42); });
+    if (appendUser) {
+      setInput('');
+      setImageMode(false);
+      appendMsg({ id: uid(), role: 'user', content: prompt, ts: now() });
+      if (isDefaultTitle(session.title)) patchSession((s) => { s.title = prompt.slice(0, 42); });
+    }
     update((d) => recordRecent(d, providerId, model));
     const replyId = uid();
     appendMsg({ id: replyId, role: 'assistant', content: '…', ts: now() });
@@ -828,7 +947,7 @@ export default function Chat() {
     } catch (e) {
       if (stoppedIds.current.has(id)) return;
       patchMsg(replyId, (m) => {
-        m.content = t(lang, 'image.failed', { message: (e as Error).message, model });
+        m.content = providerErrorContent((e as Error).message, true);
       });
     } finally {
       // Hanya run ini yang boleh mematikan busy; run baru setelah Stop
@@ -856,6 +975,25 @@ export default function Chat() {
     const images = imageChips; setImageChips([]);
     const unreadable = fileChips; setFileChips([]);
     const promptText = text || t(lang, 'composer.explainAttachment');
+    const unreadableNotes = unreadable.map((u) => ({
+      rel: u.name,
+      content: t(lang, 'composer.unreadableNote', { name: u.name, size: fmtSize(u.size) }),
+    }));
+    await executeSend(
+      { promptText, attachments, imageUris: images.map((x) => x.dataUri), unreadableNotes },
+      { appendUser: true },
+    );
+  };
+
+  /** Kirim satu payload chat. appendUser=false untuk Coba lagi: pesan
+      pengguna terakhir tidak diduplikasi, hanya jawaban baru yang dibuat
+      (dengan provider/model/level yang aktif saat ini). historyOverride
+      dipakai Coba lagi agar konteks berhenti sebelum pesan yang diulang. */
+  const executeSend = async (payload: SendPayload, opts: {
+    appendUser: boolean;
+    historyOverride?: { role: Message['role']; content: string }[];
+  }) => {
+    const { promptText, attachments, imageUris, unreadableNotes } = payload;
     const used = relevantMemories(per.memories, promptText + ' ' + attachments.map((a) => a.rel).join(' '));
     if (used.length) update((d) => {
       for (const m of d.perProject[project.id].memories) {
@@ -863,17 +1001,15 @@ export default function Chat() {
       }
     });
     if (harness === 'builtin' && hasKey) update((d) => recordRecent(d, providerId, model));
-    const unreadableNotes = unreadable.map((u) => ({
-      rel: u.name,
-      content: t(lang, 'composer.unreadableNote', { name: u.name, size: fmtSize(u.size) }),
-    }));
-    appendMsg({
-      id: uid(), role: 'user', content: promptText, ts: now(),
-      attachments: (attachments.length || unreadableNotes.length)
-        ? [...attachments, ...unreadableNotes] : undefined,
-      images: images.length ? images.map((x) => x.dataUri) : undefined,
-    });
-    if (isDefaultTitle(session.title)) patchSession((s) => { s.title = promptText.slice(0, 42); });
+    if (opts.appendUser) {
+      appendMsg({
+        id: uid(), role: 'user', content: promptText, ts: now(),
+        attachments: (attachments.length || unreadableNotes.length)
+          ? [...attachments, ...unreadableNotes] : undefined,
+        images: imageUris.length ? imageUris : undefined,
+      });
+      if (isDefaultTitle(session.title)) patchSession((s) => { s.title = promptText.slice(0, 42); });
+    }
     // Cerminkan sumber kebenaran ke sesi (kompatibilitas data lama).
     patchSession((s) => { s.harness = harness; s.model = model; });
     const replyId = uid();
@@ -897,7 +1033,7 @@ export default function Chat() {
     try {
       if (harness !== 'builtin') {
         const template = state.settings.templates[harness as 'claude' | 'opencode' | 'pi'] ?? harness;
-        const imageNote = images.length ? t(lang, 'chat.harnessImageNote', { count: images.length }) : '';
+        const imageNote = imageUris.length ? t(lang, 'chat.harnessImageNote', { count: imageUris.length }) : '';
         // Prompt ditampilkan PENUH di modal (bisa di-scroll), tidak dipotong.
         const ok = await approve(t(lang, 'chat.harnessConfirmTitle'),
           t(lang, 'chat.harnessConfirmBody', {
@@ -946,7 +1082,7 @@ export default function Chat() {
           patchSession((sess) => {
             const reply = sess.messages.find((m) => m.id === replyId);
             if (reply && !reply.content.trim()) reply.content = t(lang, 'chat.noAnswer');
-            sess.messages.push({ id: uid(), role: 'system', content: t(lang, 'chat.streamError', { message }), ts: now() });
+            sess.messages.push({ id: uid(), role: 'system', content: providerErrorContent(message), ts: now() });
           });
         };
         const off = bridge.onEvent(`chat:${id}`, (data) => {
@@ -983,7 +1119,7 @@ export default function Chat() {
           }
           if (ev.type === 'error') {
             saveContextMeta(ev.filesRead, ev.filesChanged, ev.contextMode);
-            reportStreamError(ev.data || t(lang, 'chat.failed', { message: 'stream' }));
+            reportStreamError(ev.data || tr(lang, 'Koneksi streaming ke provider terputus.', 'The streaming connection to the provider was interrupted.'));
           }
           if (ev.type === 'done') {
             saveContextMeta(ev.filesRead, ev.filesChanged, ev.contextMode);
@@ -992,13 +1128,15 @@ export default function Chat() {
           }
           if (ev.type === 'done' || ev.type === 'error') { off(); }
         });
-        const history = session.messages.slice(-20).map((m) => ({ role: m.role, content: m.content }));
+        const history = opts.historyOverride ?? session.messages
+          .filter((m) => !parseProviderError(m.role, m.content))
+          .slice(-20).map((m) => ({ role: m.role, content: m.content }));
         try {
           const final = await bridge.chatComplete({
             id,
             // Provider aktif: baseURL+model+effort+providerId yang dipilih.
             baseURL, model, effort, providerId,
-            images: images.map((x) => x.dataUri),
+            images: imageUris,
             // Agent bawaan membaca folder proyek yang dibuka (v2.4.0);
             // harness eksternal di atas tidak berubah.
             projectPath: project.path, projectName: project.name,
@@ -1018,17 +1156,24 @@ export default function Chat() {
         await new Promise((r) => setTimeout(r, 350));
         const answer = (brainstorm ? t(lang, 'chat.brainstormPrefix') : '') +
           localReply(promptText, { projectName: project.name, memories: used, attachments }) +
-          (images.length ? t(lang, 'chat.localImageNote', { count: images.length }) : '');
+          (imageUris.length ? t(lang, 'chat.localImageNote', { count: imageUris.length }) : '');
         patchMsg(replyId, (m) => { m.content = answer; });
       }
     } catch (e) {
-      // Error tidak menimpa jawaban parsial yang sudah masuk.
+      // Error tidak menimpa jawaban parsial yang sudah masuk. Harness
+      // bawaan = error provider (ramah + Coba lagi); harness eksternal
+      // tetap teks error biasa, bukan disalahkan ke provider.
+      const raw = (e as Error).message;
       patchSession((sess) => {
         const reply = sess.messages.find((m) => m.id === replyId);
         if (reply && reply.content.trim() && reply.content !== '…') {
-          sess.messages.push({ id: uid(), role: 'system', content: t(lang, 'chat.error', { message: (e as Error).message }), ts: now() });
+          sess.messages.push({
+            id: uid(), role: 'system', ts: now(),
+            content: harness === 'builtin' ? providerErrorContent(raw) : t(lang, 'chat.error', { message: raw }),
+          });
         } else if (reply) {
-          reply.content = t(lang, 'chat.failed', { message: (e as Error).message });
+          reply.content = harness === 'builtin' ? providerErrorContent(raw) : t(lang, 'chat.failed', { message: raw });
+          if (harness === 'builtin') reply.role = 'system';
         }
       });
     } finally {
@@ -1041,6 +1186,55 @@ export default function Chat() {
         stopRef.current = null; setBusy(false);
       }
     }
+  };
+
+  /** Coba lagi: kirim ulang pesan pengguna terakhir sebelum kartu error
+      ini, persis isinya (teks + lampiran + gambar yang tersimpan di
+      pesan itu), memakai provider/model/level yang aktif sekarang.
+      Kartu error dan placeholder jawaban gagal dibuang; jawaban parsial
+      yang sudah masuk dipertahankan. Gelembung pengguna tidak diduplikasi. */
+  const retryLast = async (errorMsgId: string) => {
+    if (busy) return;
+    const errIdx = session.messages.findIndex((m) => m.id === errorMsgId);
+    if (errIdx < 0) return;
+    const parsed = parseProviderError(session.messages[errIdx].role, session.messages[errIdx].content);
+    if (!parsed) return;
+    let userIdx = -1;
+    for (let i = errIdx - 1; i >= 0; i--) {
+      if (session.messages[i].role === 'user') { userIdx = i; break; }
+    }
+    if (userIdx < 0) return;
+    const userMsg = session.messages[userIdx];
+    if (parsed.image) {
+      if (!model) { setComposerMsg(t(lang, 'image.emptyModel')); return; }
+    } else if (harness === 'builtin' && hasKey && !model) {
+      setComposerMsg(t(lang, 'chat.emptyModel'));
+      return;
+    }
+    const noAnswer = [t(lang, 'chat.noAnswer'), t(lang, 'chat.stoppedNoAnswer'), '(tidak ada jawaban)', '(no answer)'];
+    const removeIds = new Set<string>([errorMsgId]);
+    for (let i = userIdx + 1; i < errIdx; i++) {
+      const m = session.messages[i];
+      if (m.role === 'assistant' && (!m.content.trim() || m.content.trim() === '…'
+        || noAnswer.includes(m.content.trim()))) removeIds.add(m.id);
+    }
+    const historyOverride = session.messages.slice(0, userIdx)
+      .filter((m) => !parseProviderError(m.role, m.content))
+      .slice(-20).map((m) => ({ role: m.role, content: m.content }));
+    patchSession((sess) => {
+      sess.messages = sess.messages.filter((m) => !removeIds.has(m.id));
+    });
+    setComposerMsg('');
+    if (parsed.image) {
+      await sendImagePrompt(userMsg.content, false);
+      return;
+    }
+    await executeSend({
+      promptText: userMsg.content,
+      attachments: userMsg.attachments ?? [],
+      imageUris: userMsg.images ?? [],
+      unreadableNotes: [],
+    }, { appendUser: false, historyOverride });
   };
 
   /* ---------- Artefak ---------- */
@@ -1064,7 +1258,7 @@ export default function Chat() {
   });
 
   const createTasks = () => {
-    const last = [...session.messages].reverse().find((m) => m.role === 'assistant' && m.content.trim() && m.content !== '…');
+    const last = [...session.messages].reverse().find((m) => m.role === 'assistant' && m.content.trim() && m.content !== '…' && !parseProviderError(m.role, m.content));
     if (!last) { notify(t(lang, 'draft.noAnswer')); return; }
     setDrafts(splitDraftTasks(last.content).map((d) => ({ title: d.title, checked: true })));
   };
@@ -1082,7 +1276,7 @@ export default function Chat() {
   };
 
   const compactSummary = (messages: Message[]): string => messages
-    .map((m) => `- ${m.role === 'user' ? t(lang, 'compact.roleUser') : m.role === 'assistant' ? t(lang, 'compact.roleAssistant') : t(lang, 'compact.roleSystem')}: ${m.content.replace(/\s+/g, ' ').slice(0, 140)}`)
+    .map((m) => `- ${m.role === 'user' ? t(lang, 'compact.roleUser') : m.role === 'assistant' ? t(lang, 'compact.roleAssistant') : t(lang, 'compact.roleSystem')}: ${(parseProviderError(m.role, m.content) ? classifyProviderError(lang, parseProviderError(m.role, m.content)!.raw).title : m.content).replace(/\s+/g, ' ').slice(0, 140)}`)
     .join('\n');
   const compact = () => {
     if (session.messages.length < 4) { notify(t(lang, 'compact.tooShort')); return; }
@@ -1219,12 +1413,51 @@ export default function Chat() {
                       && r.relPath === liveProgress.detail),
                 }
               : null;
+            const providerError = parseProviderError(m.role, m.content);
+            const errorInfo = providerError ? classifyProviderError(lang, providerError.raw) : null;
+            /* Coba lagi hanya untuk error pertukaran terakhir: ada pesan
+               pengguna sebelumnya dan belum ada pesan pengguna sesudahnya. */
+            const canRetry = !!providerError
+              && session.messages.slice(0, i).some((x) => x.role === 'user')
+              && !session.messages.slice(i + 1).some((x) => x.role === 'user');
             return (
-            <div key={m.id} className={`msg msg-${m.role}`}>
+            <div key={m.id} className={`msg msg-${m.role}${providerError ? ' msg-error' : ''}`}>
+              {!providerError && (
               <div className="msg-head">{m.role === 'user' ? t(lang, 'chat.you') : m.role === 'assistant' ? t(lang, 'chat.agent') : t(lang, 'chat.system')}
                 <span className="hint"> · {new Date(m.ts).toLocaleTimeString(lang === 'en' ? 'en-GB' : 'id-ID', { hour: '2-digit', minute: '2-digit' })}</span></div>
+              )}
               {m.attachments?.length ? <div className="chip-row">{m.attachments.map((a) => <span key={a.rel} className="chip"><Paperclip size={12} /> {a.rel}</span>)}</div> : null}
-              {thinking && !progressHere ? (
+              {providerError && errorInfo ? (
+                /* Error provider: kalimat jelas dulu, mentahnya di lipatan. */
+                <div className="chat-error" role="alert">
+                  <div className="chat-error-head">
+                    <FileWarning size={16} aria-hidden="true" />
+                    <strong>{errorInfo.title}</strong>
+                    {errorInfo.status !== null && <span className="chat-error-code">HTTP {errorInfo.status}</span>}
+                    <span className="hint">{new Date(m.ts).toLocaleTimeString(lang === 'en' ? 'en-GB' : 'id-ID', { hour: '2-digit', minute: '2-digit' })}</span>
+                  </div>
+                  <p className="chat-error-body">{errorInfo.body}</p>
+                  <p className="hint chat-error-hint">{errorInfo.hint}</p>
+                  {canRetry && (
+                    <div className="chat-error-actions">
+                      <button className="btn btn-small btn-accent" disabled={busy}
+                        title={tr(lang,
+                          `Kirim ulang pesan terakhir ke ${providerName} · ${model || 'model aktif'}`,
+                          `Resend the last message to ${providerName} · ${model || 'the active model'}`)}
+                        onClick={() => void retryLast(m.id)}>
+                        <RefreshCw size={13} /> {tr(lang, 'Coba lagi', 'Try again')}
+                      </button>
+                      <span className="hint">{tr(lang,
+                        `Mengirim ulang pesan terakhirmu ke ${providerName} · ${model || 'model aktif'}.`,
+                        `Resends your last message to ${providerName} · ${model || 'the active model'}.`)}</span>
+                    </div>
+                  )}
+                  <details className="chat-error-details">
+                    <summary>{tr(lang, 'Detail teknis dari provider', 'Technical details from the provider')}</summary>
+                    <pre>{providerError.raw}</pre>
+                  </details>
+                </div>
+              ) : thinking && !progressHere ? (
                 /* Skeleton hanya sebelum progress pertama tiba. */
                 <div className="msg-skeleton" role="status" aria-label={t(lang, 'chat.thinking')}>
                   <span className="skeleton-line w-90" /><span className="skeleton-line w-70" /><span className="skeleton-line w-45" />
@@ -1374,6 +1607,15 @@ export default function Chat() {
                   <>
                     <div className="menu-backdrop" onClick={() => setPickerOpen(false)} />
                     <div className="picker-panel" role="dialog" aria-label={t(lang, 'picker.label')}>
+                      {/* Ringkasan aktif: satu baris, tidak berdesakan dengan tombol. */}
+                      <div className="picker-active">
+                        <span className="provider-avatar" aria-hidden="true">{providerInitial(providerName)}</span>
+                        <span className="picker-active-text">
+                          <small>{tr(lang, 'Sedang dipakai', 'Currently used')}</small>
+                          <strong title={`${providerName} · ${model}`}>{providerName} · {model || t(lang, 'common.emptyModel')}</strong>
+                        </span>
+                        <span className="picker-active-level">{effortLabel(lang, effort)}</span>
+                      </div>
                       <div className="search-box picker-search"><Search size={14} />
                         <input autoFocus aria-label={t(lang, 'picker.searchLabel')}
                           placeholder={t(lang, 'picker.searchPlaceholder')}
@@ -1381,34 +1623,42 @@ export default function Chat() {
                       </div>
                       <div className="picker-scroll">
                         {recentVisible.length > 0 && (
-                          <>
-                            <p className="nav-section picker-section">{t(lang, 'picker.recent')}</p>
+                          <div className="picker-group">
+                            <p className="picker-section">{t(lang, 'picker.recent')}</p>
                             {recentVisible.map((r) => (
                               <button key={`${r.providerId}:${r.model}`} className="picker-item"
+                                aria-pressed={r.providerId === providerId && r.model === model}
                                 onClick={() => selectModel(r.providerId, r.model,
                                   EFFORTS.includes(r.effort as Effort) ? (r.effort as Effort) : undefined)}>
-                                <span className="provider-avatar" aria-hidden="true">{providerInitial(r.provider?.name ?? '?')}</span>
+                                <span className="provider-avatar provider-avatar-small" aria-hidden="true">{providerInitial(r.provider?.name ?? '?')}</span>
                                 <span className="picker-item-text">
                                   <strong>{r.model}</strong>
                                   <small>{r.provider?.name} · {effortLabel(lang, EFFORTS.includes(r.effort as Effort) ? (r.effort as Effort) : effort)}</small>
                                 </span>
-                                {r.providerId === providerId && r.model === model && <Check size={15} />}
+                                {r.providerId === providerId && r.model === model && <Check size={15} className="picker-check" />}
                               </button>
                             ))}
-                          </>
+                          </div>
                         )}
                         {pickerGroups.map(({ provider: p, models }) => (
-                          <div key={p.id}>
-                            <p className="nav-section picker-section">
+                          <div key={p.id} className={`picker-group${p.id === providerId ? ' picker-group-active' : ''}`}>
+                            <p className="picker-section">
                               <span className="provider-avatar provider-avatar-small" aria-hidden="true">{providerInitial(p.name)}</span>
-                              {p.name}
+                              <span className="picker-section-name" title={p.name}>{p.name}</span>
+                              {p.id === providerId && (
+                                <span className="picker-active-badge">{tr(lang, 'Aktif', 'Active')}</span>
+                              )}
+                              <span className="picker-section-count">
+                                {tr(lang, `${models.length} model`, `${models.length} model${models.length === 1 ? '' : 's'}`)}
+                              </span>
                             </p>
                             {models.map((m) => (
-                              <button key={`${p.id}:${m}`} className="picker-item"
+                              <button key={`${p.id}:${m}`} className="picker-item picker-item-model"
                                 aria-pressed={p.id === providerId && m === model}
+                                title={m}
                                 onClick={() => selectModel(p.id, m)}>
                                 <span className="picker-item-text"><strong>{m}</strong></span>
-                                {p.id === providerId && m === model && <Check size={15} />}
+                                {p.id === providerId && m === model && <Check size={15} className="picker-check" />}
                               </button>
                             ))}
                           </div>
@@ -1418,31 +1668,9 @@ export default function Chat() {
                           && <p className="hint picker-empty">{t(lang, 'picker.noMatch')}</p>}
                       </div>
                       <div className="picker-foot">
-                        <div className="row picker-refresh-row">
-                          <span className="hint grow">{t(lang, 'picker.activeProvider', { provider: providerName })}</span>
-                          <button className="btn btn-small" disabled={modelLoading || !profile}
-                            aria-label={t(lang, 'picker.refresh', { provider: providerName })}
-                            title={t(lang, 'picker.refresh', { provider: providerName })}
-                            onClick={() => void refreshModels()}>
-                            <RefreshCw size={13} className={modelLoading ? 'spin' : ''} />
-                            {modelLoading ? t(lang, 'picker.refreshing') : t(lang, 'picker.refresh', { provider: providerName })}
-                          </button>
-                        </div>
-                        <div className="row picker-custom-row">
-                          <input aria-label={t(lang, 'picker.customModel')}
-                            placeholder={t(lang, 'picker.customPlaceholder')}
-                            value={customModel} onChange={(e) => setCustomModel(e.target.value)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Enter' && profile && customModel.trim()) selectModel(profile.id, customModel);
-                            }} />
-                          <button className="btn btn-small" disabled={!profile || !customModel.trim()}
-                            onClick={() => profile && selectModel(profile.id, customModel)}>
-                            {t(lang, 'picker.useCustom')}
-                          </button>
-                        </div>
-                        <div className="row picker-level-row">
-                          <span className="hint">{t(lang, 'picker.level')}</span>
-                          <div className="effort-picker" role="group" aria-label={t(lang, 'picker.level')}>
+                        <div className="picker-foot-block">
+                          <span className="picker-foot-label" id="picker-level-label">{t(lang, 'picker.level')}</span>
+                          <div className="effort-picker picker-effort" role="group" aria-labelledby="picker-level-label">
                             {EFFORTS.map((e) => (
                               <button key={e} aria-pressed={effort === e}
                                 className={effort === e ? 'active' : ''}
@@ -1451,6 +1679,45 @@ export default function Chat() {
                               </button>
                             ))}
                           </div>
+                        </div>
+                        <div className="picker-foot-block">
+                          <div className="picker-foot-row">
+                            <span className="picker-foot-label">{tr(lang, 'Daftar model', 'Model list')}</span>
+                            <button className="btn btn-small picker-refresh-btn" disabled={modelLoading || !profile}
+                              aria-label={t(lang, 'picker.refresh', { provider: providerName })}
+                              title={t(lang, 'picker.refresh', { provider: providerName })}
+                              onClick={() => void refreshModels()}>
+                              <RefreshCw size={13} className={modelLoading ? 'spin' : ''} />
+                              {modelLoading ? t(lang, 'picker.refreshing') : tr(lang, 'Muat ulang', 'Refresh')}
+                            </button>
+                          </div>
+                          <p className="hint picker-foot-hint">
+                            {tr(lang,
+                              `Mengambil daftar model terbaru dari ${providerName} (provider aktif).`,
+                              `Fetches the latest model list from ${providerName} (the active provider).`)}
+                          </p>
+                        </div>
+                        <div className="picker-foot-block">
+                          <label className="picker-foot-label" htmlFor="picker-custom-model">
+                            {tr(lang, 'Model tidak ada di daftar?', 'Model not in the list?')}
+                          </label>
+                          <div className="row picker-custom-row">
+                            <input id="picker-custom-model" aria-label={t(lang, 'picker.customModel')}
+                              placeholder={tr(lang, `Ketik nama model persis untuk ${providerName}…`, `Type the exact model name for ${providerName}…`)}
+                              value={customModel} onChange={(e) => setCustomModel(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter' && profile && customModel.trim()) selectModel(profile.id, customModel);
+                              }} />
+                            <button className="btn btn-small btn-accent" disabled={!profile || !customModel.trim()}
+                              onClick={() => profile && selectModel(profile.id, customModel)}>
+                              {t(lang, 'picker.useCustom')}
+                            </button>
+                          </div>
+                          <p className="hint picker-foot-hint">
+                            {tr(lang,
+                              `Nama harus sama persis dengan nama model di ${providerName}; model ini dipakai untuk provider aktif itu.`,
+                              `The name must match the model name at ${providerName} exactly; it applies to that active provider.`)}
+                          </p>
                         </div>
                         {modelMsg && <p className="hint picker-msg" role="status">{modelMsg}</p>}
                       </div>

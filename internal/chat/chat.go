@@ -41,6 +41,7 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -97,6 +98,12 @@ type ImageResult struct {
 	OK      bool   `json:"ok"`
 	Image   string `json:"image,omitempty"`
 	Message string `json:"message,omitempty"`
+	// Code/Status/RetryAfterSeconds: bentuk terstruktur kegagalan provider
+	// (mis. Code "http_503", Status 503) agar frontend bisa menerjemahkan
+	// pesan tanpa mengurai teks. Kosong/0 pada keberhasilan.
+	Code              string `json:"code,omitempty"`
+	Status            int    `json:"status,omitempty"`
+	RetryAfterSeconds int    `json:"retryAfterSeconds,omitempty"`
 }
 
 // TestResult adalah hasil TestConnection.
@@ -104,6 +111,10 @@ type TestResult struct {
 	OK      bool     `json:"ok"`
 	Message string   `json:"message"`
 	Models  []string `json:"models,omitempty"`
+	// Code/Status/RetryAfterSeconds: lihat ImageResult.
+	Code              string `json:"code,omitempty"`
+	Status            int    `json:"status,omitempty"`
+	RetryAfterSeconds int    `json:"retryAfterSeconds,omitempty"`
 }
 
 // ModelsResult adalah hasil ListModels: kontrak binding frontend
@@ -112,6 +123,10 @@ type ModelsResult struct {
 	OK      bool     `json:"ok"`
 	Models  []string `json:"models"`
 	Message string   `json:"message"`
+	// Code/Status/RetryAfterSeconds: lihat ImageResult.
+	Code              string `json:"code,omitempty"`
+	Status            int    `json:"status,omitempty"`
+	RetryAfterSeconds int    `json:"retryAfterSeconds,omitempty"`
 }
 
 const (
@@ -407,19 +422,129 @@ func redactSecret(s, apiKey string) string {
 	return strings.ReplaceAll(s, apiKey, "***")
 }
 
+// Kode error provider terstruktur (v2.5.1). Frontend menerjemahkan
+// berdasarkan kode ini, bukan mengurai teks pesan:
+//   - "http_<status>"  penolakan HTTP provider (401/403/404/429/5xx...)
+//   - "timeout"        batas per permintaan / total / konteks tercapai
+//   - "cancelled"      dibatalkan pengguna (Stop)
+//   - "network"        tidak bisa menghubungi / membaca respons provider
+//   - "provider_error" provider mengembalikan field error (SSE/JSON 200)
+//   - "invalid_response" respons tidak dikenali / terlalu besar / kosong
+//   - "missing_api_key"  API key belum diatur
+//   - "invalid_request"  konfigurasi/permintaan tidak valid (base URL dll)
+//
+// Pesan error chat diawali "[provider:<kode>]" agar tetap terstruktur
+// saat melewati binding Wails sebagai string; event chat:<id> juga
+// membawa field code/status/retryAfterSeconds terpisah (lihat app.go).
+func httpErrorCode(status int) string { return fmt.Sprintf("http_%d", status) }
+
 // providerError adalah penolakan HTTP dari provider; snippet sudah
-// dibersihkan dari API key. Dipakai CompleteDetailed untuk memutuskan
-// retry tanpa reasoning_effort.
+// dibersihkan dari API key. Dipakai untuk memutuskan retry tanpa
+// reasoning_effort / fallback tools.
 type providerError struct {
-	status  int
-	snippet string
+	status     int
+	snippet    string
+	retryAfter int // detik dari header Retry-After, 0 bila tidak ada
 }
 
 func (e *providerError) Error() string {
-	if e.snippet == "" {
-		return fmt.Sprintf("provider menolak (HTTP %d)", e.status)
+	msg := fmt.Sprintf("[provider:%s] provider menolak (HTTP %d)", httpErrorCode(e.status), e.status)
+	if e.snippet != "" {
+		msg += ": " + e.snippet
 	}
-	return fmt.Sprintf("provider menolak (HTTP %d): %s", e.status, e.snippet)
+	if e.retryAfter > 0 {
+		msg += fmt.Sprintf(" (coba lagi setelah ±%d detik)", e.retryAfter)
+	}
+	return msg
+}
+
+// providerFailure adalah kegagalan provider non-HTTP berkode terstruktur.
+type providerFailure struct {
+	code    string
+	status  int
+	retry   int
+	message string
+}
+
+func (e *providerFailure) Error() string {
+	return fmt.Sprintf("[provider:%s] %s", e.code, e.message)
+}
+
+func failf(code, format string, args ...any) error {
+	return &providerFailure{code: code, message: fmt.Sprintf(format, args...)}
+}
+
+// ErrorInfo mengekstrak kode/status/Retry-After terstruktur dari error
+// chat. Kode kosong berarti error bukan kegagalan provider (mis. validasi
+// lokal); frontend menampilkan pesan apa adanya untuk yang itu.
+func ErrorInfo(err error) (code string, status int, retryAfterSeconds int) {
+	if err == nil {
+		return "", 0, 0
+	}
+	var perr *providerError
+	if errors.As(err, &perr) {
+		return httpErrorCode(perr.status), perr.status, perr.retryAfter
+	}
+	var pfail *providerFailure
+	if errors.As(err, &pfail) {
+		return pfail.code, pfail.status, pfail.retry
+	}
+	if errors.Is(err, errRequestTimeout) || errors.Is(err, context.DeadlineExceeded) {
+		return "timeout", 0, 0
+	}
+	if errors.Is(err, context.Canceled) {
+		return "cancelled", 0, 0
+	}
+	return "", 0, 0
+}
+
+// parseRetryAfter membaca header Retry-After (detik atau tanggal HTTP),
+// dijepit 0..3600 detik. 0 berarti tidak ada/tidak valid.
+func parseRetryAfter(h http.Header) int {
+	v := strings.TrimSpace(h.Get("Retry-After"))
+	if v == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(v); err == nil {
+		if secs < 0 {
+			return 0
+		}
+		if secs > 3600 {
+			return 3600
+		}
+		return secs
+	}
+	if when, err := http.ParseTime(v); err == nil {
+		secs := int(time.Until(when).Seconds())
+		if secs > 0 && secs <= 3600 {
+			return secs
+		}
+	}
+	return 0
+}
+
+// ctxFailureCode mengklasifikasikan error context menjadi kode terstruktur.
+func ctxFailureCode(err error) string {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "timeout"
+	}
+	return "cancelled"
+}
+
+// redactErr membersihkan API key dari pesan error provider sambil
+// mempertahankan kode terstrukturnya.
+func redactErr(err error, apiKey string) error {
+	if err == nil || strings.TrimSpace(apiKey) == "" || !strings.Contains(err.Error(), strings.TrimSpace(apiKey)) {
+		return err
+	}
+	code, status, retry := ErrorInfo(err)
+	msg := redactSecret(err.Error(), apiKey)
+	// Buang awalan "[provider:<kode>] " lama; providerFailure menambahkannya lagi.
+	if code != "" {
+		msg = strings.TrimPrefix(msg, "[provider:"+code+"] ")
+		return &providerFailure{code: code, status: status, retry: retry, message: msg}
+	}
+	return errors.New(msg)
 }
 
 // Complete menjalankan chat streaming; onChunk dipanggil per potongan teks.
@@ -474,7 +599,7 @@ func ParseSSE(r io.Reader, onChunk func(string)) (string, error) {
 			}
 			if err := json.Unmarshal([]byte(data), &chunk); err == nil {
 				if chunk.Error != nil && chunk.Error.Message != "" {
-					return sb.String(), fmt.Errorf("provider error: %s", chunk.Error.Message)
+					return sb.String(), failf("provider_error", "provider error: %s", chunk.Error.Message)
 				}
 				if len(chunk.Choices) > 0 {
 					text := chunk.Choices[0].Delta.Content
@@ -495,7 +620,7 @@ func ParseSSE(r io.Reader, onChunk func(string)) (string, error) {
 			if errors.Is(readErr, io.EOF) {
 				return sb.String(), nil
 			}
-			return sb.String(), fmt.Errorf("membaca stream provider: %w", readErr)
+			return sb.String(), failf("network", "membaca stream provider: %s", readErr)
 		}
 	}
 }
@@ -534,49 +659,56 @@ func parseModels(data []byte) ([]string, error) {
 // yang jelas (bukan error Go mentah), agar frontend bisa tetap menawarkan
 // isian model manual.
 func (c *Client) ListModels(ctx context.Context, baseURL, apiKey string) ModelsResult {
-	fail := func(msg string) ModelsResult {
-		return ModelsResult{OK: false, Models: []string{}, Message: msg}
+	fail := func(code string, status, retry int, msg string) ModelsResult {
+		return ModelsResult{OK: false, Models: []string{}, Message: msg,
+			Code: code, Status: status, RetryAfterSeconds: retry}
 	}
 	base, err := validateBaseURL(baseURL)
 	if err != nil {
-		return fail(err.Error())
+		return fail("invalid_request", 0, 0, err.Error())
 	}
 	if strings.TrimSpace(apiKey) == "" && !isLocalBase(base) {
-		return fail("API key belum tersimpan. Isi API key lalu simpan, baru ambil daftar model.")
+		return fail("missing_api_key", 0, 0, "API key belum tersimpan. Isi API key lalu simpan, baru ambil daftar model.")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/models", nil)
 	if err != nil {
-		return fail("Base URL provider tidak bisa dipakai: " + err.Error())
+		return fail("invalid_request", 0, 0, "Base URL provider tidak bisa dipakai: "+err.Error())
 	}
 	setAuthHeaders(httpReq.Header, apiKey)
 	httpReq.Header.Set("Accept", "application/json")
 	resp, err := c.httpClient().Do(httpReq)
 	if err != nil {
 		if ctx.Err() != nil {
-			return fail("Mengambil daftar model dibatalkan atau kehabisan waktu (15 detik). Periksa koneksi dan Base URL.")
+			return fail(ctxFailureCode(ctx.Err()), 0, 0, "Mengambil daftar model dibatalkan atau kehabisan waktu (15 detik). Periksa koneksi dan Base URL.")
 		}
-		return fail("Tidak bisa menghubungi provider untuk daftar model: " + err.Error())
+		return fail("network", 0, 0, "Tidak bisa menghubungi provider untuk daftar model: "+redactSecret(err.Error(), apiKey))
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxModelsBytes))
 	if err != nil {
-		return fail("Gagal membaca respons daftar model dari provider: " + err.Error())
+		if ctx.Err() != nil {
+			return fail(ctxFailureCode(ctx.Err()), 0, 0, "Mengambil daftar model dibatalkan atau kehabisan waktu (15 detik). Periksa koneksi dan Base URL.")
+		}
+		return fail("network", 0, 0, "Gagal membaca respons daftar model dari provider: "+redactSecret(err.Error(), apiKey))
 	}
 	if resp.StatusCode != http.StatusOK {
 		snippet := redactSecret(strings.TrimSpace(string(data)), apiKey)
 		if len(snippet) > 300 {
 			snippet = snippet[:300]
 		}
+		retry := parseRetryAfter(resp.Header)
 		if snippet == "" {
-			return fail(fmt.Sprintf("Provider menolak permintaan daftar model (HTTP %d). Periksa Base URL dan API key, atau isi nama model manual.", resp.StatusCode))
+			return fail(httpErrorCode(resp.StatusCode), resp.StatusCode, retry,
+				fmt.Sprintf("Provider menolak permintaan daftar model (HTTP %d). Periksa Base URL dan API key, atau isi nama model manual.", resp.StatusCode))
 		}
-		return fail(fmt.Sprintf("Provider menolak permintaan daftar model (HTTP %d): %s", resp.StatusCode, snippet))
+		return fail(httpErrorCode(resp.StatusCode), resp.StatusCode, retry,
+			fmt.Sprintf("Provider menolak permintaan daftar model (HTTP %d): %s", resp.StatusCode, snippet))
 	}
 	models, err := parseModels(data)
 	if err != nil {
-		return fail("Respons daftar model dari provider tidak dikenali (bukan format OpenAI-compatible). Isi nama model manual.")
+		return fail("invalid_response", resp.StatusCode, 0, "Respons daftar model dari provider tidak dikenali (bukan format OpenAI-compatible). Isi nama model manual.")
 	}
 	if len(models) == 0 {
 		return ModelsResult{OK: true, Models: models,
@@ -592,7 +724,8 @@ func (c *Client) TestConnection(ctx context.Context, baseURL, model, apiKey stri
 	res := c.ListModels(ctx, baseURL, apiKey)
 	if !res.OK {
 		// Pesan ListModels sudah jelas; sesuaikan konteks tes koneksi.
-		return TestResult{OK: false, Message: res.Message}
+		return TestResult{OK: false, Message: res.Message, Code: res.Code,
+			Status: res.Status, RetryAfterSeconds: res.RetryAfterSeconds}
 	}
 	msg := res.Message
 	if model != "" {
@@ -620,29 +753,29 @@ func (c *Client) TestConnection(ctx context.Context, baseURL, model, apiKey stri
 // + cuplikan aman tanpa API key). Timeout 2 menit; respons dibatasi
 // maxImageResponseBytes.
 func (c *Client) GenerateImage(ctx context.Context, req ImageRequest, apiKey string) ImageResult {
-	fail := func(msg string) ImageResult {
-		return ImageResult{OK: false, Message: msg}
+	fail := func(code string, status, retry int, msg string) ImageResult {
+		return ImageResult{OK: false, Message: msg, Code: code, Status: status, RetryAfterSeconds: retry}
 	}
 	model := strings.TrimSpace(req.Model)
 	if model == "" {
-		return fail("Model gambar belum diisi. Isi nama model gambar di Settings → Providers (mis. model image provider Anda), lalu coba lagi.")
+		return fail("invalid_request", 0, 0, "Model gambar belum diisi. Isi nama model gambar di Settings → Providers (mis. model image provider Anda), lalu coba lagi.")
 	}
 	if len(model) > maxModelNameBytes {
-		return fail(fmt.Sprintf("Nama model gambar terlalu panjang (maks %d karakter).", maxModelNameBytes))
+		return fail("invalid_request", 0, 0, fmt.Sprintf("Nama model gambar terlalu panjang (maks %d karakter).", maxModelNameBytes))
 	}
 	prompt := strings.TrimSpace(req.Prompt)
 	if prompt == "" {
-		return fail("Prompt gambar kosong. Tulis deskripsi gambar yang ingin dibuat.")
+		return fail("invalid_request", 0, 0, "Prompt gambar kosong. Tulis deskripsi gambar yang ingin dibuat.")
 	}
 	if len(prompt) > maxPromptBytes {
-		return fail(fmt.Sprintf("Prompt gambar terlalu panjang (maks %d byte); persingkat deskripsinya.", maxPromptBytes))
+		return fail("invalid_request", 0, 0, fmt.Sprintf("Prompt gambar terlalu panjang (maks %d byte); persingkat deskripsinya.", maxPromptBytes))
 	}
 	base, err := validateBaseURL(req.BaseURL)
 	if err != nil {
-		return fail(err.Error())
+		return fail("invalid_request", 0, 0, err.Error())
 	}
 	if strings.TrimSpace(apiKey) == "" && !isLocalBase(base) {
-		return fail("API key belum diatur; isi di Settings → Providers")
+		return fail("missing_api_key", 0, 0, "API key belum diatur; isi di Settings → Providers")
 	}
 	payload, err := json.Marshal(map[string]any{
 		"model":  model,
@@ -650,13 +783,13 @@ func (c *Client) GenerateImage(ctx context.Context, req ImageRequest, apiKey str
 		"n":      1,
 	})
 	if err != nil {
-		return fail("Permintaan gambar tidak bisa disusun: " + err.Error())
+		return fail("invalid_request", 0, 0, "Permintaan gambar tidak bisa disusun: "+err.Error())
 	}
 	ctx, cancel := context.WithTimeout(ctx, imageTimeout)
 	defer cancel()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/images/generations", bytes.NewReader(payload))
 	if err != nil {
-		return fail("Base URL provider tidak bisa dipakai: " + err.Error())
+		return fail("invalid_request", 0, 0, "Base URL provider tidak bisa dipakai: "+err.Error())
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	setAuthHeaders(httpReq.Header, apiKey)
@@ -664,30 +797,33 @@ func (c *Client) GenerateImage(ctx context.Context, req ImageRequest, apiKey str
 	resp, err := c.httpClient().Do(httpReq)
 	if err != nil {
 		if ctx.Err() != nil {
-			return fail("Membuat gambar dibatalkan atau kehabisan waktu (2 menit). Periksa koneksi dan Base URL, lalu coba lagi.")
+			return fail(ctxFailureCode(ctx.Err()), 0, 0, "Membuat gambar dibatalkan atau kehabisan waktu (2 menit). Periksa koneksi dan Base URL, lalu coba lagi.")
 		}
-		return fail("Tidak bisa menghubungi provider untuk membuat gambar: " + redactSecret(err.Error(), apiKey))
+		return fail("network", 0, 0, "Tidak bisa menghubungi provider untuk membuat gambar: "+redactSecret(err.Error(), apiKey))
 	}
 	defer resp.Body.Close()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxImageResponseBytes+1))
 	if err != nil {
 		if ctx.Err() != nil {
-			return fail("Membuat gambar dibatalkan atau kehabisan waktu (2 menit). Periksa koneksi dan Base URL, lalu coba lagi.")
+			return fail(ctxFailureCode(ctx.Err()), 0, 0, "Membuat gambar dibatalkan atau kehabisan waktu (2 menit). Periksa koneksi dan Base URL, lalu coba lagi.")
 		}
-		return fail("Gagal membaca respons gambar dari provider: " + err.Error())
+		return fail("network", 0, 0, "Gagal membaca respons gambar dari provider: "+redactSecret(err.Error(), apiKey))
 	}
 	if len(data) > maxImageResponseBytes {
-		return fail(fmt.Sprintf("Respons gambar dari provider terlalu besar (maks %d MB).", maxImageResponseBytes>>20))
+		return fail("invalid_response", resp.StatusCode, 0, fmt.Sprintf("Respons gambar dari provider terlalu besar (maks %d MB).", maxImageResponseBytes>>20))
 	}
 	if resp.StatusCode != http.StatusOK {
 		snippet := redactSecret(strings.TrimSpace(string(data)), apiKey)
 		if len(snippet) > 300 {
 			snippet = snippet[:300]
 		}
+		retry := parseRetryAfter(resp.Header)
 		if snippet == "" {
-			return fail(fmt.Sprintf("Provider menolak permintaan gambar (HTTP %d). Periksa Base URL, API key, dan nama model gambar.", resp.StatusCode))
+			return fail(httpErrorCode(resp.StatusCode), resp.StatusCode, retry,
+				fmt.Sprintf("Provider menolak permintaan gambar (HTTP %d). Periksa Base URL, API key, dan nama model gambar.", resp.StatusCode))
 		}
-		return fail(fmt.Sprintf("Provider menolak permintaan gambar (HTTP %d): %s", resp.StatusCode, snippet))
+		return fail(httpErrorCode(resp.StatusCode), resp.StatusCode, retry,
+			fmt.Sprintf("Provider menolak permintaan gambar (HTTP %d): %s", resp.StatusCode, snippet))
 	}
 	var parsed struct {
 		Data []struct {
@@ -696,21 +832,21 @@ func (c *Client) GenerateImage(ctx context.Context, req ImageRequest, apiKey str
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil || len(parsed.Data) == 0 {
-		return fail("Respons gambar dari provider tidak dikenali (bukan format OpenAI-compatible data[0].b64_json/url). Periksa apakah model ini memang model gambar.")
+		return fail("invalid_response", resp.StatusCode, 0, "Respons gambar dari provider tidak dikenali (bukan format OpenAI-compatible data[0].b64_json/url). Periksa apakah model ini memang model gambar.")
 	}
 	first := parsed.Data[0]
 	if b64 := strings.TrimSpace(first.B64JSON); b64 != "" {
 		if _, err := base64.StdEncoding.DecodeString(b64); err != nil {
-			return fail("Provider mengembalikan data gambar (b64_json) yang rusak dan tidak bisa dibaca.")
+			return fail("invalid_response", resp.StatusCode, 0, "Provider mengembalikan data gambar (b64_json) yang rusak dan tidak bisa dibaca.")
 		}
 		return ImageResult{OK: true, Image: "data:image/png;base64," + b64}
 	}
 	if imgURL := strings.TrimSpace(first.URL); imgURL != "" {
 		u, err := url.Parse(imgURL)
 		if err != nil || (u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "data") {
-			return fail("Provider mengembalikan URL gambar yang tidak valid.")
+			return fail("invalid_response", resp.StatusCode, 0, "Provider mengembalikan URL gambar yang tidak valid.")
 		}
 		return ImageResult{OK: true, Image: imgURL}
 	}
-	return fail("Provider tidak mengembalikan gambar (data kosong). Periksa apakah model ini memang model gambar.")
+	return fail("invalid_response", resp.StatusCode, 0, "Provider tidak mengembalikan gambar (data kosong). Periksa apakah model ini memang model gambar.")
 }
