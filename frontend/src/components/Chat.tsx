@@ -177,10 +177,10 @@ function artifactTitle(codeLang: string, code: string, lang: Lang): string {
   return t(lang, 'artifact.untitled', { lang: (codeLang || 'txt').toUpperCase() });
 }
 /** Nama berkas aman dari judul artefak: tanpa path traversal/separator. */
-function artifactFileName(artifact: Artifact): string {
+function artifactFileName(artifact: Artifact, lang: Lang): string {
   const ext = CODE_EXT[artifact.lang.toLowerCase()] ?? 'txt';
   const slug = artifact.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60);
-  return `${slug || 'lexosflow-artefak'}.${ext}`;
+  return `${slug || (lang === 'en' ? 'lexosflow-artifact' : 'lexosflow-artefak')}.${ext}`;
 }
 
 function CodeBlock({ codeLang, code, projectPath, notify, lang, onOpenArtifact }: {
@@ -216,7 +216,7 @@ function CodeBlock({ codeLang, code, projectPath, notify, lang, onOpenArtifact }
         )}
         <button className="btn btn-small" onClick={() => void copyText(code, notify, t(lang, 'code.copied'), t(lang, 'code.copyFailed'))}><Copy size={13} /> {t(lang, 'common.copy')}</button>
         <button className="btn btn-small"
-          onClick={() => void download(isSvg ? 'lexosflow-gambar.svg' : `lexosflow-kode.${CODE_EXT[codeLang.toLowerCase()] ?? 'txt'}`, code)}>
+          onClick={() => void download(isSvg ? (lang === 'en' ? 'lexosflow-image.svg' : 'lexosflow-gambar.svg') : `${lang === 'en' ? 'lexosflow-code' : 'lexosflow-kode'}.${CODE_EXT[codeLang.toLowerCase()] ?? 'txt'}`, code)}>
           <Download size={13} /> {isSvg ? t(lang, 'code.downloadSvg') : t(lang, 'common.download')}
         </button>
         {isSvg && (
@@ -326,13 +326,13 @@ function ArtifactPanel({ lang, artifacts, artifact, projectPath, approve, notify
   const download = async () => {
     if (!artifact) return;
     try {
-      const saved = await bridge.saveTextFile(artifactFileName(artifact), artifact.content);
+      const saved = await bridge.saveTextFile(artifactFileName(artifact, lang), artifact.content);
       notify(saved ? t(lang, 'code.downloadSaved', { name: saved }) : t(lang, 'code.downloadCancelled'));
     } catch (e) { notify(t(lang, 'code.downloadFailed', { message: (e as Error).message })); }
   };
   const saveToProject = async () => {
     if (!artifact) return;
-    const name = artifactFileName(artifact);
+    const name = artifactFileName(artifact, lang);
     try {
       let exists = false;
       try {
@@ -380,6 +380,7 @@ function ArtifactPanel({ lang, artifacts, artifact, projectPath, approve, notify
           <X size={16} />
         </button>
       </div>
+      {artifacts.length > 0 ? (
       <div className="artifact-list">
         <p className="nav-section artifact-list-title">{t(lang, 'artifact.sessionList')}</p>
         {artifacts.map((a) => (
@@ -391,8 +392,16 @@ function ArtifactPanel({ lang, artifacts, artifact, projectPath, approve, notify
             })}</span>
           </button>
         ))}
-        {!artifacts.length && <p className="hint">{t(lang, 'artifact.none')}</p>}
       </div>
+      ) : (
+        <Empty icon={<PanelRight size={30} aria-hidden="true" />}
+          title={lang === 'en' ? 'No artifacts yet' : 'Belum ada artefak'}>
+          <p className="hint">{t(lang, 'artifact.none')}</p>
+          <p className="hint">{lang === 'en'
+            ? `Ask the agent for a document, code, HTML, SVG, or Markdown, then click “${t(lang, 'artifact.open')}” on the large code block in its answer. The artifact appears here to preview, edit, download, or save to the project.`
+            : `Minta agent membuat dokumen, kode, HTML, SVG, atau Markdown, lalu klik “${t(lang, 'artifact.open')}” pada blok kode besar di jawabannya. Artefak muncul di sini untuk dipratinjau, diubah, diunduh, atau disimpan ke proyek.`}</p>
+        </Empty>
+      )}
       {artifact && (
         <div className="artifact-detail">
           <input className="artifact-title" aria-label={t(lang, 'artifact.titleLabel')}
@@ -1213,7 +1222,7 @@ export default function Chat() {
             return (
             <div key={m.id} className={`msg msg-${m.role}`}>
               <div className="msg-head">{m.role === 'user' ? t(lang, 'chat.you') : m.role === 'assistant' ? t(lang, 'chat.agent') : t(lang, 'chat.system')}
-                <span className="hint"> · {new Date(m.ts).toLocaleTimeString(lang === 'en' ? 'en-GB' : 'id-ID', { hour: '2-digit', minute: '2-digit' })} · {t(lang, 'chat.tokens', { count: estimateTokens(m.content) })}</span></div>
+                <span className="hint"> · {new Date(m.ts).toLocaleTimeString(lang === 'en' ? 'en-GB' : 'id-ID', { hour: '2-digit', minute: '2-digit' })}</span></div>
               {m.attachments?.length ? <div className="chip-row">{m.attachments.map((a) => <span key={a.rel} className="chip"><Paperclip size={12} /> {a.rel}</span>)}</div> : null}
               {thinking && !progressHere ? (
                 /* Skeleton hanya sebelum progress pertama tiba. */
@@ -1263,7 +1272,7 @@ export default function Chat() {
                       <a className="btn btn-small" href={src}
                         {...(external
                           ? { target: '_blank', rel: 'noreferrer noopener' }
-                          : { download: `lexosflow-gambar-${j + 1}.${ext}` })}>
+                          : { download: `${lang === 'en' ? 'lexosflow-image' : 'lexosflow-gambar'}-${j + 1}.${ext}` })}>
                         <Download size={13} /> {external ? t(lang, 'chat.openImage') : t(lang, 'chat.downloadImage')}
                       </a>
                     </span>

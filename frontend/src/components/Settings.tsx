@@ -1,8 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { KeyRound, PlugZap, Download, Upload, RotateCcw, RefreshCw, SendHorizonal, Plus, Trash2, Check } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { KeyRound, PlugZap, Download, Upload, RotateCcw, RefreshCw, SendHorizonal, Plus, Trash2, Check, Palette, Languages, Server, Bug, Database, Image as ImageIcon } from 'lucide-react';
 import { useApp } from '../ctx';
 import { bridge, type McpAudit } from '../bridge';
-import { normalizeState, emptyState, uid, activeProvider, type ProviderProfile } from '../state';
+import {
+  normalizeState, emptyState, uid, activeProvider, appearanceOf, defaultAppearance,
+  isValidBgImage, MAX_BG_IMAGE_DATA_URL_LENGTH,
+  type ProviderProfile, type Appearance, type BgPreset,
+} from '../state';
+import { t as translate } from '../i18n';
 import { Badge, Field, Toggle } from './ui';
 
 type ProviderPreset = {
@@ -72,6 +77,10 @@ const PRESETS: ProviderPreset[] = [
 ];
 const normalizeBaseURL = (url: string) => url.trim().toLowerCase().replace(/\/+$/, '');
 
+/** Seksi navigasi Settings (v2.5.0); semua fitur lama tetap ada di salah satu seksi. */
+type Section = 'provider' | 'appearance' | 'languageTheme' | 'mcp' | 'update' | 'feedback' | 'data';
+const BG_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
+
 const STR_ID = {
   data: 'data', secret: 'secret',
   providerTitle: 'Provider (harness bawaan)',
@@ -124,7 +133,6 @@ const STR_ID = {
   detectFailed: (msg: string) => `gagal: ${msg}`,
   templateHint: 'Template memakai {prompt}; tanpa placeholder, prompt dikirim via stdin. Menjalankan harness selalu lewat modal persetujuan.',
   detectGit: 'Deteksi git', detectWsl: 'Deteksi WSL',
-  approvalsAppearance: 'Persetujuan & tampilan',
   approvals: 'Persetujuan',
   approvalsText: 'Persetujuan untuk perintah antrean/harness.',
   approvalsHint: 'Mematikan ini hanya melewati perintah queue — konfirmasi hapus/commit/push tetap berlaku.',
@@ -256,7 +264,6 @@ const STR_EN: typeof STR_ID = {
   detectFailed: (msg) => `failed: ${msg}`,
   templateHint: 'Templates use {prompt}; without the placeholder, the prompt is sent via stdin. Running a harness always goes through the approval modal.',
   detectGit: 'Detect git', detectWsl: 'Detect WSL',
-  approvalsAppearance: 'Approvals & appearance',
   approvals: 'Approvals',
   approvalsText: 'Approval for queue/harness commands.',
   approvalsHint: 'Turning this off only skips queue commands — delete/commit/push confirmations still apply.',
@@ -342,6 +349,8 @@ export default function Settings() {
   const s = state.settings;
   const L = s.language === 'en' ? STR_EN : STR_ID;
   const lang = s.language === 'en' ? 'en' : 'id';
+  const tt = (key: string, vars?: Record<string, string | number>) => translate(lang, key, vars);
+  const providerFallback = tt('settings.providerFallback');
   const [apiKey, setApiKey] = useState('');
   const [selectedId, setSelectedId] = useState('');
   const [hasKeys, setHasKeys] = useState<Record<string, boolean>>({});
@@ -357,6 +366,9 @@ export default function Settings() {
   const [updateResult, setUpdateResult] = useState('');
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [presetMsg, setPresetMsg] = useState('');
+  const [section, setSection] = useState<Section>('provider');
+  const [appearanceMsg, setAppearanceMsg] = useState('');
+  const bgFileRef = useRef<HTMLInputElement>(null);
   const [feedbackCat, setFeedbackCat] = useState<'bug' | 'feature' | 'question'>('bug');
   const [feedbackText, setFeedbackText] = useState('');
   const [includeDiag, setIncludeDiag] = useState(true);
@@ -370,9 +382,11 @@ export default function Settings() {
     : [{ id: s.activeProviderId || 'default', name: s.providerName, baseURL: s.baseURL, model: s.model, models: [] }];
   const active = activeProvider(s) ?? profiles.find((p) => p.id === s.activeProviderId) ?? profiles[0];
   const selected = profiles.find((p) => p.id === selectedId) ?? active;
-  const selectedLabel = selected.name.trim() || 'provider';
+  const selectedLabel = selected.name.trim() || providerFallback;
   const selectedHasKey = !!hasKeys[selected.id];
   const profileIdsKey = profiles.map((p) => p.id).join(',');
+  /* Tampilan kaca efektif (state lama tanpa appearance -> default). */
+  const appearance = appearanceOf(s);
 
   const refreshMcp = useCallback(async () => {
     try {
@@ -411,6 +425,49 @@ export default function Settings() {
   }, []);
 
   const set = (fn: (d: typeof state) => void) => update(fn);
+
+  /** Ubah sebagian appearance; langsung tersimpan lewat mekanisme settings
+   *  yang sama (update -> autosave) dan langsung terasa di App. */
+  const setAppearance = (partial: Partial<Appearance>) => set((d) => {
+    d.settings.appearance = { ...appearanceOf(d.settings), ...partial };
+  });
+
+  /** Baca gambar latar dari file sebagai data URL dengan batas ukuran jujur:
+   *  file > ±1,1 MB (data URL > ±1,5 MB) ditolak dengan pesan, latar utuh. */
+  const onBgImageFile = async (file?: File) => {
+    if (!file) return;
+    if (!BG_IMAGE_TYPES.includes(file.type)) {
+      setAppearanceMsg(tt('settings.appearance.imageWrongType', { name: file.name }));
+      return;
+    }
+    const maxFileBytes = Math.floor(MAX_BG_IMAGE_DATA_URL_LENGTH * 3 / 4);
+    if (file.size > maxFileBytes) {
+      setAppearanceMsg(tt('settings.appearance.imageTooBig', {
+        name: file.name, size: (file.size / 1_000_000).toFixed(2),
+      }));
+      return;
+    }
+    try {
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result ?? ''));
+        reader.onerror = () => reject(reader.error ?? new Error(file.name));
+        reader.readAsDataURL(file);
+      });
+      if (!isValidBgImage(dataUrl)) {
+        setAppearanceMsg(tt('settings.appearance.imageTooBig', {
+          name: file.name, size: (file.size / 1_000_000).toFixed(2),
+        }));
+        return;
+      }
+      setAppearance({ bgPreset: 'image', bgImage: dataUrl });
+      setAppearanceMsg(tt('settings.appearance.imageSaved'));
+    } catch (e) {
+      setAppearanceMsg(tt('settings.appearance.imageReadFailed', {
+        name: file.name, message: (e as Error).message,
+      }));
+    }
+  };
 
   /** Pastikan draft punya daftar profil, lalu ubah satu profil; bila profil
    *  itu aktif, cermin lama (providerName/baseURL/model) ikut sinkron. */
@@ -469,7 +526,7 @@ export default function Settings() {
     });
     setSelectedId(profile.id);
     await refreshHasKey();
-    notify(L.activated(profile.name.trim() || 'provider'));
+    notify(L.activated(profile.name.trim() || providerFallback));
   };
 
   const deleteProfile = async (profile: ProviderProfile) => {
@@ -478,8 +535,8 @@ export default function Settings() {
     const wasActive = profile.id === s.activeProviderId;
     const nextActive = wasActive ? remaining[0] : (remaining.find((p) => p.id === s.activeProviderId) ?? remaining[0]);
     const ok = await approve(
-      L.deleteProfileTitle(profile.name.trim() || 'provider'),
-      L.deleteProfileDetail(profile.name.trim() || 'provider', wasActive, nextActive.name.trim() || 'provider'),
+      L.deleteProfileTitle(profile.name.trim() || providerFallback),
+      L.deleteProfileDetail(profile.name.trim() || providerFallback, wasActive, nextActive.name.trim() || providerFallback),
     );
     if (!ok) return;
     try {
@@ -500,7 +557,7 @@ export default function Settings() {
     setHasKeys((h) => { const next = { ...h }; delete next[profile.id]; return next; });
     selectProfile(nextActive.id);
     await refreshHasKey();
-    notify(L.profileDeleted(profile.name.trim() || 'provider'));
+    notify(L.profileDeleted(profile.name.trim() || providerFallback));
   };
 
   /** Preset yang cocok dengan Base URL profil terpilih (untuk catatan). */
@@ -540,9 +597,9 @@ export default function Settings() {
       const keySaved = await saveTypedKey();
       const r = await bridge.testConnection(profile.baseURL, profile.model, profile.id);
       const note = keySaved ? L.keySavedBeforeTest : '';
-      setTestResult(`${r.ok ? '✓' : '✗'} ${profile.name.trim() || 'provider'}: ${r.message}${note}`);
+      setTestResult(`${r.ok ? '✓' : '✗'} ${profile.name.trim() || providerFallback}: ${r.message}${note}`);
       if (r.models?.length) mutateProfile(profile.id, (p) => { p.models = r.models as string[]; });
-    } catch (e) { setTestResult(`✗ ${profile.name.trim() || 'provider'}: ${(e as Error).message}`); }
+    } catch (e) { setTestResult(`✗ ${profile.name.trim() || providerFallback}: ${(e as Error).message}`); }
   };
   const refreshModels = async () => {
     const profile = selected;
@@ -555,13 +612,13 @@ export default function Settings() {
       if (r.ok) {
         mutateProfile(profile.id, (p) => { p.models = r.models; });
         setModelMsg((r.models.length
-          ? L.modelsFound(r.models.length, profile.name.trim() || 'provider')
-          : L.modelsNone(profile.name.trim() || 'provider')) + note);
+          ? L.modelsFound(r.models.length, profile.name.trim() || providerFallback)
+          : L.modelsNone(profile.name.trim() || providerFallback)) + note);
       } else {
-        setModelMsg(L.modelsFailed(profile.name.trim() || 'provider', r.message) + note);
+        setModelMsg(L.modelsFailed(profile.name.trim() || providerFallback, r.message) + note);
       }
     } catch (e) {
-      setModelMsg(L.modelsFailed(profile.name.trim() || 'provider', (e as Error).message));
+      setModelMsg(L.modelsFailed(profile.name.trim() || providerFallback, (e as Error).message));
     } finally { setRefreshingModels(false); }
   };
   const detect = async (name: string) => {
@@ -629,7 +686,7 @@ export default function Settings() {
       lines.push('', L.diagHeading,
         L.diagVersion(appInfo?.version ?? '?', appInfo?.os ?? '?', appInfo?.arch ?? '?'),
         L.diagSecret(appInfo?.secretBackend ?? '?'),
-        L.diagProvider(active.name.trim() || 'provider', active.baseURL, active.model, s.harness),
+        L.diagProvider(active.name.trim() || providerFallback, active.baseURL, active.model, s.harness),
         L.diagProjects(state.projects.length));
     }
     const md = lines.join('\n');
@@ -637,11 +694,69 @@ export default function Settings() {
     if (path) notify(L.reportComposed(path));
   };
 
+  const SECTIONS: { id: Section; label: string; icon: ReactNode }[] = [
+    { id: 'provider', label: tt('settings.section.provider'), icon: <PlugZap size={14} /> },
+    { id: 'appearance', label: tt('settings.section.appearance'), icon: <Palette size={14} /> },
+    { id: 'languageTheme', label: tt('settings.section.languageTheme'), icon: <Languages size={14} /> },
+    { id: 'mcp', label: tt('settings.section.mcp'), icon: <Server size={14} /> },
+    { id: 'update', label: tt('settings.section.update'), icon: <RefreshCw size={14} /> },
+    { id: 'feedback', label: tt('settings.section.feedback'), icon: <Bug size={14} /> },
+    { id: 'data', label: tt('settings.section.data'), icon: <Database size={14} /> },
+  ];
+  const BG_PRESETS: { id: BgPreset; label: string; preview: string }[] = [
+    {
+      id: 'orange-blue', label: tt('settings.appearance.preset.orangeBlue'),
+      preview: 'radial-gradient(circle at 15% 15%, #ffb25e, transparent 55%), radial-gradient(circle at 88% 88%, #2563eb, transparent 62%), linear-gradient(135deg, #f97316, #1d4ed8)',
+    },
+    {
+      id: 'green-blue', label: tt('settings.appearance.preset.greenBlue'),
+      preview: 'radial-gradient(circle at 15% 15%, #6ee7a0, transparent 55%), radial-gradient(circle at 88% 88%, #0284c7, transparent 62%), linear-gradient(135deg, #16a34a, #0369a1)',
+    },
+    {
+      id: 'pink-purple', label: tt('settings.appearance.preset.pinkPurple'),
+      preview: 'radial-gradient(circle at 15% 15%, #f9a8d4, transparent 55%), radial-gradient(circle at 88% 88%, #7c3aed, transparent 62%), linear-gradient(135deg, #ec4899, #6d28d9)',
+    },
+    {
+      id: 'plain-dark', label: tt('settings.appearance.preset.plainDark'),
+      preview: 'linear-gradient(135deg, #1f2937, #030712)',
+    },
+    {
+      id: 'solid', label: tt('settings.appearance.preset.solid'),
+      preview: appearance.bgColor ?? '#1a2340',
+    },
+    {
+      id: 'image', label: tt('settings.appearance.preset.image'),
+      preview: appearance.bgImage
+        ? `url("${appearance.bgImage}") center / cover no-repeat`
+        : 'repeating-linear-gradient(45deg, rgba(148,163,184,.35) 0 8px, rgba(100,116,139,.35) 8px 16px)',
+    },
+  ];
+  const pickPreset = (preset: BgPreset) => {
+    if (preset === 'image' && !appearance.bgImage) {
+      /* Belum ada gambar: preset ini membuka pemilih file, bukan tombol mati. */
+      bgFileRef.current?.click();
+      return;
+    }
+    setAppearance({ bgPreset: preset });
+    setAppearanceMsg('');
+  };
+
   return (
     <div className="page">
-      <div className="toolbar"><strong>Settings</strong>
+      <div className="toolbar"><strong>{tt('settings.title')}</strong>
         <span className="hint">{appInfo ? `v${appInfo.version} · ${appInfo.os}/${appInfo.arch} · ${L.data}: ${appInfo.dataDir} · ${L.secret}: ${appInfo.secretBackend}` : ''}</span></div>
 
+      <nav className="row-wrap" aria-label={tt('settings.sectionsLabel')} style={{ marginBottom: 12 }}>
+        {SECTIONS.map((sec) => (
+          <button key={sec.id} type="button" aria-pressed={section === sec.id}
+            className={`btn btn-small${section === sec.id ? ' btn-accent' : ''}`}
+            onClick={() => setSection(sec.id)}>
+            {sec.icon} {sec.label}
+          </button>
+        ))}
+      </nav>
+
+      {section === 'provider' && (<>
       <section className="panel">
         <h3>{L.providerTitle}</h3>
         <p className="hint">{L.profilesHint}</p>
@@ -650,16 +765,21 @@ export default function Settings() {
             const isActive = p.id === s.activeProviderId;
             const isSelected = p.id === selected.id;
             return (
-              <div key={p.id} className="row-wrap">
+              <div key={p.id} className="row-wrap" style={{
+                alignItems: 'center', gap: 8, padding: '8px 10px', marginBottom: 8,
+                borderRadius: 12,
+                border: isSelected ? `1.5px solid ${s.accent}` : '1px solid rgba(148,163,184,.35)',
+                background: 'rgba(148,163,184,.08)',
+              }}>
                 <button type="button" aria-pressed={isSelected}
                   className={`btn btn-small${isSelected ? ' btn-accent' : ''}`}
                   onClick={() => selectProfile(p.id)}>
-                  {p.name.trim() || 'provider'}{isSelected ? ` · ${L.selected}` : ''}
+                  {p.name.trim() || providerFallback}{isSelected ? ` · ${L.selected}` : ''}
                 </button>
                 {isActive && <Badge tone="ok">{L.active}</Badge>}
                 <span className="hint mono">{p.baseURL.trim() || L.noBaseURL}</span>
                 <span className="hint">{p.model.trim() || L.noModel}</span>
-                {hasKeys[p.id] && <Badge tone="info">API key ✓</Badge>}
+                {hasKeys[p.id] && <Badge tone="info">{tt('settings.apiKeySavedBadge')}</Badge>}
               </div>
             );
           })}
@@ -698,7 +818,7 @@ export default function Settings() {
             </div>
           </Field>
         </div>
-        <Field label="API key" hint={L.apiKeyHint}>
+        <Field label={tt('settings.apiKey')} hint={L.apiKeyHint}>
           <div className="row">
             <input type="password" className="grow" placeholder={selectedHasKey ? L.keySavedPh : 'sk-…'} value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
             <button className="btn btn-small btn-accent" onClick={() => void saveKey()}><KeyRound size={14} /> {L.saveKey}</button>
@@ -742,9 +862,118 @@ export default function Settings() {
           <button className="btn btn-small" onClick={() => void detect('wsl')}>{L.detectWsl}</button><span className="hint">{cli.wsl ?? ''}</span>
         </div>
       </section>
+      </>)}
+
+      {section === 'appearance' && (
+      <section className="panel">
+        <h3>{tt('settings.appearance.title')}</h3>
+        <p className="hint">{tt('settings.appearance.hint')}</p>
+        <div className="field" role="group" aria-label={tt('settings.appearance.presetLabel')}>
+          <span className="field-label">{tt('settings.appearance.presetLabel')}</span>
+          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(132px, 1fr))', gap: 10 }}>
+            {BG_PRESETS.map((preset) => {
+              const selectedPreset = appearance.bgPreset === preset.id;
+              return (
+                <button key={preset.id} type="button" aria-pressed={selectedPreset}
+                  className="btn"
+                  style={{
+                    textAlign: 'left', padding: 8, borderRadius: 14,
+                    border: selectedPreset ? `2px solid ${s.accent}` : '1px solid rgba(148,163,184,.4)',
+                  }}
+                  onClick={() => pickPreset(preset.id)}>
+                  <span aria-hidden="true" style={{
+                    display: 'block', height: 54, borderRadius: 10, marginBottom: 6,
+                    background: preset.preview,
+                  }} />
+                  <span>{preset.label}{selectedPreset ? ` · ${L.selected}` : ''}</span>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="grid-2">
+          <Field label={tt('settings.appearance.solidColor')} hint={tt('settings.appearance.solidHint')}>
+            <div className="row">
+              <input type="color" aria-label={tt('settings.appearance.solidColor')}
+                value={appearance.bgColor ?? '#1a2340'}
+                onChange={(e) => { setAppearance({ bgPreset: 'solid', bgColor: e.target.value }); setAppearanceMsg(''); }} />
+              <span className="mono">{appearance.bgColor ?? '#1a2340'}</span>
+            </div>
+          </Field>
+          <Field label={tt('settings.appearance.imageLabel')} hint={tt('settings.appearance.imageHint')}>
+            <div className="row-wrap">
+              <button type="button" className="btn btn-small" onClick={() => bgFileRef.current?.click()}>
+                <ImageIcon size={14} /> {tt('settings.appearance.chooseImage')}
+              </button>
+              <input ref={bgFileRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden
+                aria-label={tt('settings.appearance.chooseImage')}
+                onChange={(e) => { const f = e.target.files?.[0]; void onBgImageFile(f); e.target.value = ''; }} />
+              {appearance.bgImage && appearance.bgPreset !== 'image' && (
+                <button type="button" className="btn btn-small btn-accent"
+                  onClick={() => { setAppearance({ bgPreset: 'image' }); setAppearanceMsg(''); }}>
+                  {tt('settings.appearance.useImage')}
+                </button>
+              )}
+              {appearance.bgImage && (
+                <button type="button" className="btn btn-small btn-danger"
+                  onClick={() => {
+                    setAppearance({
+                      bgImage: undefined,
+                      bgPreset: appearance.bgPreset === 'image' ? 'orange-blue' : appearance.bgPreset,
+                    });
+                    setAppearanceMsg(tt('settings.appearance.imageRemoved'));
+                  }}>
+                  <Trash2 size={14} /> {tt('settings.appearance.removeImage')}
+                </button>
+              )}
+            </div>
+            {appearance.bgImage && (
+              <span className="hint">
+                {appearance.bgPreset === 'image'
+                  ? tt('settings.appearance.imageActive')
+                  : tt('settings.appearance.imageStored')}
+              </span>
+            )}
+          </Field>
+        </div>
+        {appearanceMsg && <p className="hint" role="status">{appearanceMsg}</p>}
+        <div className="row">
+          <Toggle label={tt('settings.appearance.blurEnabled')} checked={appearance.blurEnabled !== false}
+            onChange={(v) => setAppearance({ blurEnabled: v })} />
+          <span>{tt('settings.appearance.blurEnabled')} <span className="hint">{tt('settings.appearance.blurEnabledHint')}</span></span>
+        </div>
+        <div className="grid-2">
+          <Field label={`${tt('settings.appearance.blur')}: ${appearance.blur ?? 18} px`}
+            hint={tt('settings.appearance.blurHint')}>
+            <input type="range" min={0} max={40} step={1}
+              aria-label={tt('settings.appearance.blur')}
+              disabled={appearance.blurEnabled === false}
+              value={appearance.blur ?? 18}
+              onChange={(e) => setAppearance({ blur: Number(e.target.value) })} />
+          </Field>
+          <Field label={`${tt('settings.appearance.panelOpacity')}: ${Math.round((appearance.panelOpacity ?? 0.1) * 100)}%`}
+            hint={tt('settings.appearance.panelOpacityHint')}>
+            <input type="range" min={2} max={40} step={1}
+              aria-label={tt('settings.appearance.panelOpacity')}
+              value={Math.round((appearance.panelOpacity ?? 0.1) * 100)}
+              onChange={(e) => setAppearance({ panelOpacity: Number(e.target.value) / 100 })} />
+          </Field>
+        </div>
+        <button type="button" className="btn btn-small"
+          onClick={() => {
+            /* Gambar tersimpan tidak ikut terhapus oleh reset. */
+            setAppearance({ ...defaultAppearance(), bgImage: appearance.bgImage });
+            setAppearanceMsg(tt('settings.appearance.resetDone'));
+          }}>
+          <RotateCcw size={14} /> {tt('settings.appearance.reset')}
+        </button>
+      </section>
+      )}
+
+      {section === 'languageTheme' && (
 
       <section className="panel">
-        <h3>{L.approvalsAppearance}</h3>
+        <h3>{tt('settings.section.languageTheme')}</h3>
         <div className="row">
           <Toggle label={L.approvals} checked={s.approvals} onChange={(v) => set((d) => { d.settings.approvals = v; })} />
           <span>{L.approvalsText} <span className="hint">{L.approvalsHint}</span></span>
@@ -773,9 +1002,11 @@ export default function Settings() {
           </Field>
         </div>
       </section>
+      )}
 
+      {section === 'mcp' && (
       <section className="panel">
-        <h3>MCP Server</h3>
+        <h3>{tt('settings.mcpServer')}</h3>
         <p className="hint">{L.mcpHint}</p>
         <div className="grid-2">
           <Field label={L.port}><input type="number" value={s.mcp.port} onChange={(e) => set((d) => { d.settings.mcp.port = Number(e.target.value) || 8765; })} /></Field>
@@ -824,7 +1055,9 @@ export default function Settings() {
         ))}
         {!audit.length && <p className="hint">{L.noAudit}</p>}
       </section>
+      )}
 
+      {section === 'update' && (
       <section className="panel">
         <h3>{L.update}</h3>
         <div className="row-wrap">
@@ -848,7 +1081,9 @@ export default function Settings() {
         {updateResult && <p className="hint">{updateResult}</p>}
         <p className="hint">{L.updateHint}</p>
       </section>
+      )}
 
+      {section === 'feedback' && (
       <section className="panel">
         <h3>{L.feedbackTitle}</h3>
         <div className="grid-2">
@@ -866,7 +1101,9 @@ export default function Settings() {
         <button className="btn btn-small" onClick={() => void sendFeedback()}><SendHorizonal size={14} /> {L.composeReport}</button>
         <span className="hint">{L.feedbackHint}</span>
       </section>
+      )}
 
+      {section === 'data' && (<>
       <section className="panel">
         <h3>{L.workspace}</h3>
         <div className="row-wrap">
@@ -886,6 +1123,7 @@ export default function Settings() {
           <tbody>{L.shortcuts.map(([k, v]) => <tr key={k}><td className="mono">{k}</td><td>{v}</td></tr>)}</tbody>
         </table>
       </section>
+      </>)}
     </div>
   );
 }

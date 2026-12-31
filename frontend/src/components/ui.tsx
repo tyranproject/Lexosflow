@@ -62,7 +62,7 @@ export function Modal(props: { title: string; onClose: () => void; children: Rea
         role="dialog" aria-modal="true" aria-label={props.title}>
         <div className="modal-head">
           <h3>{props.title}</h3>
-          <button className="icon-btn" onClick={props.onClose} aria-label={L.close}><X size={16} /></button>
+          <button type="button" className="icon-btn" onClick={props.onClose} aria-label={L.close} title={L.close}><X size={16} /></button>
         </div>
         <div className="modal-body">{props.children}</div>
       </div>
@@ -84,9 +84,10 @@ export function Badge(props: { children: React.ReactNode; tone?: 'warn' | 'ok' |
   return <span className={`badge badge-${props.tone ?? 'info'}`}>{props.children}</span>;
 }
 
-export function Empty(props: { title: string; children?: React.ReactNode }) {
+export function Empty(props: { title: string; icon?: React.ReactNode; children?: React.ReactNode }) {
   return (
     <div className="empty">
+      {props.icon && <p aria-hidden="true" style={{ margin: '0 0 8px' }}>{props.icon}</p>}
       <p className="empty-title">{props.title}</p>
       {props.children}
     </div>

@@ -19,7 +19,7 @@ kamu percaya sumber file-nya.
 
 ## Versi installer (Windows)
 
-Selain portable, ada `Lexosflow-Setup-2.4.0.exe` — installer per-user
+Selain portable, ada `Lexosflow-Setup-2.5.0.exe` — installer per-user
 **tanpa hak administrator** yang memasang Lexosflow ke
 `%LOCALAPPDATA%\Programs\Lexosflow`, membuat shortcut Desktop dan Start
 Menu (ikon shortcut eksplisit memakai ikon final yang tertanam di
@@ -51,7 +51,7 @@ Soal data — ini yang terpenting:
 - Installer memeriksa keberadaan Microsoft Edge WebView2 Runtime; bila
   belum ada, ia memberi tahu dan menawarkan membuka halaman unduh resmi
   Microsoft — ia tidak mengunduh apa pun secara diam-diam.
-- Instalasi senyap juga bisa: `Lexosflow-Setup-2.4.0.exe /S`.
+- Instalasi senyap juga bisa: `Lexosflow-Setup-2.5.0.exe /S`.
 
 Membangun ulang installer dari kode sumber: pasang
 [NSIS](https://nsis.sourceforge.io/Download) (pastikan `makensis` ada di
@@ -61,7 +61,7 @@ PATH), pastikan `build\bin\Lexosflow.exe` sudah ada (lihat
 
 ```powershell
 makensis installer\Lexosflow.nsi
-# hasil: build\bin\Lexosflow-Setup-2.4.0.exe
+# hasil: build\bin\Lexosflow-Setup-2.5.0.exe
 ```
 
 ## Membangun dari kode sumber (Windows)
@@ -97,6 +97,15 @@ dikenal.
 
 ## Fitur per menu
 
+- **Tampilan Glassmorphism (v2.5.0)** — panel kaca buram melayang di
+  atas latar berpendar, sudut membulat besar, garis terang tipis; layout
+  dan semua fitur tetap sama. Latar bisa diubah di **Settings >
+  Tampilan**: preset pendaran Oranye–Biru (bawaan), Hijau–Biru, Merah
+  Muda–Ungu, Gelap Polos, warna solid pilihan sendiri, atau gambar
+  sendiri dari file (maks. ±1,1 MB, tersimpan di state lokal dan ikut
+  ekspor workspace), plus slider blur dan transparansi panel serta
+  sakelar mematikan blur bila terasa berat. Pilihan tersimpan; tema
+  terang tetap tersedia dengan gaya kaca yang sama.
 - **Top bar & sidebar** — logo Lexosflow, project switcher, pencarian
   **Ctrl+P** (file/task/pesan/memory proyek aktif), badge model aktif
   (sama persis dengan model di composer chat), ikon matahari/bulan untuk

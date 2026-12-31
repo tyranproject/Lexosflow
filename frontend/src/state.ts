@@ -64,6 +64,26 @@ export interface ProviderProfile {
 /** Model yang baru dipakai (v2.3.0), urutan terbaru dulu. */
 export interface RecentModel { providerId: string; model: string; effort: Effort; ts: number }
 export type Language = 'id' | 'en';
+export type BgPreset = 'orange-blue' | 'green-blue' | 'pink-purple' | 'plain-dark' | 'solid' | 'image';
+/**
+ * Tampilan kaca (glassmorphism, v2.5.0). Semua field opsional agar state
+ * lama tanpa appearance tetap valid; nilai efektif selalu lewat
+ * appearanceOf() yang mengisi default + menormalisasi. App.tsx membaca
+ * field ini untuk memasang latar dan CSS var --glass-blur/--glass-alpha.
+ */
+export interface Appearance {
+  bgPreset?: BgPreset;
+  /** Warna latar solid, format #rrggbb (dipakai saat bgPreset 'solid'). */
+  bgColor?: string;
+  /** Gambar latar sendiri sebagai data URL gambar (bgPreset 'image'). */
+  bgImage?: string;
+  /** Blur kaca dalam px, 0–40. */
+  blur?: number;
+  /** Opasitas panel kaca, 0–1 (0 = bening penuh). */
+  panelOpacity?: number;
+  /** false = blur kaca dimatikan (panel tetap tembus pandang). */
+  blurEnabled?: boolean;
+}
 export interface Project { id: string; name: string; path: string; sample?: boolean }
 export interface Settings {
   providerName: string; theme: 'dark' | 'light';
@@ -91,6 +111,8 @@ export interface Settings {
   extensionsEnabled: Record<ExtId, boolean>;
   mcp: { port: number; developerMode: boolean; allowedProjectIds: string[]; blocklist: string[] };
   updateURL: string; vibeLevel: 'Nudge' | 'Guarded' | 'Strict';
+  /** Tampilan kaca (v2.5.0); opsional untuk state lama. */
+  appearance?: Appearance;
 }
 export interface AppState {
   version: 2; projects: Project[]; activeProjectId: string;
@@ -125,6 +147,55 @@ export function defaultProviderProfile(): ProviderProfile {
     models: ['gpt-4o-mini'],
   };
 }
+/** Batas panjang string data URL gambar latar (~1,5 MB teks). File gambar
+ *  aslinya kira-kira maks 1,1 MB karena base64 mengembang ±4/3. Di atas
+ *  batas ini gambar ditolak di Settings dan dibuang saat normalisasi,
+ *  agar state/workspace tidak membengkak diam-diam. */
+export const MAX_BG_IMAGE_DATA_URL_LENGTH = 1_500_000;
+const BG_IMAGE_RE = /^data:image\/(png|jpeg|jpg|gif|webp);base64,[A-Za-z0-9+/=]+$/i;
+/** True bila string adalah data URL gambar raster yang aman + dalam batas. */
+export function isValidBgImage(value: unknown): value is string {
+  return typeof value === 'string'
+    && value.length <= MAX_BG_IMAGE_DATA_URL_LENGTH
+    && BG_IMAGE_RE.test(value);
+}
+export function defaultAppearance(): Required<Omit<Appearance, 'bgImage'>> & Pick<Appearance, 'bgImage'> {
+  return {
+    bgPreset: 'orange-blue', bgColor: '#1a2340',
+    blur: 18, panelOpacity: 0.1, blurEnabled: true,
+  };
+}
+const BG_PRESETS: BgPreset[] = ['orange-blue', 'green-blue', 'pink-purple', 'plain-dark', 'solid', 'image'];
+/**
+ * Normalisasi appearance dari state lama/impor: field asing dibuang, tipe
+ * salah -> default, blur dijepit 0–40, panelOpacity 0–1, bgColor harus
+ * #rrggbb, bgImage harus data URL gambar dalam batas ukuran. Preset
+ * 'image' tanpa gambar valid jatuh kembali ke 'orange-blue'.
+ */
+export function normalizeAppearance(raw: unknown): Appearance {
+  const d = defaultAppearance();
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return d;
+  const r = raw as Record<string, unknown>;
+  const bgImage = isValidBgImage(r.bgImage) ? r.bgImage : undefined;
+  let bgPreset = BG_PRESETS.includes(r.bgPreset as BgPreset) ? (r.bgPreset as BgPreset) : d.bgPreset;
+  if (bgPreset === 'image' && !bgImage) bgPreset = d.bgPreset;
+  const blur = typeof r.blur === 'number' && Number.isFinite(r.blur)
+    ? Math.min(40, Math.max(0, Math.round(r.blur))) : d.blur;
+  const panelOpacity = typeof r.panelOpacity === 'number' && Number.isFinite(r.panelOpacity)
+    ? Math.min(1, Math.max(0, r.panelOpacity)) : d.panelOpacity;
+  return {
+    bgPreset,
+    bgColor: typeof r.bgColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(r.bgColor)
+      ? r.bgColor.toLowerCase() : d.bgColor,
+    ...(bgImage ? { bgImage } : {}),
+    blur, panelOpacity,
+    blurEnabled: typeof r.blurEnabled === 'boolean' ? r.blurEnabled : d.blurEnabled,
+  };
+}
+/** Appearance efektif (default terisi) untuk dibaca App/Settings. */
+export function appearanceOf(settings: Settings): Appearance {
+  return normalizeAppearance(settings.appearance);
+}
 export function defaultSettings(): Settings {
   const profile = defaultProviderProfile();
   return {
@@ -138,6 +209,7 @@ export function defaultSettings(): Settings {
     extensionsEnabled: { prd: false, vibe: false, uicraft: false, design: false, rewrite: false, notion: false, companion: false },
     mcp: { port: 8765, developerMode: false, allowedProjectIds: [], blocklist: [] },
     updateURL: '', vibeLevel: 'Nudge',
+    appearance: defaultAppearance(),
   };
 }
 export function emptyState(): AppState {
@@ -446,6 +518,7 @@ function normalizeSettings(raw: unknown): Settings {
     },
     updateURL: asStr(raw.updateURL),
     vibeLevel: raw.vibeLevel === 'Guarded' || raw.vibeLevel === 'Strict' ? raw.vibeLevel : 'Nudge',
+    appearance: normalizeAppearance(raw.appearance),
   };
   // Rekonsiliasi: profil aktif yang baseURL/model-nya kosong diisi dari
   // cermin lama, model aktif dipastikan ada di daftar models profil, lalu

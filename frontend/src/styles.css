@@ -17,7 +17,7 @@
   --term-bg: #0e1015; --skeleton-hi: #343947;
   --backdrop: rgba(8,9,12,.66); --shadow: rgba(0,0,0,.5); --selection: rgba(124,154,255,.35);
   --scrollbar: #3a3f4d; --scrollbar-hover: #4a5062;
-  --radius: 10px; --pad: 14px; --font: "Segoe UI", system-ui, -apple-system, sans-serif;
+  --radius: 16px; --radius-sm: 12px; --radius-lg: 18px; --pad: 14px; --font: "Segoe UI", system-ui, -apple-system, sans-serif;
   --mono: "Cascadia Code", Consolas, "JetBrains Mono", monospace;
   color-scheme: dark;
 }
@@ -503,4 +503,384 @@ button.chip-file-changed:hover { border-color: var(--accent); }
     position: absolute; top: 0; right: 0; bottom: 0; z-index: 15;
     width: min(430px, 92vw); max-width: 92vw; box-shadow: -12px 0 30px var(--shadow);
   }
+}
+
+/* ================================================================
+   v2.5.0 — Glassmorphism (builder A)
+   Token kaca dipakai bersama: --glass-blur & --glass-alpha dipasang
+   App.tsx dari settings.appearance (default 18px / 0.11). Lapisan
+   latar .app-bg--<preset> dirender App.tsx di belakang .app.
+   Panel kaca = tint putih translusen + scrim gelap tipis (tema
+   gelap) / scrim putih (tema terang) agar teks tetap kontras di
+   atas pendaran/gambar latar apa pun. Blur mati (.glass-no-blur di
+   root) menonaktifkan backdrop-filter dan menaikkan alpha efektif.
+   ================================================================ */
+:root {
+  --glass-blur: 18px;
+  --glass-alpha: 0.11;
+  --glass-alpha-eff: var(--glass-alpha);
+  --glass-saturate: 165%;
+  --glass-tint: 255 255 255;
+  --glass-scrim: rgba(9, 11, 17, .46);
+  --glass-scrim-strong: rgba(9, 11, 17, .62);
+  --glass-border: rgba(255, 255, 255, .16);
+  --glass-border-soft: rgba(255, 255, 255, .09);
+  --glass-inset: rgb(255 255 255 / .055);
+  --glass-inset-strong: rgb(255 255 255 / .10);
+  --glass-code: rgba(8, 10, 15, .58);
+  --glass-shadow: 0 10px 34px rgba(0, 0, 0, .30), inset 0 1px 0 rgba(255, 255, 255, .13);
+  --glass-shadow-sm: 0 4px 18px rgba(0, 0, 0, .26), inset 0 1px 0 rgba(255, 255, 255, .11);
+  --app-bg-base: #10131c;
+  --glass-bg:
+    linear-gradient(var(--glass-scrim), var(--glass-scrim)),
+    rgb(var(--glass-tint) / var(--glass-alpha-eff));
+  --glass-bg-strong:
+    linear-gradient(var(--glass-scrim-strong), var(--glass-scrim-strong)),
+    rgb(var(--glass-tint) / calc(var(--glass-alpha-eff) + .07));
+}
+:root[data-theme="light"] {
+  --glass-scrim: rgba(255, 255, 255, .44);
+  --glass-scrim-strong: rgba(255, 255, 255, .66);
+  --glass-border: rgba(255, 255, 255, .72);
+  --glass-border-soft: rgba(120, 135, 165, .28);
+  --glass-inset: rgb(255 255 255 / .38);
+  --glass-inset-strong: rgb(255 255 255 / .58);
+  --glass-code: rgba(255, 255, 255, .62);
+  --glass-shadow: 0 10px 34px rgba(30, 42, 66, .18), inset 0 1px 0 rgba(255, 255, 255, .85), inset 0 0 0 1px rgba(90, 110, 150, .14);
+  --glass-shadow-sm: 0 4px 18px rgba(30, 42, 66, .14), inset 0 1px 0 rgba(255, 255, 255, .8), inset 0 0 0 1px rgba(90, 110, 150, .12);
+  --app-bg-base: #edf0f6;
+}
+/* Blur mati / tidak didukung: alpha panel naik lewat scrim yang jauh
+   lebih pekat (bukan tint putih besar, yang akan mencerahkan panel
+   gelap dan merusak kontras teks terang). */
+.app.glass-no-blur {
+  --glass-alpha-eff: calc(var(--glass-alpha) + .18);
+  --glass-scrim: rgba(13, 15, 21, .88);
+  --glass-scrim-strong: rgba(13, 15, 21, .95);
+}
+:root[data-theme="light"] .app.glass-no-blur {
+  --glass-scrim: rgba(255, 255, 255, .90);
+  --glass-scrim-strong: rgba(255, 255, 255, .96);
+}
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .app {
+    --glass-alpha-eff: calc(var(--glass-alpha) + .18);
+    --glass-scrim: rgba(13, 15, 21, .88);
+    --glass-scrim-strong: rgba(13, 15, 21, .95);
+  }
+  :root[data-theme="light"] .app {
+    --glass-scrim: rgba(255, 255, 255, .90);
+    --glass-scrim-strong: rgba(255, 255, 255, .96);
+  }
+}
+
+/* Lapisan latar: pendaran radial redup di atas warna dasar tema.
+   Tema terang memakai pendaran yang sama tetapi jauh lebih lembut. */
+.app { position: relative; isolation: isolate; background: var(--app-bg-base); }
+.app-bg {
+  position: absolute; inset: 0; z-index: 0; pointer-events: none;
+  background-color: var(--app-bg-base); background-size: cover;
+  background-position: center; background-repeat: no-repeat;
+  transition: background-color .35s ease;
+}
+.app-bg::after {
+  content: ""; position: absolute; inset: 0;
+  background: radial-gradient(120% 90% at 50% 0%, transparent 55%, rgba(0, 0, 0, .28) 100%);
+}
+:root[data-theme="light"] .app-bg::after {
+  background: radial-gradient(120% 90% at 50% 0%, transparent 60%, rgba(70, 90, 130, .12) 100%);
+}
+.app-bg--orange-blue {
+  background-image:
+    radial-gradient(52% 44% at 12% 8%, rgba(255, 122, 26, .42), transparent 70%),
+    radial-gradient(40% 36% at 46% 0%, rgba(255, 196, 64, .30), transparent 70%),
+    radial-gradient(56% 52% at 92% 88%, rgba(56, 120, 255, .40), transparent 72%),
+    radial-gradient(38% 34% at 78% 22%, rgba(124, 154, 255, .22), transparent 70%),
+    linear-gradient(150deg, #171a24 0%, #10131c 55%, #0d1526 100%);
+}
+:root[data-theme="light"] .app-bg--orange-blue {
+  background-image:
+    radial-gradient(52% 44% at 12% 8%, rgba(255, 138, 60, .30), transparent 70%),
+    radial-gradient(40% 36% at 46% 0%, rgba(255, 205, 92, .24), transparent 70%),
+    radial-gradient(56% 52% at 92% 88%, rgba(92, 145, 255, .28), transparent 72%),
+    linear-gradient(150deg, #f6f1ea 0%, #eef1f7 55%, #e3ebfb 100%);
+}
+.app-bg--green-blue {
+  background-image:
+    radial-gradient(52% 44% at 10% 10%, rgba(34, 197, 122, .36), transparent 70%),
+    radial-gradient(42% 38% at 52% 0%, rgba(163, 230, 120, .22), transparent 70%),
+    radial-gradient(56% 52% at 92% 86%, rgba(56, 140, 255, .40), transparent 72%),
+    linear-gradient(150deg, #12201c 0%, #10131c 55%, #0d1826 100%);
+}
+:root[data-theme="light"] .app-bg--green-blue {
+  background-image:
+    radial-gradient(52% 44% at 10% 10%, rgba(74, 214, 150, .26), transparent 70%),
+    radial-gradient(56% 52% at 92% 86%, rgba(92, 155, 255, .28), transparent 72%),
+    linear-gradient(150deg, #edf7ef 0%, #eef1f7 55%, #e2ecfb 100%);
+}
+.app-bg--pink-purple {
+  background-image:
+    radial-gradient(52% 44% at 12% 8%, rgba(255, 92, 150, .38), transparent 70%),
+    radial-gradient(42% 38% at 50% 0%, rgba(255, 170, 120, .20), transparent 70%),
+    radial-gradient(56% 52% at 92% 88%, rgba(139, 92, 255, .42), transparent 72%),
+    linear-gradient(150deg, #211426 0%, #14121f 55%, #170f2a 100%);
+}
+:root[data-theme="light"] .app-bg--pink-purple {
+  background-image:
+    radial-gradient(52% 44% at 12% 8%, rgba(255, 120, 172, .27), transparent 70%),
+    radial-gradient(56% 52% at 92% 88%, rgba(164, 128, 255, .30), transparent 72%),
+    linear-gradient(150deg, #f9eef3 0%, #f1eef7 55%, #e9e4fb 100%);
+}
+.app-bg--plain-dark {
+  background-image: linear-gradient(160deg, #191c24 0%, #12141b 60%, #0e1016 100%);
+}
+:root[data-theme="light"] .app-bg--plain-dark {
+  background-image: linear-gradient(160deg, #f4f6fa 0%, #eceff5 60%, #e2e7f0 100%);
+}
+/* solid & image: warna/gambar dipasang inline dari App.tsx; overlay
+   peredam menjaga kontras panel di atas warna/gambar terang. */
+.app-bg--solid::after, .app-bg--image::after {
+  background:
+    linear-gradient(rgba(8, 10, 16, .30), rgba(8, 10, 16, .30)),
+    radial-gradient(120% 90% at 50% 0%, transparent 55%, rgba(0, 0, 0, .30) 100%);
+}
+:root[data-theme="light"] .app-bg--solid::after,
+:root[data-theme="light"] .app-bg--image::after {
+  background:
+    linear-gradient(rgba(255, 255, 255, .26), rgba(255, 255, 255, .26)),
+    radial-gradient(120% 90% at 50% 0%, transparent 60%, rgba(70, 90, 130, .14) 100%);
+}
+.preview-banner, .topbar, .shell { position: relative; z-index: 1; }
+.preview-banner {
+  margin: 10px 12px 0; border-radius: var(--radius-sm);
+  border: 1px solid var(--glass-border-soft);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+}
+
+/* Kerangka melayang: header ramping, sidebar & area utama panel kaca. */
+.topbar {
+  margin: 10px 12px 0; padding: 6px 12px; border-radius: var(--radius-lg);
+  background: var(--glass-bg); border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow-sm);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+}
+.logo-img { border-radius: 9px; background: var(--glass-inset); border-color: var(--glass-border-soft); }
+.shell { gap: 10px; padding: 10px 12px 12px; }
+.sidebar {
+  width: 236px; border-radius: var(--radius-lg); border-right: none;
+  background: var(--glass-bg); border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+}
+.sidebar.rail { width: 56px; }
+.main {
+  border-radius: var(--radius-lg); overflow: hidden;
+  background: var(--glass-bg); border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+}
+.view-pane { animation: view-in .28s ease both; }
+@keyframes view-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
+.main.project-switching .view-pane { animation: project-in .38s ease both; }
+@keyframes project-in {
+  from { opacity: .25; transform: translateX(14px) scale(.995); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Navigasi berketerangan fungsi singkat. */
+.nav-item {
+  border-radius: var(--radius-sm); padding: 8px 10px; align-items: flex-start;
+  border: 1px solid transparent;
+  transition: background .18s ease, color .18s ease, border-color .18s ease, transform .18s ease;
+}
+.nav-item:hover { background: var(--glass-inset-strong); border-color: var(--glass-border-soft); }
+.nav-item.active {
+  background: linear-gradient(var(--glass-inset-strong), var(--glass-inset-strong)),
+    rgb(var(--glass-tint) / calc(var(--glass-alpha-eff) + .05));
+  border-color: var(--glass-border); color: var(--text);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, .12);
+}
+.nav-icon { flex-shrink: 0; margin-top: 1px; }
+.nav-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.nav-label { font-weight: 600; line-height: 1.25; }
+.nav-desc {
+  font-size: 11px; line-height: 1.35; color: var(--muted);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.nav-item.active .nav-desc { color: var(--text); opacity: .72; }
+.sidebar.rail .nav-item { align-items: center; padding: 8px; }
+.sidebar-foot { border-top: 1px solid var(--glass-border-soft); }
+.sidebar-update { border-top-color: var(--glass-border-soft); }
+
+/* Permukaan kaca utama (blur sungguhan): modal, picker, composer,
+   toast, kartu pemulihan. Panel di dalam .main cukup tint+scrim
+   karena .main sendiri sudah mem-blur latar. */
+.modal, .picker-panel, .plus-menu, .mention-pop, .composer-box,
+.toast, .recovery-screen, .error-boundary {
+  background: var(--glass-bg-strong); border: 1px solid var(--glass-border);
+  border-radius: var(--radius-lg); box-shadow: var(--glass-shadow);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+}
+.modal-backdrop {
+  background: var(--backdrop);
+  backdrop-filter: blur(6px) saturate(140%);
+  -webkit-backdrop-filter: blur(6px) saturate(140%);
+}
+.modal-head, .modal-body, .picker-foot, .chat-meta, .explorer-ops,
+.artifact-head, .artifact-list, .panel-tabs, .bottom-panel {
+  border-color: var(--glass-border-soft);
+}
+.panel, .board-col, .chat-sessions, .explorer, .artifact-panel,
+.memory-card, .ext-card, .design-canvas, .onboarding {
+  background: var(--glass-bg); border: 1px solid var(--glass-border);
+  border-radius: var(--radius); box-shadow: var(--glass-shadow-sm);
+}
+.chat-sessions, .explorer, .artifact-panel {
+  border-top: none; border-bottom: none; border-left: none;
+}
+.chat-sessions { border-right: 1px solid var(--glass-border-soft); }
+.explorer { border-right: 1px solid var(--glass-border-soft); }
+.artifact-panel { border-right: none; }
+.board-col { border-radius: var(--radius); }
+.task-card, .msg-assistant, .msg-user, .session-item, .tree-item,
+.editor-tab, .artifact-item, .picker-item, .search-hit {
+  border-radius: var(--radius-sm);
+}
+.task-card, .msg-assistant {
+  background: var(--glass-bg); border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-shadow-sm);
+}
+.task-card:hover { border-color: var(--accent); transform: translateY(-1px); }
+.msg { box-shadow: var(--glass-shadow-sm); transition: transform .18s ease, border-color .18s ease; }
+.msg-user {
+  background: linear-gradient(rgba(43, 82, 120, .72), rgba(43, 82, 120, .72)),
+    rgb(var(--glass-tint) / var(--glass-alpha-eff));
+  border-color: var(--glass-border);
+}
+:root[data-theme="light"] .msg-user {
+  background: linear-gradient(rgba(220, 235, 251, .78), rgba(220, 235, 251, .78)),
+    rgb(var(--glass-tint) / var(--glass-alpha-eff));
+}
+.msg-system { border-color: var(--glass-border-soft); background: var(--glass-inset); }
+.session-item:hover, .tree-item:hover, .editor-tab:hover,
+.artifact-item:hover, .picker-item:hover, .search-hit:hover,
+.plus-menu button:hover, .mention-pop button:hover {
+  background: var(--glass-inset-strong);
+}
+.session-item.active, .tree-item.active, .editor-tab.active,
+.artifact-item.active, .picker-item[aria-pressed="true"] {
+  background: var(--glass-inset-strong); border: 1px solid var(--glass-border-soft);
+  color: var(--text);
+}
+.chip, .badge, .banner, .sensitive-path, .image-mode-banner {
+  background: var(--glass-inset-strong); border-color: var(--glass-border-soft);
+  backdrop-filter: blur(calc(var(--glass-blur) / 2)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(calc(var(--glass-blur) / 2)) saturate(var(--glass-saturate));
+}
+.badge { border-radius: 99px; }
+.banner { border-radius: var(--radius-sm); }
+.banner-warn, .chip-unreadable, .sensitive-path {
+  background: linear-gradient(var(--warn-bg), var(--warn-bg)), rgb(var(--glass-tint) / var(--glass-alpha-eff));
+  border-color: var(--warn-border);
+}
+.chip { border-color: var(--accent); }
+
+/* Kontrol & masukan: kaca inset, radius lembut. */
+input, select, textarea {
+  background: var(--glass-inset); border-color: var(--glass-border-soft);
+  border-radius: var(--radius-sm);
+  transition: border-color .18s ease, background .18s ease, box-shadow .18s ease;
+}
+input:focus, select:focus, textarea:focus {
+  border-color: var(--accent); background: var(--glass-inset-strong);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.search-box, .search-trigger, .picker-btn, .model-picker input,
+.effort-picker, .lang-switch, .composer-plus {
+  background: var(--glass-inset); border-color: var(--glass-border-soft);
+}
+.search-trigger, .picker-btn, .model-picker input { border-radius: 99px; }
+.search-box input, .composer-input, .term-input input { background: none; box-shadow: none; }
+.btn {
+  background: var(--glass-inset-strong); border-color: var(--glass-border-soft);
+  border-radius: var(--radius-sm);
+  transition: border-color .18s ease, background .18s ease, transform .18s ease;
+}
+.btn:hover:not(:disabled) { border-color: var(--accent); transform: translateY(-1px); }
+.btn-accent { background: var(--accent-strong); border-color: var(--accent-strong); }
+.btn-accent:hover:not(:disabled) { transform: translateY(-1px); box-shadow: var(--glass-shadow-sm); }
+.icon-btn { border-radius: 10px; }
+.icon-btn:hover { background: var(--glass-inset-strong); }
+.lang-switch { border-radius: 99px; padding: 3px; gap: 2px; }
+.lang-switch button {
+  background: transparent; border: none; border-radius: 99px; min-height: 30px;
+  padding: 5px 12px; transition: background .18s ease, color .18s ease;
+}
+.lang-switch button + button { border-left: none; }
+.lang-switch button:hover { color: var(--text); }
+.lang-switch button.active {
+  background: var(--accent-strong); color: var(--on-accent); font-weight: 700;
+  box-shadow: var(--glass-shadow-sm), inset 0 1px 0 rgba(255, 255, 255, .25);
+}
+.effort-picker { border-radius: 99px; padding: 3px; }
+.effort-picker button { background: transparent; border-radius: 99px; }
+.effort-picker button + button { border-left: none; }
+.effort-picker button.active { background: var(--accent-strong); }
+.toggle { background: var(--glass-inset); border-color: var(--glass-border-soft); }
+.toggle.on { background: var(--accent-dark); border-color: var(--accent); }
+
+/* Kode, editor, terminal: lebih pekat demi keterbacaan, tetap kaca. */
+.code-block, .log-box, .pre-wrap, .approval-scroll, .write-diff,
+.msg-body pre, .md-preview pre, .artifact-preview, .design-block {
+  background: var(--glass-code); border-color: var(--glass-border-soft);
+  border-radius: var(--radius-sm);
+}
+.code-head { background: var(--glass-inset); border-color: var(--glass-border-soft); }
+.code-editor { background: var(--glass-code); border-radius: var(--radius-sm); overflow: hidden; }
+.gutter { border-color: var(--glass-border-soft); }
+.term-out, .term-input {
+  background: var(--glass-code); border-color: var(--glass-border);
+  box-shadow: var(--glass-shadow-sm);
+}
+.term-out { border-radius: var(--radius) var(--radius) 0 0; }
+.term-input { border-radius: 0 0 var(--radius) var(--radius); }
+.table th, .table td { border-color: var(--glass-border-soft); }
+.toolbar, .chat-toolbar, .editor-tabs { border-color: var(--glass-border-soft); }
+.chat-toolbar { border-bottom: 1px solid var(--glass-border-soft); }
+.composer-wrap { border-top: 1px solid var(--glass-border-soft); }
+.artifact-editor { background: var(--glass-code); border-color: var(--glass-border-soft); border-radius: var(--radius-sm); }
+.artifact-frame { border-radius: var(--radius-sm); }
+.ext-card.active { border-color: var(--accent); box-shadow: var(--glass-shadow); }
+.memory-card.disabled { opacity: .6; }
+::-webkit-scrollbar-thumb {
+  background: rgb(255 255 255 / .20); border-radius: 99px;
+  border: 2px solid transparent; background-clip: padding-box;
+}
+:root[data-theme="light"] ::-webkit-scrollbar-thumb { background: rgba(90, 110, 150, .35); background-clip: padding-box; }
+
+/* Blur mati: tidak ada backdrop-filter di mana pun, alpha naik. */
+.app.glass-no-blur :is(.topbar, .sidebar, .main, .panel, .board-col,
+  .chat-sessions, .explorer, .artifact-panel, .memory-card, .ext-card,
+  .modal, .modal-backdrop, .picker-panel, .plus-menu, .mention-pop,
+  .composer-box, .toast, .chip, .badge, .banner, .preview-banner,
+  .recovery-screen, .error-boundary, .sensitive-path, .image-mode-banner) {
+  backdrop-filter: none; -webkit-backdrop-filter: none;
+}
+
+/* Gerak dikurangi: tanpa animasi/transisi dekoratif. */
+@media (prefers-reduced-motion: reduce) {
+  .view-pane, .main.project-switching .view-pane, .skeleton-line,
+  .typing-dots i, .spin { animation: none; }
+  .btn, .nav-item, .task-card, .msg, .lang-switch button, .app-bg,
+  input, select, textarea, .toggle-knob { transition: none; }
+  .btn:hover:not(:disabled), .task-card:hover { transform: none; }
+}
+@media (max-width: 900px) {
+  .sidebar { width: 204px; }
+  .sidebar.rail { width: 56px; }
 }

@@ -4,6 +4,7 @@ import { useApp } from '../ctx';
 import { bridge, type ProcEvent } from '../bridge';
 import { uid, now, newTask, normalizeTask, houseRules, keywords, type Task, type TaskStatus } from '../state';
 import { Modal, Field, Badge, Empty } from './ui';
+import { t as tI18n } from '../i18n';
 
 const COLUMNS: { id: TaskStatus }[] = [
   { id: 'backlog' }, { id: 'queue' }, { id: 'inprogress' },
@@ -297,7 +298,9 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
   return (
     <div className="board-wrap">
       <div className="toolbar">
-        <strong>{mode === 'board' ? 'Board' : 'List'} — {project.name}</strong>
+        <strong>{tI18n(lang, mode === 'board' ? 'nav.board' : 'nav.list')} — {project.name}</strong>
+        <div className="row-wrap" role="group" aria-label={tr('Aksi tugas', 'Task actions')}
+          style={{ margin: 0, padding: '4px 6px', border: '1px solid var(--border)', borderRadius: 10 }}>
         <button className="btn btn-accent btn-small" onClick={() => setForm(newTask(tasks, { model: state.settings.model }))}><Plus size={14} /> {tr('Task Baru', 'New Task')}</button>
         {queueStatus === 'running'
           ? <button className="btn btn-danger btn-small" onClick={() => void stopQueue()}><Square size={14} /> {tr('Hentikan Antrean', 'Stop Queue')}</button>
@@ -308,12 +311,19 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
           const pp = d.perProject[project.id]; let order = pp.tasks.filter((t) => t.status === 'queue').length;
           for (const t of pp.tasks) if (t.status === 'backlog') { t.status = 'queue'; t.queueOrder = order++; }
         })}>{tr('Semua Backlog → Antrean', 'All Backlog → Queue')}</button>
+        </div>
         <span className="spacer" />
-        <input className="inline-input" aria-label={tr('Model Bawaan Backlog', 'Backlog Default Model')} placeholder={tr('Model Bawaan Backlog', 'Backlog Default Model')} value={backlogModel} onChange={(e) => setBacklogModel(e.target.value)} />
-        <button className="btn btn-small" onClick={() => { update((d) => { for (const t of d.perProject[project.id].tasks) if (t.status === 'backlog') t.model = backlogModel; }); notify(tr('Model diterapkan ke semua task Backlog.', 'Model applied to all Backlog tasks.')); }}>{tr('Terapkan', 'Apply')}</button>
-        <button className="btn btn-small" onClick={() => void exportTasks()}><Download size={14} /> {tr('Ekspor', 'Export')}</button>
-        <button className="btn btn-small" onClick={() => importRef.current?.click()}><Upload size={14} /> {tr('Impor', 'Import')}</button>
-        <input ref={importRef} type="file" accept=".json" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void importTasks(f); e.target.value = ''; }} />
+        <div className="row-wrap" role="group" aria-label={tr('Model bawaan Backlog', 'Backlog default model')}
+          style={{ margin: 0, padding: '4px 6px', border: '1px solid var(--border)', borderRadius: 10 }}>
+          <input className="inline-input" aria-label={tr('Model Bawaan Backlog', 'Backlog Default Model')} placeholder={tr('Model Bawaan Backlog', 'Backlog Default Model')} value={backlogModel} onChange={(e) => setBacklogModel(e.target.value)} />
+          <button className="btn btn-small" onClick={() => { update((d) => { for (const t of d.perProject[project.id].tasks) if (t.status === 'backlog') t.model = backlogModel; }); notify(tr('Model diterapkan ke semua task Backlog.', 'Model applied to all Backlog tasks.')); }}>{tr('Terapkan', 'Apply')}</button>
+        </div>
+        <div className="row-wrap" role="group" aria-label={tr('Ekspor dan impor task', 'Export and import tasks')}
+          style={{ margin: 0, padding: '4px 6px', border: '1px solid var(--border)', borderRadius: 10 }}>
+          <button className="btn btn-small" onClick={() => void exportTasks()}><Download size={14} /> {tr('Ekspor', 'Export')}</button>
+          <button className="btn btn-small" onClick={() => importRef.current?.click()}><Upload size={14} /> {tr('Impor', 'Import')}</button>
+          <input ref={importRef} type="file" accept=".json" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void importTasks(f); e.target.value = ''; }} />
+        </div>
       </div>
       {vibeWarn && <div className="banner banner-warn"><ShieldCheck size={14} /> {tr(`Vibe Guard ${state.settings.vibeLevel}: task bercommand tetap melewati persetujuan${state.settings.vibeLevel === 'Strict' ? ' (Strict: jangan matikan approvals)' : ''}.`, `Vibe Guard ${state.settings.vibeLevel}: tasks with commands still pass approval${state.settings.vibeLevel === 'Strict' ? ' (Strict: do not turn off approvals)' : ''}.`)}</div>}
       {!state.settings.approvals && <div className="banner">{tr('Approvals mati: perintah antrean berjalan tanpa modal. Konfirmasi hapus/commit/push tetap berlaku.', 'Approvals off: queue commands run without a modal. Delete/commit/push confirmations still apply.')}</div>}
@@ -354,7 +364,7 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
             </select>
           </div>
           <table className="table">
-            <thead><tr><th>{tr('Tiket', 'Ticket')}</th><th>{tr('Judul', 'Title')}</th><th>Status</th><th>{tr('Prioritas', 'Priority')}</th><th>Model</th><th>Criteria</th><th>{tr('Aksi', 'Actions')}</th></tr></thead>
+            <thead><tr><th>{tr('Tiket', 'Ticket')}</th><th>{tr('Judul', 'Title')}</th><th>{tr('Status', 'Status')}</th><th>{tr('Prioritas', 'Priority')}</th><th>{tr('Model', 'Model')}</th><th>{tr('Kriteria', 'Criteria')}</th><th>{tr('Aksi', 'Actions')}</th></tr></thead>
             <tbody>
               {filtered.map((t) => (
                 <tr key={t.id}>
@@ -382,13 +392,13 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
           <Field label={tr('Deskripsi', 'Description')}><textarea rows={3} value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} /></Field>
           <div className="grid-2">
             <Field label={tr('Prioritas', 'Priority')}><select value={form.priority} onChange={(e) => setForm({ ...form, priority: e.target.value as Task['priority'] })}><option>P1</option><option>P2</option><option>P3</option></select></Field>
-            <Field label="Model / harness"><input value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })} placeholder={state.settings.model} /></Field>
-            <Field label="Status"><select value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value as TaskStatus })}>{COLUMNS.map((c) => <option key={c.id} value={c.id}>{colLabel(c.id)}</option>)}</select></Field>
+            <Field label={tr('Model / harness', 'Model / harness')}><input value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })} placeholder={state.settings.model} /></Field>
+            <Field label={tr('Status', 'Status')}><select value={form.status} onChange={(e) => setForm({ ...form, status: e.target.value as TaskStatus })}>{COLUMNS.map((c) => <option key={c.id} value={c.id}>{colLabel(c.id)}</option>)}</select></Field>
             <Field label={tr('Perintah (opsional, dijalankan saat antrean)', 'Command (optional, run by the queue)')}><input value={form.command} onChange={(e) => setForm({ ...form, command: e.target.value })} placeholder="npm test" /></Field>
           </div>
           <Field label={tr('Acceptance criteria (satu per baris)', 'Acceptance criteria (one per line)')} hint={tr('Task tanpa criteria diberi badge dan ditanyakan saat Mulai Antrean.', 'Tasks without criteria get a badge and are asked about at Start Queue.')}>
             <textarea rows={3} value={form.criteria.join('\n')} onChange={(e) => setForm({ ...form, criteria: e.target.value.split('\n').map((s) => s.trim()).filter(Boolean) })} /></Field>
-          <Field label="Agent context"><textarea rows={2} value={form.agentCtx} onChange={(e) => setForm({ ...form, agentCtx: e.target.value })} /></Field>
+          <Field label={tr('Konteks agen', 'Agent context')}><textarea rows={2} value={form.agentCtx} onChange={(e) => setForm({ ...form, agentCtx: e.target.value })} /></Field>
           <Field label={tr('Pertanyaan klarifikasi pending (opsional)', 'Pending clarification question (optional)')}><input value={form.pendingQuestion} onChange={(e) => setForm({ ...form, pendingQuestion: e.target.value })} /></Field>
           <div className="row-end"><button className="btn" onClick={() => setForm(null)}>{tr('Batal', 'Cancel')}</button>
             <button className="btn btn-accent" onClick={saveForm}>{tr('Simpan task', 'Save task')}</button></div>
@@ -409,10 +419,10 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
 
       {detailTask && (
         <Modal title={`${detailTask.ticket} — ${detailTask.title}`} onClose={() => setDetail(null)} wide>
-          <p className="hint">Status: {colLabel(detailTask.status)} · {detailTask.priority}{detailTask.model ? ` · ${detailTask.model}` : ''}</p>
+          <p className="hint">{tr('Status', 'Status')}: {colLabel(detailTask.status)} · {detailTask.priority}{detailTask.model ? ` · ${detailTask.model}` : ''}</p>
           {detailTask.description && <p>{detailTask.description}</p>}
           {detailTask.summary && <><h4>{tr('Ringkasan', 'Summary')}</h4><pre className="pre-wrap">{detailTask.summary}</pre></>}
-          <h4>Recheck acceptance criteria</h4>
+          <h4>{tr('Periksa ulang acceptance criteria', 'Recheck acceptance criteria')}</h4>
           {detailTask.criteria.length ? detailTask.criteria.map((c, i) => {
             const key = `${detailTask.id}:${i}`;
             return (
@@ -423,7 +433,7 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
               </div>
             );
           }) : <p className="hint">{tr('Tidak ada criteria.', 'No criteria.')}</p>}
-          <h4>Logs</h4>
+          <h4>{tr('Log', 'Logs')}</h4>
           <pre className="log-box">{detailTask.logs.length ? detailTask.logs.join('\n') : tr('(belum ada log)', '(no logs yet)')}</pre>
           <Field label={tr('Feedback untuk retry', 'Feedback for retry')}><textarea rows={2} value={feedbackDraft} onChange={(e) => setFeedbackDraft(e.target.value)} /></Field>
           <div className="row-wrap">

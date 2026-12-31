@@ -22,18 +22,50 @@ import Memory from './components/Memory';
 import Extensions from './components/Extensions';
 import Settings from './components/Settings';
 
-const NAV: { id: View; labelKey: string; icon: React.ReactNode }[] = [
-  { id: 'chat', labelKey: 'nav.chat', icon: <MessageSquare size={17} /> },
-  { id: 'board', labelKey: 'nav.board', icon: <KanbanSquare size={17} /> },
-  { id: 'list', labelKey: 'nav.list', icon: <List size={17} /> },
-  { id: 'files', labelKey: 'nav.files', icon: <FolderTree size={17} /> },
-  { id: 'terminal', labelKey: 'nav.terminal', icon: <TerminalSquare size={17} /> },
+/* Keterangan fungsi singkat dwibahasa inline (mengikuti settings.language);
+   tidak bergantung pada kunci i18n baru dari builder lain. */
+interface NavItem { id: View; labelKey: string; icon: React.ReactNode; descId: string; descEn: string }
+const NAV: NavItem[] = [
+  { id: 'chat', labelKey: 'nav.chat', icon: <MessageSquare size={17} />, descId: 'Ngobrol dengan AI', descEn: 'Chat with AI' },
+  { id: 'board', labelKey: 'nav.board', icon: <KanbanSquare size={17} />, descId: 'Papan tugas proyek', descEn: 'Project task board' },
+  { id: 'list', labelKey: 'nav.list', icon: <List size={17} />, descId: 'Daftar tugas & status', descEn: 'Task list & status' },
+  { id: 'files', labelKey: 'nav.files', icon: <FolderTree size={17} />, descId: 'Jelajahi & edit berkas', descEn: 'Browse & edit files' },
+  { id: 'terminal', labelKey: 'nav.terminal', icon: <TerminalSquare size={17} />, descId: 'Jalankan perintah', descEn: 'Run commands' },
 ];
-const NAV_ADVANCED: { id: View; labelKey: string; icon: React.ReactNode }[] = [
-  { id: 'memory', labelKey: 'nav.memory', icon: <Brain size={17} /> },
-  { id: 'extensions', labelKey: 'nav.extensions', icon: <Puzzle size={17} /> },
-  { id: 'settings', labelKey: 'nav.settings', icon: <SettingsIcon size={17} /> },
+const NAV_ADVANCED: NavItem[] = [
+  { id: 'memory', labelKey: 'nav.memory', icon: <Brain size={17} />, descId: 'Catatan yang diingat AI', descEn: 'Notes the AI remembers' },
+  { id: 'extensions', labelKey: 'nav.extensions', icon: <Puzzle size={17} />, descId: 'Fitur tambahan', descEn: 'Extra features' },
+  { id: 'settings', labelKey: 'nav.settings', icon: <SettingsIcon size={17} />, descId: 'Provider, tema & tampilan', descEn: 'Provider, theme & appearance' },
 ];
+
+/* Kontrak bersama v2.5.0: settings.appearance (diisi builder Settings).
+   Dibaca defensif agar state lama / field belum ada tetap aman:
+   default orange-blue, blur 18, panelOpacity 0.11, blurEnabled true. */
+type BgPreset = 'orange-blue' | 'green-blue' | 'pink-purple' | 'plain-dark' | 'solid' | 'image';
+interface AppearanceLike {
+  bgPreset?: BgPreset; bgColor?: string; bgImage?: string;
+  blur?: number; panelOpacity?: number; blurEnabled?: boolean;
+}
+const BG_PRESETS: BgPreset[] = ['orange-blue', 'green-blue', 'pink-purple', 'plain-dark', 'solid', 'image'];
+function readAppearance(settings: unknown): Required<AppearanceLike> {
+  const raw = ((settings as { appearance?: unknown } | null)?.appearance ?? {}) as AppearanceLike;
+  const preset = BG_PRESETS.includes(raw.bgPreset as BgPreset) ? (raw.bgPreset as BgPreset) : 'orange-blue';
+  const clamp = (v: unknown, min: number, max: number, fallback: number) =>
+    typeof v === 'number' && Number.isFinite(v) ? Math.min(max, Math.max(min, v)) : fallback;
+  return {
+    bgPreset: preset,
+    bgColor: typeof raw.bgColor === 'string' && raw.bgColor.trim() ? raw.bgColor.trim() : '#16181d',
+    bgImage: typeof raw.bgImage === 'string' ? raw.bgImage.trim() : '',
+    blur: clamp(raw.blur, 0, 40, 18),
+    panelOpacity: clamp(raw.panelOpacity, 0.02, 0.40, 0.11), // cap 0.40: di atas itu tint putih mencerahkan panel gelap
+    blurEnabled: raw.blurEnabled !== false,
+  };
+}
+/* Hanya skema aman untuk latar gambar/warna dari pengaturan pengguna. */
+function safeBgImageUrl(value: string): string {
+  if (/^(data:image\/|blob:|https?:\/\/)/i.test(value)) return value;
+  return '';
+}
 
 interface ApprovalReq { id: string; title: string; detail: string; resolve: (v: boolean) => void }
 
@@ -78,6 +110,8 @@ export default function App() {
   const saveChainRef = useRef<Promise<void>>(Promise.resolve());
   const projectSwitchGuardRef = useRef<(() => Promise<boolean>) | null>(null);
   const searchTokenRef = useRef(0);
+  const [projectSwitching, setProjectSwitching] = useState(false);
+  const prevProjectIdRef = useRef<string | null>(null);
 
   /* Muat state awal: bedakan "belum ada state" ("") vs "gagal baca" (error/korup/versi asing). */
   const loadInitial = useCallback(async () => {
@@ -173,6 +207,19 @@ export default function App() {
   useEffect(() => {
     document.documentElement.dataset.theme = state?.settings.theme ?? 'dark';
   }, [state?.settings.theme]);
+
+  /* Animasi halus saat ganti proyek (fade/slide ringan di .main;
+     dimatikan CSS bila prefers-reduced-motion). Ganti proyek tidak
+     me-remount view, jadi state chat/terminal tetap utuh. */
+  const activeProjectId = state?.activeProjectId ?? null;
+  useEffect(() => {
+    const prev = prevProjectIdRef.current;
+    prevProjectIdRef.current = activeProjectId;
+    if (!prev || !activeProjectId || prev === activeProjectId) return;
+    setProjectSwitching(true);
+    const timer = setTimeout(() => setProjectSwitching(false), 400);
+    return () => clearTimeout(timer);
+  }, [activeProjectId]);
 
   const notify = useCallback((msg: string) => {
     setToast(msg);
@@ -364,6 +411,18 @@ export default function App() {
   if (!state || !ctx) return <div className="loading">{t(lang, 'app.loadingApp')}</div>;
 
   const accent = state.settings.accent;
+  const appearance = readAppearance(state.settings);
+  const bgImageUrl = appearance.bgPreset === 'image' ? safeBgImageUrl(appearance.bgImage) : '';
+  const bgPreset: BgPreset = appearance.bgPreset === 'image' && !bgImageUrl ? 'orange-blue' : appearance.bgPreset;
+  const appStyle = {
+    ['--accent' as string]: accent,
+    ['--glass-blur' as string]: `${appearance.blur}px`,
+    ['--glass-alpha' as string]: String(appearance.panelOpacity),
+  } as React.CSSProperties;
+  const bgStyle: React.CSSProperties | undefined =
+    bgPreset === 'solid' ? { backgroundColor: appearance.bgColor }
+    : bgPreset === 'image' ? { backgroundImage: `url(${JSON.stringify(bgImageUrl)})` }
+    : undefined;
   const densityClass = state.settings.density === 'rapat' ? 'density-rapat' : '';
   const enabledExts = EXT_META.filter((e) => state.settings.extensionsEnabled[e.id]);
   // Provider+model aktif: profil aktif bila ada, cermin lama sebagai cadangan.
@@ -412,7 +471,8 @@ export default function App() {
 
   return (
     <Ctx.Provider value={ctx}>
-      <div className={`app ${densityClass}`} style={{ ['--accent' as string]: accent }}>
+      <div className={`app ${densityClass}${appearance.blurEnabled ? '' : ' glass-no-blur'}`} style={appStyle}>
+        <div className={`app-bg app-bg--${bgPreset}`} style={bgStyle} aria-hidden="true" />
         {bridge.isPreview() && (
           <div className="preview-banner">{t(lang, 'app.previewBanner')}</div>
         )}
@@ -461,7 +521,6 @@ export default function App() {
           {state.settings.extensionsEnabled.companion && (
             <button className="btn btn-small" title={t(lang, 'nav.companion')} onClick={() => navigate('companion')}><HeartHandshake size={14} /> {t(lang, 'nav.companion')}</button>
           )}
-          <button className="icon-btn" title={t(lang, 'nav.settings')} aria-label={t(lang, 'app.openSettings')} onClick={() => navigate('settings')}><SettingsIcon size={17} /></button>
         </header>
 
         <div className="shell">
@@ -469,21 +528,53 @@ export default function App() {
             <button className="nav-item" onClick={() => setRail(!rail)} aria-label={rail ? t(lang, 'nav.expandSidebar') : t(lang, 'nav.collapseSidebar')} title={rail ? t(lang, 'nav.expandSidebar') : t(lang, 'nav.collapseSidebar')}>
               {rail ? <PanelLeftOpen size={17} /> : <PanelLeftClose size={17} />}{!rail && <span>{t(lang, 'nav.collapse')}</span>}
             </button>
-            {NAV.map((n) => (
-              <button key={n.id} className={`nav-item${view === n.id ? ' active' : ''}`} title={t(lang, n.labelKey)} aria-label={t(lang, n.labelKey)} onClick={() => navigate(n.id)}>
-                {n.icon}{!rail && <span>{t(lang, n.labelKey)}</span>}
-              </button>
-            ))}
+            {NAV.map((n) => {
+              const label = t(lang, n.labelKey);
+              const desc = lang === 'en' ? n.descEn : n.descId;
+              return (
+                <button key={n.id} className={`nav-item${view === n.id ? ' active' : ''}`}
+                  title={rail ? `${label} — ${desc}` : label} aria-label={`${label} — ${desc}`}
+                  aria-current={view === n.id ? 'page' : undefined} onClick={() => navigate(n.id)}>
+                  <span className="nav-icon">{n.icon}</span>
+                  {!rail && (
+                    <span className="nav-text">
+                      <span className="nav-label">{label}</span>
+                      <small className="nav-desc">{desc}</small>
+                    </span>
+                  )}
+                </button>
+              );
+            })}
             {!rail && <p className="nav-section">{t(lang, 'nav.advanced')}</p>}
-            {NAV_ADVANCED.map((n) => (
-              <button key={n.id} className={`nav-item${view === n.id ? ' active' : ''}`} title={t(lang, n.labelKey)} aria-label={t(lang, n.labelKey)} onClick={() => navigate(n.id)}>
-                {n.icon}{!rail && <span>{t(lang, n.labelKey)}</span>}
-              </button>
-            ))}
+            {NAV_ADVANCED.map((n) => {
+              const label = t(lang, n.labelKey);
+              const desc = lang === 'en' ? n.descEn : n.descId;
+              return (
+                <button key={n.id} className={`nav-item${view === n.id ? ' active' : ''}`}
+                  title={rail ? `${label} — ${desc}` : label} aria-label={`${label} — ${desc}`}
+                  aria-current={view === n.id ? 'page' : undefined} onClick={() => navigate(n.id)}>
+                  <span className="nav-icon">{n.icon}</span>
+                  {!rail && (
+                    <span className="nav-text">
+                      <span className="nav-label">{label}</span>
+                      <small className="nav-desc">{desc}</small>
+                    </span>
+                  )}
+                </button>
+              );
+            })}
             {enabledExts.length > 0 && !rail && <p className="nav-section">{t(lang, 'nav.activeExtensions')}</p>}
             {enabledExts.map((e) => (
-              <button key={e.id} className={`nav-item${view === e.id ? ' active' : ''}`} title={e.label} aria-label={e.label} onClick={() => navigate(e.id)}>
-                <Sparkles size={16} />{!rail && <span>{e.label}</span>}
+              <button key={e.id} className={`nav-item${view === e.id ? ' active' : ''}`}
+                title={rail ? `${e.label} — ${e.desc}` : e.label} aria-label={`${e.label} — ${e.desc}`}
+                aria-current={view === e.id ? 'page' : undefined} onClick={() => navigate(e.id)}>
+                <span className="nav-icon"><Sparkles size={16} /></span>
+                {!rail && (
+                  <span className="nav-text">
+                    <span className="nav-label">{e.label}</span>
+                    <small className="nav-desc">{e.desc}</small>
+                  </span>
+                )}
               </button>
             ))}
             <div className="sidebar-update">
@@ -511,7 +602,7 @@ export default function App() {
             {!rail && project && <p className="sidebar-foot hint mono">{project.path}</p>}
           </nav>
 
-          <main className="main">
+          <main className={`main${projectSwitching ? ' project-switching' : ''}`}>
             {!project && view !== 'settings' && view !== 'extensions' ? (
               <div className="onboarding">
                 <h2>{t(lang, 'onboarding.title')}</h2>
