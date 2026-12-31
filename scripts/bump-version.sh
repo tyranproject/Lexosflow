@@ -17,7 +17,6 @@
 #                                 FileVersion/ProductVersion (x.y.z.0),
 #                                 nama Lexosflow-Setup-x.y.z.exe di komentar
 #   BUAT-INSTALLER-WINDOWS.bat    nama Lexosflow-Setup-x.y.z.exe
-#   README.md                     nama Lexosflow-Setup-x.y.z.exe
 #   app.go                        const Version
 #   internal/mcp/mcp.go           serverInfo "version"
 #   frontend/src/bridge.ts        versi pratinjau + latest simulasi
@@ -43,7 +42,6 @@ CHECKS=(
   'installer/Lexosflow.nsi|VIProductVersion "[0-9]+\.[0-9]+\.[0-9]+\.0"'
   'installer/Lexosflow.nsi|Lexosflow-Setup-[0-9]+\.[0-9]+\.[0-9]+\.exe'
   'BUAT-INSTALLER-WINDOWS.bat|Lexosflow-Setup-[0-9]+\.[0-9]+\.[0-9]+\.exe'
-  'README.md|Lexosflow-Setup-[0-9]+\.[0-9]+\.[0-9]+\.exe'
   'app.go|const Version = "[0-9]+\.[0-9]+\.[0-9]+"'
   'internal/mcp/mcp.go|const Version = \"[0-9]+\.[0-9]+\.[0-9]+\"'
   'frontend/src/bridge.ts|version: .[0-9]+\.[0-9]+\.[0-9]+-pratinjau.'
@@ -73,14 +71,14 @@ perl -i -pe 's/("version":")[0-9]+\.[0-9]+\.[0-9]+(")/$1$ENV{LEXOSFLOW_NEW_VERSI
 # package-lock: hanya 2 kemunculan pertama (root + packages[""]), bukan dependency.
 perl -i -pe 's/("version": ")[0-9]+\.[0-9]+\.[0-9]+(")/$n++ < 2 ? "$1$ENV{LEXOSFLOW_NEW_VERSION}$2" : $&/ge' frontend/package-lock.json
 perl -i -pe 's/(!define APPVERSION ")[0-9]+\.[0-9]+\.[0-9]+(")/$1$ENV{LEXOSFLOW_NEW_VERSION}$2/; s/(VIProductVersion ")[0-9]+\.[0-9]+\.[0-9]+\.0(")/$1$ENV{LEXOSFLOW_NEW_VERSION}.0$2/; s/(VIAddVersionKey "(?:FileVersion|ProductVersion)" ")[0-9]+\.[0-9]+\.[0-9]+\.0(")/$1$ENV{LEXOSFLOW_NEW_VERSION}.0$2/g; s/Lexosflow-Setup-[0-9]+\.[0-9]+\.[0-9]+\.exe/Lexosflow-Setup-$ENV{LEXOSFLOW_NEW_VERSION}.exe/g' installer/Lexosflow.nsi
-perl -i -pe 's/Lexosflow-Setup-[0-9]+\.[0-9]+\.[0-9]+\.exe/Lexosflow-Setup-$ENV{LEXOSFLOW_NEW_VERSION}.exe/g' BUAT-INSTALLER-WINDOWS.bat README.md
+perl -i -pe 's/Lexosflow-Setup-[0-9]+\.[0-9]+\.[0-9]+\.exe/Lexosflow-Setup-$ENV{LEXOSFLOW_NEW_VERSION}.exe/g' BUAT-INSTALLER-WINDOWS.bat
 perl -i -pe 's/(const Version = ")[0-9]+\.[0-9]+\.[0-9]+(")/$1$ENV{LEXOSFLOW_NEW_VERSION}$2/' app.go
 perl -i -pe 's/(const Version = ")[0-9]+\.[0-9]+\.[0-9]+(")/$1$ENV{LEXOSFLOW_NEW_VERSION}$2/' internal/mcp/mcp.go
 perl -i -pe "s/(version: ')[0-9]+\.[0-9]+\.[0-9]+(-pratinjau')/\$1\$ENV{LEXOSFLOW_NEW_VERSION}\$2/; s/(latest: ')[0-9]+\.[0-9]+\.[0-9]+(')/\$1\$ENV{LEXOSFLOW_NEW_VERSION}\$2/" frontend/src/bridge.ts
 
 # Verifikasi hasil: versi baru harus muncul di setiap file tujuan.
 for file in wails.json frontend/package.json frontend/package-lock.json \
-            installer/Lexosflow.nsi BUAT-INSTALLER-WINDOWS.bat README.md \
+            installer/Lexosflow.nsi BUAT-INSTALLER-WINDOWS.bat \
             app.go internal/mcp/mcp.go frontend/src/bridge.ts; do
   if ! grep -qF "$V" "$file"; then
     echo "[X] Verifikasi gagal: $V tidak ditemukan di $file setelah bump." >&2
