@@ -9,6 +9,14 @@
 // CompleteDetailed mengembalikan catatan retry) dan images (data URI gambar
 // yang ditempel sebagai content parts image_url pada pesan user terakhir).
 //
+// v2.4.0: Request boleh memuat projectPath/projectName/
+// approvedSensitiveFiles; CompleteWithProject (project.go) memberi agent
+// tools baca/tulis folder proyek aktif dengan izin per file, progress
+// nyata, fallback jujur bila provider menolak tools, dan batas waktu
+// total/per-permintaan. Complete/CompleteDetailed dipertahankan untuk
+// pemanggil lama (Board): tanpa callback izin, file sensitif tidak dibaca
+// dan penulisan selalu ditolak.
+//
 // Keamanan (v2.1.0):
 //   - Base URL wajib https, kecuali host lokal (localhost/127.0.0.1/::1,
 //     mis. Ollama). Userinfo (user:pass@host), query, dan fragment ditolak.
@@ -61,6 +69,16 @@ type Request struct {
 	// png/jpeg/webp/gif) yang ditempel ke pesan user terakhir sebagai
 	// content parts image_url.
 	Images []string `json:"images,omitempty"`
+	// ProjectPath opsional (v2.4.0): folder proyek aktif yang boleh
+	// dibaca/diubah agent lewat tools (lihat project.go). Kosong berarti
+	// chat biasa tanpa konteks proyek.
+	ProjectPath string `json:"projectPath,omitempty"`
+	// ProjectName opsional (v2.4.0): nama proyek untuk prompt/event;
+	// path absolut tidak dikirim ke provider.
+	ProjectName string `json:"projectName,omitempty"`
+	// ApprovedSensitiveFiles opsional (v2.4.0): path relatif file sensitif
+	// yang sudah disetujui pengguna di UI untuk dibaca agent.
+	ApprovedSensitiveFiles []string `json:"approvedSensitiveFiles,omitempty"`
 }
 
 // ImageRequest adalah permintaan GenerateImage dari frontend.
@@ -239,6 +257,20 @@ func validateRequest(req Request) error {
 			return fmt.Errorf("temperature harus antara %.1f dan %.1f", minTemperature, maxTemperature)
 		}
 	}
+	if len(req.ProjectPath) > 4096 {
+		return errors.New("path proyek terlalu panjang")
+	}
+	if len(req.ProjectName) > 256 {
+		return errors.New("nama proyek terlalu panjang (maks 256 karakter)")
+	}
+	if len(req.ApprovedSensitiveFiles) > 64 {
+		return errors.New("terlalu banyak file sensitif yang disetujui (maks 64)")
+	}
+	for _, rel := range req.ApprovedSensitiveFiles {
+		if len(rel) > 1024 {
+			return errors.New("path file sensitif yang disetujui terlalu panjang")
+		}
+	}
 	if _, err := normalizeEffort(req.Effort); err != nil {
 		return err
 	}
@@ -312,6 +344,11 @@ func validateImages(req Request) error {
 type wireMessage struct {
 	Role    string `json:"role"`
 	Content any    `json:"content"`
+	// ToolCalls terisi pada pesan assistant yang memanggil tool (v2.4.0);
+	// Content nil menjadi null sesuai format OpenAI.
+	ToolCalls []toolCall `json:"tool_calls,omitempty"`
+	// ToolCallID terisi pada pesan role "tool" (hasil tool, v2.4.0).
+	ToolCallID string `json:"tool_call_id,omitempty"`
 }
 
 type contentPart struct {
@@ -396,109 +433,18 @@ func (c *Client) Complete(ctx context.Context, req Request, apiKey string, onChu
 // CompleteDetailed seperti Complete, ditambah catatan (note) untuk frontend:
 // terisi bila effort ditolak provider (HTTP 400 menyebut
 // reasoning_effort/parameter) lalu permintaan diulangi SEKALI tanpa
-// reasoning_effort. Retry aman dari chunk ganda karena penolakan HTTP
-// terjadi sebelum streaming dimulai.
+// reasoning_effort, atau bila konteks proyek jatuh ke mode fallback.
+// Pemanggil lama (Board) tetap memakai tanda tangan ini; tanpa callback
+// izin, file sensitif tidak dibaca dan penulisan file selalu ditolak.
 func (c *Client) CompleteDetailed(ctx context.Context, req Request, apiKey string, onChunk func(string)) (string, string, error) {
-	base, err := validateBaseURL(req.BaseURL)
-	if err != nil {
-		return "", "", err
-	}
-	if err := validateRequest(req); err != nil {
-		return "", "", err
-	}
-	if strings.TrimSpace(apiKey) == "" && !isLocalBase(base) {
-		return "", "", errors.New("API key belum diatur; isi di Settings → Providers")
-	}
-	effort, _ := normalizeEffort(req.Effort) // sudah divalidasi validateRequest
-	text, err := c.completeOnce(ctx, base, req, apiKey, effort, onChunk)
-	if err == nil || effort == "" {
-		return text, "", err
-	}
-	var perr *providerError
-	if !errors.As(err, &perr) || perr.status != http.StatusBadRequest {
-		return text, "", err
-	}
-	snippet := strings.ToLower(perr.snippet)
-	if !strings.Contains(snippet, "reasoning_effort") && !strings.Contains(snippet, "parameter") {
-		return text, "", err
-	}
-	note := "Provider tidak mendukung reasoning_effort untuk model ini; jawaban dibuat tanpa effort."
-	text, err = c.completeOnce(ctx, base, req, apiKey, "", onChunk)
-	return text, note, err
-}
-
-// completeOnce menjalankan satu permintaan /chat/completions; effort kosong
-// berarti reasoning_effort tidak dikirim.
-func (c *Client) completeOnce(ctx context.Context, base string, req Request, apiKey, effort string, onChunk func(string)) (string, error) {
-	body := map[string]any{
-		"model":    req.Model,
-		"messages": buildWireMessages(req),
-		"stream":   true,
-	}
-	if req.Temperature != nil {
-		body["temperature"] = *req.Temperature
-	}
-	if effort != "" {
-		body["reasoning_effort"] = effort
-	}
-	payload, err := json.Marshal(body)
-	if err != nil {
-		return "", err
-	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, base+"/chat/completions", bytes.NewReader(payload))
-	if err != nil {
-		return "", err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	setAuthHeaders(httpReq.Header, apiKey)
-	httpReq.Header.Set("Accept", "text/event-stream")
-
-	resp, err := c.httpClient().Do(httpReq)
-	if err != nil {
-		if ctx.Err() != nil {
-			return "", fmt.Errorf("chat dibatalkan: %w", ctx.Err())
-		}
-		return "", fmt.Errorf("menghubungi provider: %w", err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		snippet, rerr := io.ReadAll(io.LimitReader(resp.Body, 2048))
-		if rerr != nil {
-			return "", fmt.Errorf("provider menolak (HTTP %d) dan isi respons gagal dibaca: %w", resp.StatusCode, rerr)
-		}
-		return "", &providerError{
-			status:  resp.StatusCode,
-			snippet: redactSecret(strings.TrimSpace(string(snippet)), apiKey),
-		}
-	}
-	// Sebagian provider mengabaikan stream dan membalas JSON biasa.
-	if strings.Contains(resp.Header.Get("Content-Type"), "application/json") {
-		data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
-		if err != nil {
-			if ctx.Err() != nil {
-				return "", fmt.Errorf("chat dibatalkan: %w", ctx.Err())
+	res, err := c.CompleteWithProject(ctx, req, apiKey, Options{
+		OnEvent: func(ev Event) {
+			if ev.Type == "chunk" && onChunk != nil {
+				onChunk(ev.Data)
 			}
-			return "", fmt.Errorf("membaca respons provider: %w", err)
-		}
-		var parsed struct {
-			Choices []struct {
-				Message Message `json:"message"`
-			} `json:"choices"`
-		}
-		if err := json.Unmarshal(data, &parsed); err != nil || len(parsed.Choices) == 0 {
-			return "", errors.New("respons provider tidak dikenali")
-		}
-		text := parsed.Choices[0].Message.Content
-		if onChunk != nil && text != "" {
-			onChunk(text)
-		}
-		return text, nil
-	}
-	text, err := ParseSSE(io.LimitReader(resp.Body, maxResponseBytes), onChunk)
-	if err != nil && ctx.Err() != nil {
-		return text, fmt.Errorf("chat dibatalkan: %w", ctx.Err())
-	}
-	return text, err
+		},
+	})
+	return res.Text, res.Note, err
 }
 
 // ParseSSE membaca stream SSE OpenAI-compatible: baris "data: {json}" dengan

@@ -5,7 +5,7 @@ import {
   Copy, Download, Save, Check, ChevronDown, PanelRight, FileWarning,
 } from 'lucide-react';
 import { useApp } from '../ctx';
-import { bridge, type ChatEvent, type ProcEvent, type SearchHit } from '../bridge';
+import { bridge, type ChatEvent, type ChatProgressAction, type ProcEvent, type SearchHit } from '../bridge';
 import {
   uid, now, estimateTokens, houseRules, relevantMemories, localReply, splitDraftTasks,
   newTask, activeModel, activeProvider, harnessLabel, hashString,
@@ -40,6 +40,79 @@ function providerInitial(name: string): string {
 }
 function effortLabel(lang: Lang, effort: Effort): string {
   return t(lang, effort === 'low' ? 'picker.levelLow' : effort === 'high' ? 'picker.levelHigh' : 'picker.levelMedium');
+}
+
+/** Langkah nyata agent bawaan yang sedang berjalan (event progress v2.4.0). */
+interface LiveProgress {
+  replyId: string; chatId: string; step: number;
+  action: ChatProgressAction; detail: string;
+  /** Langkah write/edit yang masih menunggu persetujuan pengguna. */
+  waitingApproval?: boolean;
+}
+/** Permintaan izin menulis/mengedit file yang menunggu keputusan pengguna. */
+interface WriteRequest {
+  chatId: string; relPath: string; action: 'write_file' | 'edit_file';
+  diff: string; isNew: boolean; projectName: string;
+}
+/** Permintaan izin membaca file sensitif yang menunggu keputusan pengguna. */
+interface SensitiveRequest {
+  chatId: string; relPath: string; providerName: string;
+}
+/** Label dwibahasa satu langkah progres; tanpa janji waktu apa pun. */
+function progressLabel(lang: Lang, p: LiveProgress): string {
+  const detail = p.detail.trim();
+  const action = (() => {
+    switch (p.action) {
+      case 'waiting_provider': return t(lang, 'chat.progressWaitingProvider');
+      case 'list_files': return detail
+        ? t(lang, 'chat.progressListFilesDetail', { detail })
+        : t(lang, 'chat.progressListFiles');
+      case 'read_file': return detail
+        ? t(lang, 'chat.progressReadFileDetail', { detail })
+        : t(lang, 'chat.progressReadFile');
+      case 'search_text': return detail
+        ? t(lang, 'chat.progressSearchTextDetail', { detail })
+        : t(lang, 'chat.progressSearchText');
+      case 'fallback_context': return t(lang, 'chat.progressFallbackContext');
+      case 'sensitive_request': return detail
+        ? t(lang, 'chat.progressSensitiveRequestDetail', { detail })
+        : t(lang, 'chat.progressSensitiveRequest');
+      case 'write_file': return p.waitingApproval && detail
+        ? t(lang, 'chat.progressWriteWaiting', { detail })
+        : detail ? t(lang, 'chat.progressWriteFileDetail', { detail })
+          : t(lang, 'chat.progressWriteFile');
+      case 'edit_file': return p.waitingApproval && detail
+        ? t(lang, 'chat.progressEditWaiting', { detail })
+        : detail ? t(lang, 'chat.progressEditFileDetail', { detail })
+          : t(lang, 'chat.progressEditFile');
+    }
+  })();
+  return p.step > 0 ? t(lang, 'chat.progressStep', { step: p.step, action }) : action;
+}
+
+/** Batas baris diff yang dirender di modal persetujuan tulis. */
+const WRITE_DIFF_MAX_LINES = 2000;
+/** Diff/pratinjau isi monospace yang bisa di-scroll; baris + hijau,
+ * - merah, @@ penanda hunk. Semua teks di-escape React. */
+function WriteDiff({ diff, lang }: { diff: string; lang: Lang }) {
+  const lines = diff.split('\n');
+  const shown = lines.slice(0, WRITE_DIFF_MAX_LINES);
+  return (
+    <>
+      <pre className="write-diff" aria-label={t(lang, 'chat.writeDiffLabel')}>
+        {shown.map((line, i) => (
+          <span key={i} className={
+            line.startsWith('+') && !line.startsWith('+++') ? 'diff-add'
+              : line.startsWith('-') && !line.startsWith('---') ? 'diff-del'
+                : line.startsWith('@@') ? 'diff-hunk' : undefined
+          }>{line || ' '}{'\n'}</span>
+        ))}
+      </pre>
+      {lines.length > shown.length && (
+        <p className="hint">{t(lang, 'chat.writeDiffTruncated', { count: shown.length })}</p>
+      )}
+    </>
+  );
 }
 
 /* ---------------- Render pesan aman (React nodes, tanpa innerHTML) ----------------
@@ -354,7 +427,7 @@ function ArtifactPanel({ lang, artifacts, artifact, projectPath, approve, notify
 /* ---------------- Chat ---------------- */
 
 export default function Chat() {
-  const { state, project, per, update, approve, notify, hasKey, refreshHasKey, navigate, chatContext, setChatContext, addActivity } = useApp();
+  const { state, project, per, update, approve, notify, hasKey, refreshHasKey, navigate, chatContext, setChatContext, addActivity, requestOpenFile } = useApp();
   const lang: Lang = state.settings.language === 'en' ? 'en' : 'id';
   const [input, setInput] = useState('');
   const [chips, setChips] = useState<Attachment[]>([]);
@@ -378,6 +451,11 @@ export default function Chat() {
   const [modelLoading, setModelLoading] = useState(false);
   const [artifactId, setArtifactId] = useState<string | null>(null);
   const [artifactListOpen, setArtifactListOpen] = useState(false);
+  const [liveProgress, setLiveProgress] = useState<LiveProgress | null>(null);
+  const [sensitiveQueue, setSensitiveQueue] = useState<SensitiveRequest[]>([]);
+  const [sensitiveDeciding, setSensitiveDeciding] = useState(false);
+  const [writeQueue, setWriteQueue] = useState<WriteRequest[]>([]);
+  const [writeDeciding, setWriteDeciding] = useState(false);
   const stoppedIds = useRef<Set<string>>(new Set());
   const stopRef = useRef<{ id: string; kind: 'chat' | 'harness' | 'image' } | null>(null);
   const threadRef = useRef<HTMLDivElement>(null);
@@ -405,7 +483,8 @@ export default function Chat() {
   const sessionArtifacts = session ? artifacts.filter((a) => a.sessionId === session.id) : [];
   const selectedArtifact = sessionArtifacts.find((a) => a.id === artifactId) ?? null;
 
-  useEffect(() => { threadRef.current?.scrollTo({ top: threadRef.current.scrollHeight }); }, [session?.messages.length, busy]);
+  useEffect(() => { threadRef.current?.scrollTo({ top: threadRef.current.scrollHeight }); },
+    [session?.messages.length, busy, liveProgress?.step, liveProgress?.action, liveProgress?.detail]);
   useEffect(() => {
     if (chatContext) {
       setChips((c) => [...c.filter((x) => x.rel !== chatContext.rel), chatContext]);
@@ -652,10 +731,15 @@ export default function Chat() {
 
   const stop = async () => {
     const cur = stopRef.current;
-    if (!cur) { setBusy(false); return; }
+    if (!cur) { setBusy(false); setLiveProgress(null); return; }
     stoppedIds.current.add(cur.id);
     stopRef.current = null;
     setBusy(false);
+    // Indikator proses berhenti dan permintaan sensitif yang belum
+    // diputuskan gugur bersama permintaan yang dibatalkan.
+    setLiveProgress((p) => (p?.chatId === cur.id ? null : p));
+    setSensitiveQueue((q) => q.filter((r) => r.chatId !== cur.id));
+    setWriteQueue((q) => q.filter((r) => r.chatId !== cur.id));
     try {
       if (cur.kind === 'harness') await bridge.killProcess(cur.id);
       else if (cur.kind === 'chat') await bridge.cancelChat();
@@ -663,6 +747,44 @@ export default function Chat() {
         : cur.kind === 'image' ? t(lang, 'chat.stopImage') : t(lang, 'chat.stopChat'));
     } catch (e) {
       notify(t(lang, 'chat.stopFailed', { message: (e as Error).message }));
+    }
+  };
+
+  /** Keputusan modal file sensitif (kepala antrean). Tutup/Escape/backdrop
+      modal memanggil ini dengan approved=false, jadi tidak ada jalan
+      mengabaikan permintaan diam-diam. Gagal kirim keputusan: permintaan
+      dikeluarkan dari antrean agar modal tidak macet, kegagalan diberitahu. */
+  const decideSensitive = async (approved: boolean) => {
+    const head = sensitiveQueue[0];
+    if (!head || sensitiveDeciding) return;
+    setSensitiveDeciding(true);
+    try {
+      await bridge.approveSensitiveFile(head.chatId, head.relPath, approved);
+    } catch (e) {
+      notify(t(lang, 'chat.sensitiveDecisionFailed', { message: (e as Error).message }));
+    } finally {
+      setSensitiveQueue((q) => (q[0] === head ? q.slice(1) : q.filter((r) => r !== head)));
+      setSensitiveDeciding(false);
+    }
+  };
+
+  /** Keputusan modal persetujuan tulis (kepala antrean). Tutup/Escape/
+      backdrop = Tolak. Gagal kirim keputusan: permintaan dikeluarkan dari
+      antrean agar modal tidak macet, kegagalan diberitahu. */
+  const decideWrite = async (approved: boolean) => {
+    const head = writeQueue[0];
+    if (!head || writeDeciding) return;
+    setWriteDeciding(true);
+    try {
+      await bridge.approveWrite(head.chatId, head.relPath, approved);
+    } catch (e) {
+      notify(t(lang, 'chat.writeDecisionFailed', { message: (e as Error).message }));
+    } finally {
+      setWriteQueue((q) => (q[0] === head ? q.slice(1) : q.filter((r) => r !== head)));
+      // Langkah tidak lagi "menunggu persetujuan" setelah diputuskan.
+      setLiveProgress((p) => (p?.chatId === head.chatId && p.detail === head.relPath
+        ? { ...p, waitingApproval: false } : p));
+      setWriteDeciding(false);
     }
   };
 
@@ -700,8 +822,9 @@ export default function Chat() {
         m.content = t(lang, 'image.failed', { message: (e as Error).message, model });
       });
     } finally {
-      if (stopRef.current?.id === id) stopRef.current = null;
-      setBusy(false);
+      // Hanya run ini yang boleh mematikan busy; run baru setelah Stop
+      // tidak boleh ikut dimatikan oleh penyelesaian run lama.
+      if (stopRef.current?.id === id) { stopRef.current = null; setBusy(false); }
     }
   };
 
@@ -759,6 +882,9 @@ export default function Chat() {
     ].join('\n\n');
     const fullPrompt = [systemCtx, attachmentCtx, promptText].filter(Boolean).join('\n\n');
 
+    // Id run ini: finally hanya boleh membersihkan stopRef/busy miliknya
+    // sendiri, bukan run baru yang dimulai setelah Stop.
+    let activeRunId: string | null = null;
     try {
       if (harness !== 'builtin') {
         const template = state.settings.templates[harness as 'claude' | 'opencode' | 'pi'] ?? harness;
@@ -770,6 +896,7 @@ export default function Chat() {
           }));
         if (!ok) { patchMsg(replyId, (m) => { m.content = t(lang, 'chat.harnessRejected'); }); return; }
         const id = uid();
+        activeRunId = id;
         stopRef.current = { id, kind: 'harness' };
         patchMsg(replyId, (m) => { m.content = ''; });
         const off = bridge.onEvent(`harness:${id}`, (data) => {
@@ -784,10 +911,26 @@ export default function Chat() {
       }
       if (hasKey) {
         const id = uid();
+        activeRunId = id;
         stopRef.current = { id, kind: 'chat' };
         patchMsg(replyId, (m) => { m.content = ''; });
         let errorReported = false;
+        const clearLive = () => {
+          setLiveProgress((p) => (p?.chatId === id ? null : p));
+          setSensitiveQueue((q) => q.filter((r) => r.chatId !== id));
+          setWriteQueue((q) => q.filter((r) => r.chatId !== id));
+        };
+        const saveContextMeta = (filesRead?: string[], filesChanged?: string[],
+          contextMode?: Message['contextMode']) => {
+          if (!filesRead && !filesChanged && !contextMode) return;
+          patchMsg(replyId, (m) => {
+            if (filesRead) m.filesRead = [...new Set(filesRead.map((f) => f.trim()).filter(Boolean))];
+            if (filesChanged) m.filesChanged = [...new Set(filesChanged.map((f) => f.trim()).filter(Boolean))];
+            if (contextMode) m.contextMode = contextMode;
+          });
+        };
         const reportStreamError = (message: string) => {
+          clearLive();
           if (errorReported || stoppedIds.current.has(id)) return;
           errorReported = true;
           // Jawaban parsial dipertahankan; error jadi pesan sistem terpisah.
@@ -802,8 +945,42 @@ export default function Chat() {
           if (stoppedIds.current.has(id)) { off(); return; }
           if (stopRef.current?.id !== id) { off(); return; }
           if (ev.type === 'chunk' && ev.data) patchMsg(replyId, (m) => { m.content += ev.data; });
-          if (ev.type === 'error') reportStreamError(ev.data ?? t(lang, 'chat.failed', { message: 'stream' }));
-          if (ev.type === 'done' && ev.note) patchSession((sess) => { sess.messages.push({ id: uid(), role: 'system', content: ev.note as string, ts: now() }); });
+          if (ev.type === 'progress') {
+            // Langkah nyata dari backend menggantikan skeleton generik.
+            setLiveProgress({
+              replyId, chatId: id, step: ev.step ?? 0,
+              action: ev.action, detail: ev.detail ?? '',
+            });
+            if (ev.filesRead || ev.filesChanged) saveContextMeta(ev.filesRead, ev.filesChanged);
+          }
+          if (ev.type === 'write_request' && ev.detail) {
+            // Antre: modal persetujuan tulis menampilkan satu per satu.
+            const req: WriteRequest = {
+              chatId: id, relPath: ev.detail, action: ev.action,
+              diff: ev.diff ?? '', isNew: !!ev.isNew, projectName: project.name,
+            };
+            setWriteQueue((q) => (q.some((r) => r.chatId === id && r.relPath === req.relPath)
+              ? q : [...q, req]));
+            setLiveProgress({
+              replyId, chatId: id, step: ev.step ?? 0,
+              action: ev.action, detail: ev.detail, waitingApproval: true,
+            });
+          }
+          if (ev.type === 'sensitive_request' && ev.detail) {
+            // Antre: modal menampilkan satu per satu, tanpa duplikat.
+            const relPath = ev.detail;
+            setSensitiveQueue((q) => (q.some((r) => r.chatId === id && r.relPath === relPath)
+              ? q : [...q, { chatId: id, relPath, providerName }]));
+          }
+          if (ev.type === 'error') {
+            saveContextMeta(ev.filesRead, ev.filesChanged, ev.contextMode);
+            reportStreamError(ev.data || t(lang, 'chat.failed', { message: 'stream' }));
+          }
+          if (ev.type === 'done') {
+            saveContextMeta(ev.filesRead, ev.filesChanged, ev.contextMode);
+            clearLive();
+            if (ev.note) patchSession((sess) => { sess.messages.push({ id: uid(), role: 'system', content: ev.note as string, ts: now() }); });
+          }
           if (ev.type === 'done' || ev.type === 'error') { off(); }
         });
         const history = session.messages.slice(-20).map((m) => ({ role: m.role, content: m.content }));
@@ -813,16 +990,21 @@ export default function Chat() {
             // Provider aktif: baseURL+model+effort+providerId yang dipilih.
             baseURL, model, effort, providerId,
             images: images.map((x) => x.dataUri),
+            // Agent bawaan membaca folder proyek yang dibuka (v2.4.0);
+            // harness eksternal di atas tidak berubah.
+            projectPath: project.path, projectName: project.name,
             messages: [{ role: 'system', content: systemCtx }, ...history,
               { role: 'user', content: attachmentCtx ? `${attachmentCtx}\n\n${promptText}` : promptText }],
           });
           if (!stoppedIds.current.has(id) && stopRef.current?.id === id) {
             patchMsg(replyId, (m) => { if (!m.content.trim() || m.content === '…') m.content = final; });
+          } else if (stoppedIds.current.has(id)) {
+            patchMsg(replyId, (m) => { if (!m.content.trim() || m.content === '…') m.content = t(lang, 'chat.stoppedNoAnswer'); });
           }
         } catch (e) {
           if (!stoppedIds.current.has(id)) reportStreamError((e as Error).message);
           else patchMsg(replyId, (m) => { if (!m.content.trim() || m.content === '…') m.content = t(lang, 'chat.stoppedNoAnswer'); });
-        } finally { off(); }
+        } finally { off(); clearLive(); }
       } else {
         await new Promise((r) => setTimeout(r, 350));
         const answer = (brainstorm ? t(lang, 'chat.brainstormPrefix') : '') +
@@ -841,7 +1023,14 @@ export default function Chat() {
         }
       });
     } finally {
-      if (stopRef.current?.kind !== 'harness') { stopRef.current = null; setBusy(false); }
+      if (activeRunId === null) {
+        // Mode lokal / harness ditolak: tidak ada run yang berjalan.
+        stopRef.current = null; setBusy(false);
+      } else if (stopRef.current?.id === activeRunId && stopRef.current.kind !== 'harness') {
+        // Chat selesai/gagal: UI kembali siap. Harness yang masih jalan
+        // dibersihkan handler exit-nya; run baru setelah Stop tidak disentuh.
+        stopRef.current = null; setBusy(false);
+      }
     }
   };
 
@@ -1011,19 +1200,56 @@ export default function Chat() {
           {session.messages.map((m, i) => {
             const thinking = busy && m.role === 'assistant' && i === session.messages.length - 1
               && (!m.content.trim() || m.content.trim() === '…');
+            const progressHere = liveProgress?.replyId === m.id
+              ? {
+                  ...liveProgress,
+                  // Label "menunggu persetujuan" mengikuti antrean tulis
+                  // saat ini, apa pun urutan event progress/write_request.
+                  waitingApproval: liveProgress.waitingApproval
+                    || writeQueue.some((r) => r.chatId === liveProgress.chatId
+                      && r.relPath === liveProgress.detail),
+                }
+              : null;
             return (
             <div key={m.id} className={`msg msg-${m.role}`}>
               <div className="msg-head">{m.role === 'user' ? t(lang, 'chat.you') : m.role === 'assistant' ? t(lang, 'chat.agent') : t(lang, 'chat.system')}
                 <span className="hint"> · {new Date(m.ts).toLocaleTimeString(lang === 'en' ? 'en-GB' : 'id-ID', { hour: '2-digit', minute: '2-digit' })} · {t(lang, 'chat.tokens', { count: estimateTokens(m.content) })}</span></div>
               {m.attachments?.length ? <div className="chip-row">{m.attachments.map((a) => <span key={a.rel} className="chip"><Paperclip size={12} /> {a.rel}</span>)}</div> : null}
-              {thinking ? (
+              {thinking && !progressHere ? (
+                /* Skeleton hanya sebelum progress pertama tiba. */
                 <div className="msg-skeleton" role="status" aria-label={t(lang, 'chat.thinking')}>
                   <span className="skeleton-line w-90" /><span className="skeleton-line w-70" /><span className="skeleton-line w-45" />
                   <span className="typing-dots"><i /><i /><i /></span>
                 </div>
-              ) : (
+              ) : m.content.trim() && m.content.trim() !== '…' ? (
                 <MessageBody content={m.content} projectPath={project.path} notify={notify} lang={lang}
                   onOpenArtifact={m.role === 'assistant' ? openArtifact : undefined} />
+              ) : null}
+              {progressHere && (
+                <div className="chat-progress" role="status" aria-live="polite">
+                  <RefreshCw size={13} className="spin" aria-hidden="true" />
+                  <span>{progressLabel(lang, progressHere)}</span>
+                </div>
+              )}
+              {m.filesRead?.length ? (
+                <div className="files-read">
+                  <span className="files-read-label">{t(lang, 'chat.filesRead')}</span>
+                  {m.filesRead.map((f) => <span key={f} className="chip chip-file-read">{f}</span>)}
+                </div>
+              ) : null}
+              {m.filesChanged?.length ? (
+                <div className="files-read files-changed">
+                  <span className="files-read-label">{t(lang, 'chat.filesChanged')}</span>
+                  {m.filesChanged.map((f) => (
+                    <button key={f} className="chip chip-file-changed"
+                      title={t(lang, 'chat.openChangedFile', { path: f })}
+                      aria-label={t(lang, 'chat.openChangedFile', { path: f })}
+                      onClick={() => requestOpenFile(f)}>{f}</button>
+                  ))}
+                </div>
+              ) : null}
+              {m.contextMode === 'fallback' && (
+                <p className="context-mode-note">{t(lang, 'chat.contextFallback')}</p>
               )}
               {m.images?.length ? (
                 <div className="msg-images">
@@ -1248,6 +1474,48 @@ export default function Chat() {
           onSelect={setArtifactId}
           onClose={() => { setArtifactListOpen(false); setArtifactId(null); }}
           onChange={changeArtifact} />
+      )}
+
+      {writeQueue[0] && (
+        /* Tutup/Escape/backdrop = Tolak (onClose), bukan diabaikan. */
+        <Modal title={t(lang, 'chat.writeTitle')} onClose={() => void decideWrite(false)} wide>
+          <p>{t(lang, 'chat.writeBody', { project: writeQueue[0].projectName })}</p>
+          <p className="write-path">
+            <code>{writeQueue[0].relPath}</code>{' '}
+            <Badge tone={writeQueue[0].isNew ? 'ok' : 'warn'}>
+              {t(lang, writeQueue[0].isNew ? 'chat.writeNewBadge' : 'chat.writeEditBadge')}
+            </Badge>
+          </p>
+          <p className="hint">{t(lang, 'chat.writeDiffLabel')}</p>
+          <WriteDiff diff={writeQueue[0].diff} lang={lang} />
+          <p className="hint">{t(lang, 'chat.writeWaitNote')}</p>
+          {writeQueue.length > 1 && (
+            <p className="hint">{t(lang, 'chat.writeQueue', { count: writeQueue.length - 1 })}</p>
+          )}
+          <div className="row-end">
+            <button className="btn" disabled={writeDeciding}
+              onClick={() => void decideWrite(false)}>{t(lang, 'chat.writeReject')}</button>
+            <button className="btn btn-accent" disabled={writeDeciding}
+              onClick={() => void decideWrite(true)}>{t(lang, 'chat.writeApprove')}</button>
+          </div>
+        </Modal>
+      )}
+
+      {sensitiveQueue[0] && (
+        /* Tutup/Escape/backdrop = Tolak (onClose), bukan diabaikan. */
+        <Modal title={t(lang, 'chat.sensitiveTitle')} onClose={() => void decideSensitive(false)}>
+          <p>{t(lang, 'chat.sensitiveBody', { provider: sensitiveQueue[0].providerName })}</p>
+          <p className="sensitive-path"><code>{sensitiveQueue[0].relPath}</code></p>
+          {sensitiveQueue.length > 1 && (
+            <p className="hint">{t(lang, 'chat.sensitiveQueue', { count: sensitiveQueue.length - 1 })}</p>
+          )}
+          <div className="row-end">
+            <button className="btn" disabled={sensitiveDeciding}
+              onClick={() => void decideSensitive(false)}>{t(lang, 'chat.sensitiveReject')}</button>
+            <button className="btn btn-accent" disabled={sensitiveDeciding}
+              onClick={() => void decideSensitive(true)}>{t(lang, 'chat.sensitiveAllowOnce')}</button>
+          </div>
+        </Modal>
       )}
 
       {compactPreview && (

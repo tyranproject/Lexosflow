@@ -5,6 +5,10 @@ export function AnalyzeCode(arg1:string):Promise<string>;
 
 export function AppInfo():Promise<string>;
 
+export function ApproveSensitiveFile(arg1:string,arg2:string,arg3:boolean):Promise<void>;
+
+export function ApproveWrite(arg1:string,arg2:string,arg3:boolean):Promise<void>;
+
 export function CancelChat():Promise<void>;
 
 export function ChatComplete(arg1:string):Promise<string>;

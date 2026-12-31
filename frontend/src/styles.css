@@ -216,6 +216,24 @@ a { color: var(--accent-strong); }
 @keyframes typing-bounce { 0%, 60%, 100% { transform: translateY(0); opacity: .45; } 30% { transform: translateY(-4px); opacity: 1; } }
 @media (prefers-reduced-motion: reduce) { .skeleton-line, .typing-dots i { animation: none; } }
 @media (max-width: 720px) { .msg { max-width: 88%; } }
+/* Progres nyata agent bawaan (v2.4.0) + jejak file yang dibaca. */
+.chat-progress { display: flex; align-items: center; gap: 7px; padding: 6px 0 2px; font-size: 13px; color: var(--muted); overflow-wrap: anywhere; }
+.chat-progress .spin { flex: none; }
+.files-read { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 8px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.files-read-label { font-size: 12.5px; color: var(--muted); font-weight: 600; }
+.chip-file-read { font-family: var(--mono); font-size: 12px; background: var(--bg-3); border-color: var(--border); }
+.context-mode-note { margin: 6px 0 0; font-size: 12.5px; color: var(--warn-text); }
+.sensitive-path { background: var(--warn-bg); border: 1px solid var(--warn-border); border-radius: 8px; padding: 8px 10px; overflow-wrap: anywhere; }
+.sensitive-path code { font-family: var(--mono); font-size: 13px; }
+.files-changed { border-top: none; margin-top: 4px; padding-top: 0; }
+button.chip-file-changed { font-family: var(--mono); font-size: 12px; cursor: pointer; color: var(--text); }
+button.chip-file-changed:hover { border-color: var(--accent); }
+.write-path { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; overflow-wrap: anywhere; }
+.write-path code { font-family: var(--mono); font-size: 13.5px; font-weight: 600; }
+.write-diff { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; max-height: 46vh; overflow: auto; font-family: var(--mono); font-size: 12.5px; line-height: 1.5; white-space: pre; }
+.write-diff .diff-add { color: var(--ok); }
+.write-diff .diff-del { color: var(--danger-text); }
+.write-diff .diff-hunk { color: var(--muted); font-weight: 600; }
 .msg-body p { margin: 6px 0; line-height: 1.55; }
 .msg-body ul, .msg-body ol { margin: 6px 0; padding-left: 20px; }
 .msg-body h1, .msg-body h2, .msg-body h3, .msg-body h4 { margin: 10px 0 4px; line-height: 1.3; }

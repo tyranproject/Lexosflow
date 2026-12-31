@@ -10,6 +10,14 @@ export function AppInfo() {
   return window['go']['main']['App']['AppInfo']();
 }
 
+export function ApproveSensitiveFile(arg1, arg2, arg3) {
+  return window['go']['main']['App']['ApproveSensitiveFile'](arg1, arg2, arg3);
+}
+
+export function ApproveWrite(arg1, arg2, arg3) {
+  return window['go']['main']['App']['ApproveWrite'](arg1, arg2, arg3);
+}
+
 export function CancelChat() {
   return window['go']['main']['App']['CancelChat']();
 }

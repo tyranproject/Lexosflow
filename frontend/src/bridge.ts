@@ -7,7 +7,23 @@ export interface DirEntry { name: string; rel: string; isDir: boolean; size: num
 export interface SearchHit { rel: string; line?: number; preview?: string }
 export interface GitResult { stdout: string; stderr: string; exit: number }
 export interface ProcEvent { type: 'stdout' | 'stderr' | 'exit'; data?: string; exit?: number }
-export interface ChatEvent { type: 'chunk' | 'done' | 'error'; data?: string; note?: string }
+/** Mode konteks proyek pada event done/error chat (kontrak v2.4.0). */
+export type ChatContextMode = 'tools' | 'fallback' | 'none';
+/** Aksi langkah nyata agent bawaan pada event progress (kontrak v2.4.0). */
+export type ChatProgressAction =
+  | 'waiting_provider' | 'list_files' | 'read_file'
+  | 'search_text' | 'fallback_context' | 'sensitive_request'
+  | 'write_file' | 'edit_file';
+/** Event stream chat:<id> sesuai kontrak backend v2.4.0. write_request:
+ * backend menunggu keputusan approveWrite maks 120 detik sebelum menulis;
+ * file sensitif tidak pernah bisa ditulis agent (ditolak backend). */
+export type ChatEvent =
+  | { type: 'chunk'; data: string }
+  | { type: 'progress'; step: number; action: ChatProgressAction; detail?: string; filesRead?: string[]; filesChanged?: string[] }
+  | { type: 'sensitive_request'; step: number; detail: string }
+  | { type: 'write_request'; step: number; detail: string; action: 'write_file' | 'edit_file'; diff: string; isNew: boolean }
+  | { type: 'done'; note?: string; filesRead?: string[]; filesChanged?: string[]; contextMode?: ChatContextMode }
+  | { type: 'error'; data: string; filesRead?: string[]; filesChanged?: string[]; contextMode?: ChatContextMode };
 export interface AnalyzeFinding { line: number; severity: string; rule: string; message: string; fix?: string }
 export interface McpAudit { time: string; tool: string; detail: string; ok: boolean }
 /** Hasil ExtractFile (v2.3.0): kind "text"|"pdf"|"docx"|"xlsx"|"pptx"|"unknown". */
@@ -161,7 +177,7 @@ export const bridge = {
 
   async appInfo(): Promise<AppInfo> {
     if (isWails()) return parse(await app().AppInfo(), {} as AppInfo);
-    return { version: '2.3.0-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
+    return { version: '2.4.0-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
       shells: [{ id: 'bash', label: 'bash (simulasi)', available: true }, { id: 'powershell', label: 'PowerShell (simulasi)', available: true }, { id: 'cmd', label: 'CMD (simulasi)', available: false }] };
   },
   async getState(): Promise<string> {
@@ -273,14 +289,20 @@ export const bridge = {
   /**
    * Kontrak backend ChatComplete (reqJSON): { id, baseURL, model,
    * providerId, messages, effort: "low"|"medium"|"high",
-   * images: [dataURI, ...] }. providerId memilih API key secret
-   * "provider:<id>" di backend (fallback legacy "provider");
-   * effort/images/providerId opsional agar pemanggil lama (Board) tetap valid.
+   * images: [dataURI, ...], projectPath?, projectName?,
+   * approvedSensitiveFiles?: [relPath, ...] }. providerId memilih API key
+   * secret "provider:<id>" di backend (fallback legacy "provider");
+   * projectPath/projectName memberi agent bawaan konteks folder proyek
+   * yang dibuka (tools list/read/search di backend, atau konteks
+   * ringkasan fallback). Field opsional agar pemanggil lama (Board)
+   * tetap valid. Return: teks jawaban akhir.
    */
   async chatComplete(req: {
     id: string; baseURL: string; model: string; providerId?: string;
     messages: { role: string; content: string }[];
     effort?: string; images?: string[];
+    projectPath?: string; projectName?: string;
+    approvedSensitiveFiles?: string[];
   }): Promise<string> {
     if (isWails()) return String((await app().ChatComplete(JSON.stringify(req))) ?? '');
     const last = req.messages[req.messages.length - 1]?.content ?? '';
@@ -291,18 +313,86 @@ export const bridge = {
     const answer = `[Simulasi pratinjau — model ${req.model}${extra ? `, ${extra}` : ''}] Menjawab: "${last.slice(0, 100)}". Di aplikasi Wails, jawaban ini datang dari provider yang Anda atur di Settings dengan API key dari secret store.`;
     const words = answer.split(' ');
     demoActiveChatId = req.id;
+    const throwIfCancelled = () => {
+      if (!demoCancelledChats.has(req.id)) return;
+      demoCancelledChats.delete(req.id);
+      if (demoActiveChatId === req.id) demoActiveChatId = null;
+      throw new Error('[simulasi] permintaan chat dibatalkan pengguna');
+    };
+    // [simulasi] Bila ada konteks proyek, contohkan event progress nyata
+    // kontrak v2.4.0 (list_files lalu read_file) — semua detail berlabel
+    // [simulasi] dan filesRead hanya contoh dari berkas demo pratinjau,
+    // tidak ada isi berkas yang dikirim ke provider mana pun.
+    let simFilesRead: string[] = [];
+    let simFilesChanged: string[] = [];
+    if (req.projectPath) {
+      const demoFiles = Object.keys(fsOf(req.projectPath)).sort();
+      simFilesRead = [...demoFiles.filter((f) => f === 'README.md'),
+        ...demoFiles.filter((f) => f !== 'README.md')].slice(0, 2);
+      // [simulasi] Contoh filesChanged: berkas demo pertama; tidak ada
+      // berkas yang benar-benar ditulis di pratinjau (lihat note done).
+      simFilesChanged = simFilesRead.slice(0, 1);
+      const simSteps: ChatEvent[] = [
+        { type: 'progress', step: 1, action: 'list_files',
+          detail: `[simulasi] ${req.projectName || req.projectPath}`, filesRead: [], filesChanged: [] },
+        ...simFilesRead.map((rel, i): ChatEvent => ({
+          type: 'progress', step: 2 + i, action: 'read_file',
+          detail: `[simulasi] ${rel}`, filesRead: simFilesRead.slice(0, i + 1), filesChanged: [],
+        })),
+        ...simFilesChanged.map((rel): ChatEvent => ({
+          type: 'progress', step: 2 + simFilesRead.length, action: 'edit_file',
+          detail: `[simulasi] ${rel}`, filesRead: simFilesRead, filesChanged: simFilesChanged,
+        })),
+        { type: 'progress', step: 2 + simFilesRead.length + simFilesChanged.length,
+          action: 'waiting_provider', detail: '[simulasi]',
+          filesRead: simFilesRead, filesChanged: simFilesChanged },
+      ];
+      for (const ev of simSteps) {
+        await delay(350);
+        throwIfCancelled();
+        emitLocal(`chat:${req.id}`, ev);
+      }
+    }
     for (let i = 0; i < words.length; i += 6) {
       await delay(60);
-      if (demoCancelledChats.has(req.id)) {
-        demoCancelledChats.delete(req.id);
-        if (demoActiveChatId === req.id) demoActiveChatId = null;
-        throw new Error('[simulasi] permintaan chat dibatalkan pengguna');
-      }
+      throwIfCancelled();
       emitLocal(`chat:${req.id}`, { type: 'chunk', data: words.slice(i, i + 6).join(' ') + ' ' } satisfies ChatEvent);
     }
-    emitLocal(`chat:${req.id}`, { type: 'done' } satisfies ChatEvent);
+    emitLocal(`chat:${req.id}`, {
+      type: 'done',
+      ...(req.projectPath
+        ? { note: '[simulasi] Contoh filesRead/filesChanged pratinjau; tidak ada berkas yang benar-benar dibaca/ditulis ke provider.' }
+        : {}),
+      filesRead: simFilesRead,
+      filesChanged: simFilesChanged,
+      contextMode: req.projectPath ? 'tools' : 'none',
+    } satisfies ChatEvent);
     if (demoActiveChatId === req.id) demoActiveChatId = null;
     return answer;
+  },
+  /**
+   * Keputusan pengguna atas permintaan agent membaca file sensitif
+   * (event sensitive_request): binding backend
+   * ApproveSensitiveFile(chatID, relPath, approved).
+   * Mode pratinjau: [simulasi] no-op — tidak ada backend yang menunggu
+   * dan tidak ada file yang dibaca/dikirim.
+   */
+  async approveSensitiveFile(chatId: string, relPath: string, approved: boolean): Promise<void> {
+    if (isWails()) { await app().ApproveSensitiveFile(chatId, relPath, approved); return; }
+    // [simulasi] no-op pratinjau (lihat komentar di atas).
+    void chatId; void relPath; void approved;
+  },
+  /**
+   * Keputusan pengguna atas permintaan agent menulis/mengedit file
+   * (event write_request): binding backend
+   * ApproveWrite(chatID, relPath, approved). Backend hanya menulis
+   * (termasuk membuat folder baru pada path) bila approved=true.
+   * Mode pratinjau: [simulasi] no-op — tidak ada berkas yang ditulis.
+   */
+  async approveWrite(chatId: string, relPath: string, approved: boolean): Promise<void> {
+    if (isWails()) { await app().ApproveWrite(chatId, relPath, approved); return; }
+    // [simulasi] no-op pratinjau (lihat komentar di atas).
+    void chatId; void relPath; void approved;
   },
   async testConnection(baseURL: string, model: string, providerId: string): Promise<{ ok: boolean; message: string; models?: string[] }> {
     if (isWails()) return parse(await app().TestConnection(baseURL, model, providerId), { ok: false, message: 'Tidak ada respons' });
@@ -408,7 +498,7 @@ export const bridge = {
     if (isWails()) return parse(await app().CheckUpdate(url), { ok: false, message: 'Tidak ada respons', updateAvailable: false });
     if (!url) return { ok: false, message: '[simulasi] URL update kosong — pemeriksaan nonaktif di pratinjau.', updateAvailable: false };
     await delay(300);
-    return { ok: true, latest: '2.3.0', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
+    return { ok: true, latest: '2.4.0', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
   },
   async listModels(baseURL: string, providerId: string): Promise<{ ok: boolean; models: string[]; message: string }> {
     if (isWails()) return parse(await app().ListModels(baseURL, providerId), { ok: false, models: [] as string[], message: 'Tidak ada respons' });

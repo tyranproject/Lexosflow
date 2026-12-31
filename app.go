@@ -31,7 +31,7 @@ import (
 )
 
 // Version adalah versi aplikasi Lexosflow.
-const Version = "2.3.0"
+const Version = "2.4.0"
 
 // App adalah binding Wails (window.go.main.App). Semua method bertukar JSON
 // string sesuai CONTRACT.md; kegagalan dikembalikan sebagai error.
@@ -49,13 +49,26 @@ type App struct {
 	// Registry pembatalan ChatComplete yang sedang berjalan (CancelChat).
 	chatMu      sync.Mutex
 	chatCancels map[string]context.CancelFunc
+
+	// Penantian keputusan izin agent (v2.4.0), per chatID -> path relatif:
+	// sensitiveWaiters untuk baca file sensitif (ApproveSensitiveFile),
+	// writeWaiters untuk tulis/edit file (ApproveWrite). CancelChat
+	// menyelesaikan semuanya sebagai penolakan.
+	sensitiveMu      sync.Mutex
+	sensitiveWaiters map[string]map[string]chan bool
+	writeWaiters     map[string]map[string]chan bool
 }
 
 // NewApp menyiapkan folder data, store, secret, proses, dan MCP.
 // Kegagalan inisialisasi disimpan dan dilaporkan method yang membutuhkannya,
 // supaya jendela tetap terbuka dan pengguna melihat pesan yang jelas.
 func NewApp() *App {
-	a := &App{chat: chat.NewClient(), chatCancels: map[string]context.CancelFunc{}}
+	a := &App{
+		chat:             chat.NewClient(),
+		chatCancels:      map[string]context.CancelFunc{},
+		sensitiveWaiters: map[string]map[string]chan bool{},
+		writeWaiters:     map[string]map[string]chan bool{},
+	}
 	a.procs = proc.NewManager(a.emit)
 	a.mcp = mcp.NewServer()
 	a.mcp.OnApproval = func(payload string) { a.emit("mcp:approval", payload) }
@@ -607,14 +620,30 @@ func (a *App) ExtractFile(name, base64Content string) (string, error) {
 	return jsonString(extract.Extract(name, base64Content))
 }
 
-// ChatComplete memanggil provider OpenAI-compatible dengan streaming SSE.
-// API key diambil dari secret store di Go (v2.3.0: "provider:<providerId>"
-// dengan fallback legacy "provider"), tidak pernah dari frontend. Event
-// "chat:<id>" payload {type:"chunk"|"done"|"error", data?}; hasil return
-// adalah teks jawaban polos (bukan JSON). v2.2.0: reqJSON boleh memuat
-// "effort":"low|medium|high" dan "images":[dataURI,...]; bila effort
-// ditolak provider lalu diulangi tanpa effort, event done memuat field
-// tambahan "note" berisi catatan retry (frontend lama mengabaikannya).
+// ChatComplete memanggil provider OpenAI-compatible. API key diambil dari
+// secret store di Go (v2.3.0: "provider:<providerId>" dengan fallback
+// legacy "provider"), tidak pernah dari frontend. Hasil return adalah teks
+// jawaban polos (bukan JSON).
+//
+// v2.4.0: reqJSON boleh memuat projectPath/projectName/
+// approvedSensitiveFiles. Bila projectPath terisi, agent bisa membaca dan
+// mengubah folder proyek aktif lewat tools (file sensitif butuh izin baca,
+// tulis/edit selalu butuh izin dengan diff; lihat ApproveSensitiveFile dan
+// ApproveWrite). Event "chat:<id>" payload JSON:
+//   - {type:"chunk", data}
+//   - {type:"progress", step, action, detail, filesRead, filesChanged}
+//     action: waiting_provider|list_files|read_file|search_text|
+//     write_file|edit_file|fallback_context|sensitive_request
+//   - {type:"sensitive_request", step, detail:relPath} (tunggu maks 60 dtk)
+//   - {type:"write_request", step, detail:relPath, action, diff, isNew}
+//     (tunggu maks 120 dtk)
+//   - {type:"done", note?, filesRead, filesChanged,
+//     contextMode:"tools"|"fallback"|"none"}
+//   - {type:"error", data, filesRead, filesChanged, contextMode}
+//
+// Tanpa projectPath perilakunya chat streaming biasa (contextMode "none").
+// Batas waktu total 3 menit, per permintaan provider 90 detik; Stop
+// (CancelChat) menghentikan permintaan, loop tool, dan penantian izin.
 func (a *App) ChatComplete(reqJSON string) (string, error) {
 	if err := a.ready(); err != nil {
 		return "", err
@@ -626,18 +655,31 @@ func (a *App) ChatComplete(reqJSON string) (string, error) {
 	if err := requireNonEmpty("id chat", req.ID); err != nil {
 		return "", err
 	}
-	emitChat := func(typ, data string) {
-		payload, _ := json.Marshal(map[string]any{"type": typ, "data": data})
-		a.emit("chat:"+req.ID, string(payload))
+	emitPayload := func(payload map[string]any) {
+		data, _ := json.Marshal(payload)
+		a.emit("chat:"+req.ID, string(data))
+	}
+	emitError := func(data string, filesRead, filesChanged []string, contextMode string) {
+		if filesRead == nil {
+			filesRead = []string{}
+		}
+		if filesChanged == nil {
+			filesChanged = []string{}
+		}
+		emitPayload(map[string]any{
+			"type": "error", "data": data,
+			"filesRead": filesRead, "filesChanged": filesChanged,
+			"contextMode": contextMode,
+		})
 	}
 	apiKey, err := a.providerKey(req.ProviderID)
 	if err != nil {
-		emitChat("error", err.Error())
+		emitError(err.Error(), nil, nil, chat.ContextModeNone)
 		return "", err
 	}
 	if strings.TrimSpace(apiKey) == "" && !chat.IsLocalBaseURL(req.BaseURL) {
 		err := errors.New("API key belum diatur; isi di Settings → Providers")
-		emitChat("error", err.Error())
+		emitError(err.Error(), nil, nil, chat.ContextModeNone)
 		return "", err
 	}
 	// Daftarkan pembatalan agar CancelChat (tombol Stop) menghentikan
@@ -655,24 +697,161 @@ func (a *App) ChatComplete(reqJSON string) (string, error) {
 		a.chatMu.Unlock()
 		cancel()
 	}()
-	answer, note, err := a.chat.CompleteDetailed(ctx, req, apiKey, func(chunk string) {
-		emitChat("chunk", chunk)
+	res, err := a.chat.CompleteWithProject(ctx, req, apiKey, chat.Options{
+		OnEvent: func(ev chat.Event) {
+			switch ev.Type {
+			case "chunk":
+				emitPayload(map[string]any{"type": "chunk", "data": ev.Data})
+			case "progress":
+				filesRead := ev.FilesRead
+				if filesRead == nil {
+					filesRead = []string{}
+				}
+				filesChanged := ev.FilesChanged
+				if filesChanged == nil {
+					filesChanged = []string{}
+				}
+				emitPayload(map[string]any{
+					"type": "progress", "step": ev.Step, "action": ev.Action,
+					"detail": ev.Detail, "filesRead": filesRead,
+					"filesChanged": filesChanged,
+				})
+			}
+		},
+		// Izin baca file sensitif: daftarkan penantian DULU, baru emit
+		// sensitive_request, agar ApproveSensitiveFile dari UI tidak
+		// pernah datang sebelum backend siap menerimanya.
+		ApproveSensitive: func(actx context.Context, step int, relPath string) bool {
+			ch := a.registerWaiter(&a.sensitiveWaiters, req.ID, relPath)
+			defer a.unregisterWaiter(&a.sensitiveWaiters, req.ID, relPath, ch)
+			emitPayload(map[string]any{
+				"type": "sensitive_request", "step": step, "detail": relPath,
+			})
+			select {
+			case approved := <-ch:
+				return approved
+			case <-actx.Done():
+				return false
+			}
+		},
+		// Izin tulis/edit file: sama, dengan diff pratinjau untuk UI.
+		ApproveWrite: func(actx context.Context, step int, relPath, action, diff string, isNew bool) bool {
+			ch := a.registerWaiter(&a.writeWaiters, req.ID, relPath)
+			defer a.unregisterWaiter(&a.writeWaiters, req.ID, relPath, ch)
+			emitPayload(map[string]any{
+				"type": "write_request", "step": step, "detail": relPath,
+				"action": action, "diff": diff, "isNew": isNew,
+			})
+			select {
+			case approved := <-ch:
+				return approved
+			case <-actx.Done():
+				return false
+			}
+		},
 	})
 	if err != nil {
-		emitChat("error", err.Error())
+		emitError(err.Error(), res.FilesRead, res.FilesChanged, res.ContextMode)
 		return "", err
 	}
-	if note != "" {
-		payload, _ := json.Marshal(map[string]any{"type": "done", "data": "", "note": note})
-		a.emit("chat:"+req.ID, string(payload))
-	} else {
-		emitChat("done", "")
+	done := map[string]any{
+		"type": "done", "filesRead": res.FilesRead,
+		"filesChanged": res.FilesChanged, "contextMode": res.ContextMode,
 	}
-	return answer, nil
+	if res.Note != "" {
+		done["note"] = res.Note
+	}
+	emitPayload(done)
+	return res.Text, nil
 }
 
-// CancelChat membatalkan ChatComplete yang sedang berjalan (semua id).
-// Aman dipanggil kapan pun, termasuk saat tidak ada chat berjalan.
+// registerWaiter mendaftarkan penantian keputusan izin untuk chatID+relPath
+// dan mengembalikan channel keputusannya. Penantian lama untuk path yang
+// sama (seharusnya tidak terjadi; loop tool berurutan) diselesaikan
+// sebagai penolakan.
+func (a *App) registerWaiter(waiters *map[string]map[string]chan bool, chatID, relPath string) chan bool {
+	a.sensitiveMu.Lock()
+	defer a.sensitiveMu.Unlock()
+	if *waiters == nil {
+		*waiters = map[string]map[string]chan bool{}
+	}
+	byPath := (*waiters)[chatID]
+	if byPath == nil {
+		byPath = map[string]chan bool{}
+		(*waiters)[chatID] = byPath
+	}
+	if prev, exists := byPath[relPath]; exists {
+		select {
+		case prev <- false:
+		default:
+		}
+	}
+	ch := make(chan bool, 1)
+	byPath[relPath] = ch
+	return ch
+}
+
+// unregisterWaiter menghapus penantian yang sudah selesai, hanya bila
+// channel-nya masih yang terdaftar (bukan penggantinya).
+func (a *App) unregisterWaiter(waiters *map[string]map[string]chan bool, chatID, relPath string, ch chan bool) {
+	a.sensitiveMu.Lock()
+	defer a.sensitiveMu.Unlock()
+	if byPath := (*waiters)[chatID]; byPath != nil && byPath[relPath] == ch {
+		delete(byPath, relPath)
+		if len(byPath) == 0 {
+			delete(*waiters, chatID)
+		}
+	}
+}
+
+// resolveWaiter menyampaikan keputusan pengguna ke penantian izin.
+// Mengembalikan false bila tidak ada penantian yang cocok (aman dipanggil
+// kapan pun, termasuk keputusan ganda atau terlambat).
+func (a *App) resolveWaiter(waiters *map[string]map[string]chan bool, chatID, relPath string, approved bool) bool {
+	a.sensitiveMu.Lock()
+	var ch chan bool
+	if byPath := (*waiters)[chatID]; byPath != nil {
+		ch = byPath[relPath]
+		if ch != nil {
+			delete(byPath, relPath)
+			if len(byPath) == 0 {
+				delete(*waiters, chatID)
+			}
+		}
+	}
+	a.sensitiveMu.Unlock()
+	if ch == nil {
+		return false
+	}
+	select {
+	case ch <- approved:
+	default:
+	}
+	return true
+}
+
+// ApproveSensitiveFile menyelesaikan penantian sensitive_request untuk
+// chatID+relPath (v2.4.0): approved=true mengizinkan agent membaca file
+// sensitif itu, false menolaknya. Aman dipanggil kapan pun; tanpa
+// penantian yang cocok tidak terjadi apa-apa.
+func (a *App) ApproveSensitiveFile(chatID, relPath string, approved bool) error {
+	a.resolveWaiter(&a.sensitiveWaiters, chatID, strings.TrimSpace(relPath), approved)
+	return nil
+}
+
+// ApproveWrite menyelesaikan penantian write_request untuk chatID+relPath
+// (v2.4.0): approved=true menerapkan write_file/edit_file yang
+// dipratinjau, false membatalkannya (file tidak berubah). Aman dipanggil
+// kapan pun; tanpa penantian yang cocok tidak terjadi apa-apa.
+func (a *App) ApproveWrite(chatID, relPath string, approved bool) error {
+	a.resolveWaiter(&a.writeWaiters, chatID, strings.TrimSpace(relPath), approved)
+	return nil
+}
+
+// CancelChat membatalkan ChatComplete yang sedang berjalan (semua id),
+// termasuk penantian izin baca sensitif dan izin tulis (diselesaikan
+// sebagai penolakan). Aman dipanggil kapan pun, termasuk saat tidak ada
+// chat berjalan.
 func (a *App) CancelChat() error {
 	a.chatMu.Lock()
 	cancels := make([]context.CancelFunc, 0, len(a.chatCancels))
@@ -681,6 +860,23 @@ func (a *App) CancelChat() error {
 		delete(a.chatCancels, id)
 	}
 	a.chatMu.Unlock()
+	a.sensitiveMu.Lock()
+	var waiters []chan bool
+	for _, registry := range []map[string]map[string]chan bool{a.sensitiveWaiters, a.writeWaiters} {
+		for chatID, byPath := range registry {
+			for _, ch := range byPath {
+				waiters = append(waiters, ch)
+			}
+			delete(registry, chatID)
+		}
+	}
+	a.sensitiveMu.Unlock()
+	for _, ch := range waiters {
+		select {
+		case ch <- false:
+		default:
+		}
+	}
 	for _, cancel := range cancels {
 		cancel()
 	}

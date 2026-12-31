@@ -4,11 +4,22 @@ export type ExtId = 'prd' | 'vibe' | 'uicraft' | 'design' | 'rewrite' | 'notion'
 export type View = 'chat' | 'board' | 'list' | 'files' | 'terminal' | 'memory' | 'extensions' | 'settings' | ExtId;
 
 export interface Attachment { rel: string; content: string }
+/** Mode konteks proyek agent bawaan (v2.4.0): tools backend, ringkasan
+ * fallback untuk provider/model tanpa tools, atau tanpa konteks proyek. */
+export type ChatContextMode = 'tools' | 'fallback' | 'none';
 export interface Message {
   id: string; role: 'user' | 'assistant' | 'system'; content: string; ts: number;
   attachments?: Attachment[]; memoriesUsed?: string[];
   /** Gambar terlampir / hasil pembuatan gambar: data URI data:image/... saja. */
   images?: string[];
+  /** Berkas proyek yang benar-benar dibaca agent untuk jawaban ini (v2.4.0);
+   * opsional agar pesan lama tetap valid. */
+  filesRead?: string[];
+  /** Berkas proyek yang ditulis/diedit agent untuk jawaban ini (v2.4.0),
+   * setelah persetujuan pengguna; opsional agar pesan lama tetap valid. */
+  filesChanged?: string[];
+  /** Mode konteks saat jawaban dibuat (v2.4.0); opsional untuk data lama. */
+  contextMode?: ChatContextMode;
 }
 /** Level usaha (effort) chat: dikirim ke backend sebagai field "effort". */
 export type Effort = 'low' | 'medium' | 'high';
@@ -258,11 +269,18 @@ function normalizeMessage(raw: unknown): Message | null {
     ? raw.images.filter((x): x is string => typeof x === 'string'
         && /^data:image\/(png|jpeg|jpg|gif|webp|svg\+xml)[;,]/i.test(x) && x.length <= 8_000_000).slice(0, 4)
     : [];
+  const filesRead = [...new Set(asStrArr(raw.filesRead).map((f) => f.trim()).filter(Boolean))].slice(0, 200);
+  const filesChanged = [...new Set(asStrArr(raw.filesChanged).map((f) => f.trim()).filter(Boolean))].slice(0, 200);
+  const contextMode = raw.contextMode === 'tools' || raw.contextMode === 'fallback' || raw.contextMode === 'none'
+    ? raw.contextMode : undefined;
   return {
     id: asStr(raw.id) || uid(), role, content: raw.content, ts: asNum(raw.ts),
     ...(attachments?.length ? { attachments } : {}),
     ...(images.length ? { images } : {}),
     ...(Array.isArray(raw.memoriesUsed) ? { memoriesUsed: asStrArr(raw.memoriesUsed) } : {}),
+    ...(filesRead.length ? { filesRead } : {}),
+    ...(filesChanged.length ? { filesChanged } : {}),
+    ...(contextMode ? { contextMode } : {}),
   };
 }
 

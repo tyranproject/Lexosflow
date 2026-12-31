@@ -19,7 +19,7 @@ kamu percaya sumber file-nya.
 
 ## Versi installer (Windows)
 
-Selain portable, ada `Lexosflow-Setup-2.3.0.exe` — installer per-user
+Selain portable, ada `Lexosflow-Setup-2.4.0.exe` — installer per-user
 **tanpa hak administrator** yang memasang Lexosflow ke
 `%LOCALAPPDATA%\Programs\Lexosflow`, membuat shortcut Desktop dan Start
 Menu (ikon shortcut eksplisit memakai ikon final yang tertanam di
@@ -51,7 +51,7 @@ Soal data — ini yang terpenting:
 - Installer memeriksa keberadaan Microsoft Edge WebView2 Runtime; bila
   belum ada, ia memberi tahu dan menawarkan membuka halaman unduh resmi
   Microsoft — ia tidak mengunduh apa pun secara diam-diam.
-- Instalasi senyap juga bisa: `Lexosflow-Setup-2.3.0.exe /S`.
+- Instalasi senyap juga bisa: `Lexosflow-Setup-2.4.0.exe /S`.
 
 Membangun ulang installer dari kode sumber: pasang
 [NSIS](https://nsis.sourceforge.io/Download) (pastikan `makensis` ada di
@@ -61,7 +61,7 @@ PATH), pastikan `build\bin\Lexosflow.exe` sudah ada (lihat
 
 ```powershell
 makensis installer\Lexosflow.nsi
-# hasil: build\bin\Lexosflow-Setup-2.3.0.exe
+# hasil: build\bin\Lexosflow-Setup-2.4.0.exe
 ```
 
 ## Membangun dari kode sumber (Windows)
@@ -111,7 +111,21 @@ dikenal.
 - **Projects** — tambah folder (Browse/ketik path/buat folder), switch, edit
   nama, hapus dari daftar (folder di disk tidak dihapus), proyek contoh
   nyata berlabel [Contoh]. State tiap proyek terpisah.
-- **Chat** — sesi per proyek, mention `@file` dengan konteks isi file,
+- **Chat** — sesi per proyek; agent bawaan (Built-in API) bisa membaca
+  folder proyek yang sedang dibuka lewat tools (`list_files`, `read_file`,
+  `search_text`) dan mengedit/membuat file (`edit_file`, `write_file`)
+  bila provider/model mendukung function calling. Setiap penulisan wajib
+  persetujuanmu dulu dengan pratinjau diff; file sensitif (`.env*`,
+  `*.pem`, `*.key`, `id_rsa*`, dll.) tidak dibaca tanpa izin eksplisit
+  per file dan tidak pernah ditulis agent. Semua akses terkurung di folder
+  proyek aktif. Indikator proses menampilkan langkah nyata (membaca/
+  mencari/menulis file apa), daftar file yang dibaca/diubah tampil di
+  jawaban, dan ada batas waktu (total 3 menit) plus tombol Stop yang
+  benar-benar membatalkan — agent tidak menjanjikan pekerjaan latar.
+  Bila provider tidak mendukung tools, agent menerima ringkasan struktur
+  proyek + isi file `@file` yang kamu sebut (mode konteks ringkasan,
+  dilabeli di UI; dalam mode ini agent tidak bisa menulis file).
+  Mention `@file` dengan konteks isi file,
   Brainstorm → Create Task (review draft sebelum masuk Backlog), harness
   satu sumber di Settings (Built-in BYOK / Claude Code / OpenCode / Pi),
   indikator house rules & memory terpakai, compact session. Composer ala
@@ -209,9 +223,12 @@ dikenal.
   punya autocomplete.
 - Terminal adalah terminal perintah satu-satu, bukan PTY penuh (program
   interaktif/REPL tidak didukung).
-- Chat built-in belum punya tool executor: jawaban model berupa teks; task
-  tanpa perintah menghasilkan ringkasan berlabel, kode tidak diubah otomatis.
-  Task dengan perintah menjalankan perintah asli setelah persetujuan.
+- Tool agent bawaan (baca/edit/buat file proyek) butuh provider/model yang
+  mendukung function calling OpenAI-compatible; tanpa itu berlaku mode
+  konteks ringkasan (tidak bisa menulis). Jawaban akhir mode tools tidak
+  stream token-per-token. Task Board tanpa perintah menghasilkan ringkasan
+  berlabel; task dengan perintah menjalankan perintah asli setelah
+  persetujuan.
 - Notion masih export Markdown lokal; Companion tanpa vision/klik layar.
 - Memory memakai skor kata kunci + decay lokal, bukan embedding model.
 - Ekstraksi lampiran bukan sulap: format biner/proprietary yang tidak
