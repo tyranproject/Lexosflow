@@ -570,7 +570,6 @@ export default function Chat() {
   const [composerMsg, setComposerMsg] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
   const [pickerQuery, setPickerQuery] = useState('');
-  const [customModel, setCustomModel] = useState('');
   const [modelMsg, setModelMsg] = useState('');
   const [modelLoading, setModelLoading] = useState(false);
   const [artifactId, setArtifactId] = useState<string | null>(null);
@@ -682,7 +681,6 @@ export default function Chat() {
     });
     setPickerOpen(false);
     setPickerQuery('');
-    setCustomModel('');
   };
   const setEffort = (value: Effort) => update((d) => { d.settings.effort = value; });
 
@@ -1606,16 +1604,7 @@ export default function Chat() {
                 {pickerOpen && (
                   <>
                     <div className="menu-backdrop" onClick={() => setPickerOpen(false)} />
-                    <div className="picker-panel" role="dialog" aria-label={t(lang, 'picker.label')}>
-                      {/* Ringkasan aktif: satu baris, tidak berdesakan dengan tombol. */}
-                      <div className="picker-active">
-                        <span className="provider-avatar" aria-hidden="true">{providerInitial(providerName)}</span>
-                        <span className="picker-active-text">
-                          <small>{tr(lang, 'Sedang dipakai', 'Currently used')}</small>
-                          <strong title={`${providerName} · ${model}`}>{providerName} · {model || t(lang, 'common.emptyModel')}</strong>
-                        </span>
-                        <span className="picker-active-level">{effortLabel(lang, effort)}</span>
-                      </div>
+                    <div className="picker-panel" role="dialog" aria-label={t(lang, 'picker.label')} onKeyDown={(e) => { if (e.key === 'Escape') setPickerOpen(false); }}>
                       <div className="search-box picker-search"><Search size={14} />
                         <input autoFocus aria-label={t(lang, 'picker.searchLabel')}
                           placeholder={t(lang, 'picker.searchPlaceholder')}
@@ -1624,7 +1613,7 @@ export default function Chat() {
                       <div className="picker-scroll">
                         {recentVisible.length > 0 && (
                           <div className="picker-group">
-                            <p className="picker-section">{t(lang, 'picker.recent')}</p>
+                            <p className="picker-section"><span className="picker-section-name">{t(lang, 'picker.recent')}</span></p>
                             {recentVisible.map((r) => (
                               <button key={`${r.providerId}:${r.model}`} className="picker-item"
                                 aria-pressed={r.providerId === providerId && r.model === model}
@@ -1633,7 +1622,7 @@ export default function Chat() {
                                 <span className="provider-avatar provider-avatar-small" aria-hidden="true">{providerInitial(r.provider?.name ?? '?')}</span>
                                 <span className="picker-item-text">
                                   <strong>{r.model}</strong>
-                                  <small>{r.provider?.name} · {effortLabel(lang, EFFORTS.includes(r.effort as Effort) ? (r.effort as Effort) : effort)}</small>
+                                  <small>{r.provider?.name}</small>
                                 </span>
                                 {r.providerId === providerId && r.model === model && <Check size={15} className="picker-check" />}
                               </button>
@@ -1642,21 +1631,13 @@ export default function Chat() {
                         )}
                         {pickerGroups.map(({ provider: p, models }) => (
                           <div key={p.id} className={`picker-group${p.id === providerId ? ' picker-group-active' : ''}`}>
-                            <p className="picker-section">
-                              <span className="provider-avatar provider-avatar-small" aria-hidden="true">{providerInitial(p.name)}</span>
-                              <span className="picker-section-name" title={p.name}>{p.name}</span>
-                              {p.id === providerId && (
-                                <span className="picker-active-badge">{tr(lang, 'Aktif', 'Active')}</span>
-                              )}
-                              <span className="picker-section-count">
-                                {tr(lang, `${models.length} model`, `${models.length} model${models.length === 1 ? '' : 's'}`)}
-                              </span>
-                            </p>
+                            <p className="picker-section"><span className="picker-section-name" title={p.name}>{p.name}</span></p>
                             {models.map((m) => (
                               <button key={`${p.id}:${m}`} className="picker-item picker-item-model"
                                 aria-pressed={p.id === providerId && m === model}
                                 title={m}
                                 onClick={() => selectModel(p.id, m)}>
+                                <span className="provider-avatar provider-avatar-small" aria-hidden="true">{providerInitial(p.name)}</span>
                                 <span className="picker-item-text"><strong>{m}</strong></span>
                                 {p.id === providerId && m === model && <Check size={15} className="picker-check" />}
                               </button>
@@ -1668,59 +1649,24 @@ export default function Chat() {
                           && <p className="hint picker-empty">{t(lang, 'picker.noMatch')}</p>}
                       </div>
                       <div className="picker-foot">
-                        <div className="picker-foot-block">
-                          <span className="picker-foot-label" id="picker-level-label">{t(lang, 'picker.level')}</span>
-                          <div className="effort-picker picker-effort" role="group" aria-labelledby="picker-level-label">
-                            {EFFORTS.map((e) => (
-                              <button key={e} aria-pressed={effort === e}
-                                className={effort === e ? 'active' : ''}
-                                onClick={() => setEffort(e)}>
-                                {effortLabel(lang, e)}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                        <div className="picker-foot-block">
-                          <div className="picker-foot-row">
-                            <span className="picker-foot-label">{tr(lang, 'Daftar model', 'Model list')}</span>
-                            <button className="btn btn-small picker-refresh-btn" disabled={modelLoading || !profile}
-                              aria-label={t(lang, 'picker.refresh', { provider: providerName })}
-                              title={t(lang, 'picker.refresh', { provider: providerName })}
-                              onClick={() => void refreshModels()}>
-                              <RefreshCw size={13} className={modelLoading ? 'spin' : ''} />
-                              {modelLoading ? t(lang, 'picker.refreshing') : tr(lang, 'Muat ulang', 'Refresh')}
+                        <div className="effort-picker picker-effort" role="group" aria-label={t(lang, 'picker.level')}>
+                          {EFFORTS.map((e) => (
+                            <button key={e} aria-pressed={effort === e}
+                              className={effort === e ? 'active' : ''}
+                              onClick={() => setEffort(e)}>
+                              {effortLabel(lang, e)}
                             </button>
-                          </div>
-                          <p className="hint picker-foot-hint">
-                            {tr(lang,
-                              `Mengambil daftar model terbaru dari ${providerName} (provider aktif).`,
-                              `Fetches the latest model list from ${providerName} (the active provider).`)}
-                          </p>
+                          ))}
                         </div>
-                        <div className="picker-foot-block">
-                          <label className="picker-foot-label" htmlFor="picker-custom-model">
-                            {tr(lang, 'Model tidak ada di daftar?', 'Model not in the list?')}
-                          </label>
-                          <div className="row picker-custom-row">
-                            <input id="picker-custom-model" aria-label={t(lang, 'picker.customModel')}
-                              placeholder={tr(lang, `Ketik nama model persis untuk ${providerName}…`, `Type the exact model name for ${providerName}…`)}
-                              value={customModel} onChange={(e) => setCustomModel(e.target.value)}
-                              onKeyDown={(e) => {
-                                if (e.key === 'Enter' && profile && customModel.trim()) selectModel(profile.id, customModel);
-                              }} />
-                            <button className="btn btn-small btn-accent" disabled={!profile || !customModel.trim()}
-                              onClick={() => profile && selectModel(profile.id, customModel)}>
-                              {t(lang, 'picker.useCustom')}
-                            </button>
-                          </div>
-                          <p className="hint picker-foot-hint">
-                            {tr(lang,
-                              `Nama harus sama persis dengan nama model di ${providerName}; model ini dipakai untuk provider aktif itu.`,
-                              `The name must match the model name at ${providerName} exactly; it applies to that active provider.`)}
-                          </p>
-                        </div>
-                        {modelMsg && <p className="hint picker-msg" role="status">{modelMsg}</p>}
+                        <button className="picker-refresh-btn" disabled={modelLoading || !profile}
+                          aria-label={t(lang, 'picker.refresh', { provider: providerName })}
+                          title={t(lang, 'picker.refresh', { provider: providerName })}
+                          onClick={() => void refreshModels()}>
+                          <RefreshCw size={13} className={modelLoading ? 'spin' : ''} />
+                          {modelLoading ? t(lang, 'picker.refreshing') : tr(lang, 'Muat ulang', 'Refresh')}
+                        </button>
                       </div>
+                      {modelMsg && <p className="hint picker-msg" role="status">{modelMsg}</p>}
                     </div>
                   </>
                 )}

@@ -270,7 +270,7 @@ const id = {
 
   /* ---------- Chat: pemilih provider/model/level ---------- */
   'picker.label': 'Pilih provider, model, dan level',
-  'picker.searchPlaceholder': 'Cari provider atau model…',
+  'picker.searchPlaceholder': 'Cari model…',
   'picker.searchLabel': 'Cari provider atau model',
   'picker.recent': 'Terakhir dipakai',
   'picker.noMatch': 'Tidak ada provider/model cocok.',
@@ -283,10 +283,6 @@ const id = {
   'picker.refreshing': 'Memuat model…',
   'picker.refreshed': '{count} model dimuat untuk {provider}.',
   'picker.refreshFailed': 'Gagal memuat daftar model {provider}: {message}',
-  'picker.customModel': 'Model lain (ketik manual)',
-  'picker.customPlaceholder': 'Nama model untuk provider aktif',
-  'picker.useCustom': 'Pakai',
-  'picker.activeProvider': 'Provider aktif: {provider}',
 
   /* ---------- Chat: mode gambar & pengiriman ---------- */
   'image.modeTitle': 'Mode Buat gambar',
@@ -670,7 +666,7 @@ const en: Record<I18nKey, string> = {
   'composer.stop': 'Stop',
 
   'picker.label': 'Choose provider, model, and level',
-  'picker.searchPlaceholder': 'Search providers or models…',
+  'picker.searchPlaceholder': 'Search models…',
   'picker.searchLabel': 'Search providers or models',
   'picker.recent': 'Recent',
   'picker.noMatch': 'No matching provider/model.',
@@ -683,10 +679,6 @@ const en: Record<I18nKey, string> = {
   'picker.refreshing': 'Loading models…',
   'picker.refreshed': '{count} models loaded for {provider}.',
   'picker.refreshFailed': 'Failed to load model list for {provider}: {message}',
-  'picker.customModel': 'Other model (type manually)',
-  'picker.customPlaceholder': 'Model name for the active provider',
-  'picker.useCustom': 'Use',
-  'picker.activeProvider': 'Active provider: {provider}',
 
   'image.modeTitle': 'Create image mode',
   'image.modeBodyA': ' — the prompt from the message box is sent to the active model ',
