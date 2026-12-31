@@ -31,7 +31,7 @@ import (
 )
 
 // Version adalah versi aplikasi Lexosflow.
-const Version = "2.5.2"
+const Version = "2.5.3"
 
 // App adalah binding Wails (window.go.main.App). Semua method bertukar JSON
 // string sesuai CONTRACT.md; kegagalan dikembalikan sebagai error.
@@ -321,6 +321,34 @@ func (a *App) PickFile() (string, error) {
 }
 
 // CreateFolder membuat folder (termasuk induknya).
+// PickBackgroundImage membuka dialog file native untuk gambar latar,
+// memvalidasi/memprosesnya di Go (dialog HTML input file di WebView2
+// terbukti tidak andal: tombol terasa mati / force close), dan
+// mengembalikan JSON BgImagePickResult. Batal -> {cancelled:true}.
+func (a *App) PickBackgroundImage() (string, error) {
+	ctx, err := a.dialogCtx()
+	if err != nil {
+		return "", err
+	}
+	path, err := wailsruntime.OpenFileDialog(ctx, wailsruntime.OpenDialogOptions{
+		Title: "Pilih gambar latar Lexosflow",
+		Filters: []wailsruntime.FileFilter{
+			{DisplayName: "Gambar (PNG, JPEG, WebP, GIF)", Pattern: "*.png;*.jpg;*.jpeg;*.webp;*.gif"},
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("[bgimage:read] dialog file gagal: %w", err)
+	}
+	if path == "" {
+		return jsonString(store.BgImagePickResult{Cancelled: true})
+	}
+	result, err := store.ReadBackgroundImageFile(path)
+	if err != nil {
+		return "", err
+	}
+	return jsonString(result)
+}
+
 func (a *App) CreateFolder(path string) error {
 	if err := requireNonEmpty("path folder", path); err != nil {
 		return err

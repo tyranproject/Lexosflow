@@ -1049,3 +1049,24 @@ input:focus, select:focus, textarea:focus {
 .picker-refresh-btn:disabled { opacity: .5; cursor: default; }
 .picker-panel .picker-msg { margin: 0 8px 6px; }
 @media (max-width: 560px) { .picker-panel { width: min(380px, calc(100vw - 24px)); padding: 6px; } }
+
+/* Perbaikan lokal v2.5.2 — panel pemilih tidak menabrak atas jendela:
+   tinggi maks 60vh, daftar scroll internal, pencarian & kaki selalu terlihat. */
+.picker-panel {
+  max-height: min(520px, 60vh);
+  max-height: min(520px, 60dvh);
+  overflow: hidden;
+}
+.picker-search, .picker-foot { flex-shrink: 0; }
+.picker-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.picker-panel .picker-msg {
+  flex-shrink: 0;
+  max-height: 72px;
+  overflow-y: auto;
+}

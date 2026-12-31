@@ -118,6 +118,10 @@ export function OpenReleasePage() {
   return window['go']['main']['App']['OpenReleasePage']();
 }
 
+export function PickBackgroundImage() {
+  return window['go']['main']['App']['PickBackgroundImage']();
+}
+
 export function PickFile() {
   return window['go']['main']['App']['PickFile']();
 }

@@ -4,7 +4,7 @@ import { useApp } from '../ctx';
 import { bridge, type McpAudit } from '../bridge';
 import {
   normalizeState, emptyState, uid, activeProvider, appearanceOf, defaultAppearance,
-  isValidBgImage, MAX_BG_IMAGE_DATA_URL_LENGTH,
+  isValidBgImage,
   type ProviderProfile, type Appearance, type BgPreset,
 } from '../state';
 import { t as translate } from '../i18n';
@@ -79,94 +79,6 @@ const normalizeBaseURL = (url: string) => url.trim().toLowerCase().replace(/\/+$
 
 /** Seksi navigasi Settings (v2.5.0); semua fitur lama tetap ada di salah satu seksi. */
 type Section = 'provider' | 'appearance' | 'languageTheme' | 'mcp' | 'update' | 'feedback' | 'data';
-const BG_IMAGE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
-/** Batas dimensi gambar latar. File terkompresi kecil bisa berdimensi
- *  raksasa (mis. PNG 20000×20000 < 1 MB); saat didekode sebagai latar CSS
- *  bitmap-nya bisa ratusan MB–GB dan membuat WebView force close. Karena
- *  itu dimensi dibaca dari header file SEBELUM file dibaca penuh/didekode. */
-const MAX_BG_DIMENSION = 4096;
-const MAX_BG_PIXELS = MAX_BG_DIMENSION * MAX_BG_DIMENSION;
-/** Cukup untuk header PNG/GIF/WebP dan penanda SOF JPEG pada umumnya. */
-const BG_HEADER_BYTES = 262_144;
-const BG_EXT_TYPES: Record<string, string> = {
-  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
-  webp: 'image/webp', gif: 'image/gif',
-};
-
-/** Tipe gambar dari MIME file; bila MIME kosong/generik (terjadi di sebagian
- *  WebView/OS), jatuh ke ekstensi. Magic bytes tetap diverifikasi terpisah,
- *  jadi ekstensi saja tidak pernah cukup untuk diterima. */
-function resolveBgImageType(file: File): string | null {
-  if (BG_IMAGE_TYPES.includes(file.type)) return file.type;
-  if (file.type && file.type !== 'application/octet-stream') return null;
-  const ext = file.name.split('.').pop()?.toLowerCase() ?? '';
-  return BG_EXT_TYPES[ext] ?? null;
-}
-
-const u16le = (b: Uint8Array, o: number) => b[o] | (b[o + 1] << 8);
-const u16be = (b: Uint8Array, o: number) => (b[o] << 8) | b[o + 1];
-const u24le = (b: Uint8Array, o: number) => b[o] | (b[o + 1] << 8) | (b[o + 2] << 16);
-const u32be = (b: Uint8Array, o: number) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
-const ascii = (b: Uint8Array, o: number, n: number) =>
-  String.fromCharCode(...b.subarray(o, o + n));
-
-/** Verifikasi magic bytes + baca dimensi dari header, TANPA mendekode gambar.
- *  Null = isi file tidak cocok/rusak/dimensi tidak terbaca dari header. */
-function parseBgImageHeader(type: string, b: Uint8Array): { width: number; height: number } | null {
-  try {
-    if (type === 'image/png') {
-      const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-      if (b.length < 24 || !sig.every((v, i) => b[i] === v) || ascii(b, 12, 4) !== 'IHDR') return null;
-      return { width: u32be(b, 16), height: u32be(b, 20) };
-    }
-    if (type === 'image/gif') {
-      if (b.length < 10 || !['GIF87a', 'GIF89a'].includes(ascii(b, 0, 6))) return null;
-      return { width: u16le(b, 6), height: u16le(b, 8) };
-    }
-    if (type === 'image/jpeg') {
-      if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8) return null;
-      let o = 2;
-      while (o + 4 <= b.length) {
-        if (b[o] !== 0xff) return null;
-        let marker = b[o + 1];
-        while (marker === 0xff && o + 2 < b.length) { o++; marker = b[o + 1]; }
-        // Penanda tanpa payload: TEM, RSTn, SOI, EOI.
-        if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd9)) { o += 2; continue; }
-        const len = u16be(b, o + 2);
-        if (len < 2) return null;
-        // SOF0/SOF1/SOF2 (bukan DHT C4, JPG C8, DAC CC): presisi, tinggi, lebar.
-        if (marker >= 0xc0 && marker <= 0xc2) {
-          if (o + 9 > b.length) return null;
-          return { width: u16be(b, o + 7), height: u16be(b, o + 5) };
-        }
-        o += 2 + len;
-      }
-      return null;
-    }
-    if (type === 'image/webp') {
-      if (b.length < 21 || ascii(b, 0, 4) !== 'RIFF' || ascii(b, 8, 4) !== 'WEBP') return null;
-      const chunk = ascii(b, 12, 4);
-      if (chunk === 'VP8X') {
-        if (b.length < 30) return null;
-        return { width: u24le(b, 24) + 1, height: u24le(b, 27) + 1 };
-      }
-      if (chunk === 'VP8L') {
-        if (b.length < 25 || b[20] !== 0x2f) return null;
-        const bits = (b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24)) >>> 0;
-        return { width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
-      }
-      if (chunk === 'VP8 ') {
-        if (b.length < 30 || b[23] !== 0x9d || b[24] !== 0x01 || b[25] !== 0x2a) return null;
-        return { width: u16le(b, 26) & 0x3fff, height: u16le(b, 28) & 0x3fff };
-      }
-      return null;
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 const errorMessage = (e: unknown): string =>
   e instanceof Error && e.message ? e.message : String(e ?? 'unknown error');
 
@@ -475,7 +387,6 @@ export default function Settings() {
   const [appearanceMsg, setAppearanceMsg] = useState('');
   const [bgBusy, setBgBusy] = useState(false);
   const bgBusyRef = useRef(false);
-  const bgFileRef = useRef<HTMLInputElement>(null);
   const [feedbackCat, setFeedbackCat] = useState<'bug' | 'feature' | 'question'>('bug');
   const [feedbackText, setFeedbackText] = useState('');
   const [includeDiag, setIncludeDiag] = useState(true);
@@ -540,87 +451,45 @@ export default function Settings() {
     d.settings.appearance = { ...appearanceOf(d.settings), ...partial };
   });
 
-  /** Pilih gambar latar dengan aman. Urutan validasi SENGAJA sebelum file
-   *  dibaca penuh/didekode: (1) tipe + ukuran dari metadata File,
-   *  (2) magic bytes + dimensi dari header saja (maks 256 KB pertama),
-   *  (3) baru baca penuh sebagai data URL dan validasi hasilnya.
-   *  Semua kegagalan -> pesan dwibahasa, latar lama utuh, state tidak
-   *  pernah menerima data raksasa/rusak. */
-  const onBgImageFile = async (file?: File) => {
-    if (!file || bgBusyRef.current) return;
-    const type = resolveBgImageType(file);
-    if (!type) {
-      setAppearanceMsg(tt('settings.appearance.imageWrongType', { name: file.name }));
-      return;
-    }
-    if (file.size === 0) {
-      setAppearanceMsg(tt('settings.appearance.imageCorrupt', { name: file.name }));
-      return;
-    }
-    const maxFileBytes = Math.floor(MAX_BG_IMAGE_DATA_URL_LENGTH * 3 / 4);
-    if (file.size > maxFileBytes) {
-      setAppearanceMsg(tt('settings.appearance.imageTooBig', {
-        name: file.name, size: (file.size / 1_000_000).toFixed(2),
-      }));
-      return;
-    }
+  /** Pilih gambar latar lewat dialog file NATIVE dari Go. Jalur lama
+   *  (input file HTML + FileReader di WebView2) terbukti tidak andal di
+   *  Windows Mas: tombol terasa mati dan aplikasi force close saat
+   *  memilih gambar. Go memvalidasi magic bytes + dimensi header sebelum
+   *  decode, memperkecil gambar besar yang valid, dan mengembalikan data
+   *  URL aman; semua kegagalan tampil sebagai pesan dwibahasa. */
+  const pickBgImage = async () => {
+    if (bgBusyRef.current) return;
     bgBusyRef.current = true;
     setBgBusy(true);
     setAppearanceMsg(tt('settings.appearance.imageProcessing'));
     try {
-      // Header saja: tolak file menyamar/rusak dan dimensi raksasa
-      // (penyebab dugaan force close saat decode) sebelum baca penuh.
-      const header = new Uint8Array(
-        await file.slice(0, Math.min(file.size, BG_HEADER_BYTES)).arrayBuffer(),
-      );
-      const dims = parseBgImageHeader(type, header);
-      if (!dims || dims.width <= 0 || dims.height <= 0) {
-        setAppearanceMsg(tt('settings.appearance.imageCorrupt', { name: file.name }));
+      const result = await bridge.pickBackgroundImage();
+      if (result.cancelled) {
+        setAppearanceMsg(tt('settings.appearance.imageCancelled'));
         return;
       }
-      if (dims.width > MAX_BG_DIMENSION || dims.height > MAX_BG_DIMENSION
-        || dims.width * dims.height > MAX_BG_PIXELS) {
-        setAppearanceMsg(tt('settings.appearance.imageDimensionsTooBig', {
-          name: file.name, width: dims.width, height: dims.height,
-        }));
+      if (!result.dataUrl || !isValidBgImage(result.dataUrl)) {
+        setAppearanceMsg(tt('settings.appearance.imageCorrupt', { name: result.name ?? '' }));
         return;
       }
-      const rawDataUrl = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        const timer = window.setTimeout(() => {
-          try { reader.abort(); } catch { /* abaikan */ }
-          reject(new Error('timeout'));
-        }, 15_000);
-        const done = (fn: () => void) => { window.clearTimeout(timer); fn(); };
-        reader.onload = () => done(() => resolve(String(reader.result ?? '')));
-        reader.onerror = () => done(() => reject(reader.error ?? new Error(file.name)));
-        reader.onabort = () => done(() => reject(new Error('aborted')));
-        try { reader.readAsDataURL(file); } catch (e) { done(() => reject(e)); }
-      });
-      // MIME file bisa kosong/generik: paksa prefix sesuai tipe terverifikasi.
-      const dataUrl = rawDataUrl.replace(/^data:[^;,]*;base64,/, `data:${type};base64,`);
-      const dataUrlTooLong = dataUrl.length > MAX_BG_IMAGE_DATA_URL_LENGTH;
-      if (!isValidBgImage(dataUrl)) {
-        setAppearanceMsg(dataUrlTooLong
-          ? tt('settings.appearance.imageTooBig', {
-            name: file.name, size: (file.size / 1_000_000).toFixed(2),
-          })
-          : tt('settings.appearance.imageCorrupt', { name: file.name }));
-        return;
-      }
-      try {
-        setAppearance({ bgPreset: 'image', bgImage: dataUrl });
-      } catch (e) {
-        setAppearanceMsg(tt('settings.appearance.imageSaveFailed', {
-          name: file.name, message: errorMessage(e),
-        }));
-        return;
-      }
-      setAppearanceMsg(tt('settings.appearance.imageSaved'));
+      setAppearance({ bgPreset: 'image', bgImage: result.dataUrl });
+      setAppearanceMsg(result.resized
+        ? tt('settings.appearance.imageSavedResized', {
+          name: result.name ?? '', width: result.width ?? 0, height: result.height ?? 0,
+        })
+        : tt('settings.appearance.imageSaved'));
     } catch (e) {
-      setAppearanceMsg(tt('settings.appearance.imageReadFailed', {
-        name: file.name, message: errorMessage(e),
-      }));
+      const raw = errorMessage(e);
+      const code = /\[bgimage:(\w+)\]/.exec(raw)?.[1] ?? '';
+      const detail = raw.replace(/^.*\[bgimage:\w+\]\s*/, '');
+      const key = {
+        wrong_type: 'settings.appearance.imageWrongTypeDetail',
+        corrupt: 'settings.appearance.imageCorruptDetail',
+        too_big: 'settings.appearance.imageTooBigDetail',
+        dimensions: 'settings.appearance.imageDimensionsDetail',
+        preview: 'settings.appearance.imagePreviewOnly',
+      }[code] ?? 'settings.appearance.imageReadFailedDetail';
+      setAppearanceMsg(tt(key, { detail }));
     } finally {
       bgBusyRef.current = false;
       setBgBusy(false);
@@ -898,7 +767,7 @@ export default function Settings() {
   const pickPreset = (preset: BgPreset) => {
     if (preset === 'image' && !appearance.bgImage) {
       /* Belum ada gambar: preset ini membuka pemilih file, bukan tombol mati. */
-      if (!bgBusyRef.current) bgFileRef.current?.click();
+      void pickBgImage();
       return;
     }
     setAppearance({ bgPreset: preset });
@@ -1128,14 +997,11 @@ export default function Settings() {
           <Field label={tt('settings.appearance.imageLabel')} hint={tt('settings.appearance.imageHint')}>
             <div className="row-wrap">
               <button type="button" className="btn btn-small" disabled={bgBusy}
-                onClick={() => bgFileRef.current?.click()}>
+                onClick={() => void pickBgImage()}>
                 <ImageIcon size={14} /> {bgBusy
                   ? tt('settings.appearance.imageProcessing')
                   : tt('settings.appearance.chooseImage')}
               </button>
-              <input ref={bgFileRef} type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden
-                aria-label={tt('settings.appearance.chooseImage')}
-                onChange={(e) => { const f = e.target.files?.[0]; void onBgImageFile(f); e.target.value = ''; }} />
               {appearance.bgImage && appearance.bgPreset !== 'image' && (
                 <button type="button" className="btn btn-small btn-accent"
                   onClick={() => { setAppearance({ bgPreset: 'image' }); setAppearanceMsg(''); }}>

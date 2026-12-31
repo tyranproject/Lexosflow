@@ -19,7 +19,7 @@ kamu percaya sumber file-nya.
 
 ## Versi installer (Windows)
 
-Selain portable, ada `Lexosflow-Setup-2.5.2.exe` — installer per-user
+Selain portable, ada `Lexosflow-Setup-2.5.3.exe` — installer per-user
 **tanpa hak administrator** yang memasang Lexosflow ke
 `%LOCALAPPDATA%\Programs\Lexosflow`, membuat shortcut Desktop dan Start
 Menu (ikon shortcut eksplisit memakai ikon final yang tertanam di
@@ -51,7 +51,7 @@ Soal data — ini yang terpenting:
 - Installer memeriksa keberadaan Microsoft Edge WebView2 Runtime; bila
   belum ada, ia memberi tahu dan menawarkan membuka halaman unduh resmi
   Microsoft — ia tidak mengunduh apa pun secara diam-diam.
-- Instalasi senyap juga bisa: `Lexosflow-Setup-2.5.2.exe /S`.
+- Instalasi senyap juga bisa: `Lexosflow-Setup-2.5.3.exe /S`.
 
 Membangun ulang installer dari kode sumber: pasang
 [NSIS](https://nsis.sourceforge.io/Download) (pastikan `makensis` ada di
@@ -61,7 +61,7 @@ PATH), pastikan `build\bin\Lexosflow.exe` sudah ada (lihat
 
 ```powershell
 makensis installer\Lexosflow.nsi
-# hasil: build\bin\Lexosflow-Setup-2.5.2.exe
+# hasil: build\bin\Lexosflow-Setup-2.5.3.exe
 ```
 
 ## Membangun dari kode sumber (Windows)
@@ -97,6 +97,7 @@ dikenal.
 
 ## Fitur per menu
 
+- **v2.5.3** — panel pemilih model dibatasi tingginya (daftar digeser di dalam panel, pencarian dan level selalu terlihat, tidak menabrak atas jendela); gambar latar sendiri kini dipilih lewat dialog file native Windows dengan validasi aman dan perkecilan otomatis, mengatasi force close/tombol tidak berfungsi pada jalur lama.
 - **v2.5.2** — panel pemilih provider/model diringkas profesional ala OpenCode: hanya pencarian, daftar berkelompok, level Low/Medium/High dan Muat ulang dalam satu baris; fitur ketik model manual di panel dihapus.
 - **Perbaikan v2.5.1** — navigasi Settings tidak menempel tepi, dropdown model menampilkan seluruh daftar provider, gambar latar berdimensi raksasa ditolak aman (tidak force close), panel pemilih provider/model lebih pekat dan rapi, error provider diterjemahkan jelas dengan tombol Coba lagi.
 - **Tampilan Glassmorphism (v2.5.0)** — panel kaca buram melayang di

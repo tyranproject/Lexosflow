@@ -59,6 +59,8 @@ export function MigrateLegacySecret(arg1:string):Promise<void>;
 
 export function OpenReleasePage():Promise<void>;
 
+export function PickBackgroundImage():Promise<string>;
+
 export function PickFile():Promise<string>;
 
 export function PickFolder():Promise<string>;

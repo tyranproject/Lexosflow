@@ -28,6 +28,8 @@ export interface AnalyzeFinding { line: number; severity: string; rule: string; 
 export interface McpAudit { time: string; tool: string; detail: string; ok: boolean }
 /** Hasil ExtractFile (v2.3.0): kind "text"|"pdf"|"docx"|"xlsx"|"pptx"|"unknown". */
 export interface ExtractResult { ok: boolean; kind: string; text: string; message: string }
+/** Hasil PickBackgroundImage (dialog native Go). */
+export interface BgImagePickResult { cancelled: boolean; name?: string; dataUrl?: string; width?: number; height?: number; resized?: boolean }
 
 type WailsApp = Record<string, (...args: unknown[]) => Promise<unknown>>;
 declare global {
@@ -177,7 +179,7 @@ export const bridge = {
 
   async appInfo(): Promise<AppInfo> {
     if (isWails()) return parse(await app().AppInfo(), {} as AppInfo);
-    return { version: '2.5.2-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
+    return { version: '2.5.3-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
       shells: [{ id: 'bash', label: 'bash (simulasi)', available: true }, { id: 'powershell', label: 'PowerShell (simulasi)', available: true }, { id: 'cmd', label: 'CMD (simulasi)', available: false }] };
   },
   async getState(): Promise<string> {
@@ -196,6 +198,10 @@ export const bridge = {
   async pickFile(): Promise<string> {
     if (isWails()) return String((await app().PickFile()) ?? '');
     return '/home/contoh/kunci-ssh-simulasi.pub';
+  },
+  async pickBackgroundImage(): Promise<BgImagePickResult> {
+    if (isWails()) return parse(await app().PickBackgroundImage(), { cancelled: true } as BgImagePickResult);
+    throw new Error('[bgimage:preview] dialog gambar native hanya tersedia di aplikasi desktop');
   },
   async createFolder(path: string): Promise<void> {
     if (isWails()) { await app().CreateFolder(path); return; }
@@ -498,7 +504,7 @@ export const bridge = {
     if (isWails()) return parse(await app().CheckUpdate(url), { ok: false, message: 'Tidak ada respons', updateAvailable: false });
     if (!url) return { ok: false, message: '[simulasi] URL update kosong — pemeriksaan nonaktif di pratinjau.', updateAvailable: false };
     await delay(300);
-    return { ok: true, latest: '2.5.2', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
+    return { ok: true, latest: '2.5.3', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
   },
   async listModels(baseURL: string, providerId: string): Promise<{ ok: boolean; models: string[]; message: string }> {
     if (isWails()) return parse(await app().ListModels(baseURL, providerId), { ok: false, models: [] as string[], message: 'Tidak ada respons' });
