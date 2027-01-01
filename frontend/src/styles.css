@@ -1067,3 +1067,17 @@ input:focus, select:focus, textarea:focus {
   max-height: 72px;
   overflow-y: auto;
 }
+
+/* Audit 2027-01-01: kontras & aksesibilitas.
+   Scrim bawaan diperkuat; App.tsx menaikkan lagi --glass-scrim secara
+   adaptif untuk latar solid/gambar pengguna yang luminansinya
+   bertabrakan dengan tema. */
+:root { --glass-scrim: rgba(9, 11, 17, .52); --glass-scrim-strong: rgba(9, 11, 17, .68); }
+:root[data-theme="light"] { --glass-scrim: rgba(255, 255, 255, .52); --glass-scrim-strong: rgba(255, 255, 255, .72); }
+.picker-panel .picker-item:focus-visible,
+.picker-item:focus-visible { background: var(--glass-inset-strong); outline: 2px solid var(--accent-strong); outline-offset: -2px; }
+.search-hit:focus-visible { background: var(--glass-inset-strong); outline: 2px solid var(--accent-strong); outline-offset: -2px; }
+.chip-x { min-width: 28px; min-height: 28px; }
+.lang-switch button { min-height: 36px; }
+.write-diff:focus-visible { outline: 2px solid var(--accent-strong); outline-offset: 2px; }
+.session-title { text-align: left; }

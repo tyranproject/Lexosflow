@@ -339,10 +339,15 @@ func TestMCPApprovalPratinjauIsi(t *testing.T) {
 			t.Errorf("audit membocorkan isi file: %+v", e)
 		}
 	}
-	// Pratinjau panjang dipotong dengan penanda.
-	long := truncatePreview(strings.Repeat("a", 5000), approvalPreviewChars)
-	if !strings.Contains(long, "terpotong") || len([]rune(long)) > approvalPreviewChars+100 {
-		t.Errorf("truncatePreview tidak membatasi: %d rune", len([]rune(long)))
+	// Pratinjau panjang TIDAK dipotong backend (persetujuan utuh).
+	plan, err := srv.prepareApproval("write_file", map[string]any{
+		"projectPath": project, "path": "panjang.txt",
+		"content": strings.Repeat("a", 5000) + "EKOR-UTUH"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(plan.detail, "EKOR-UTUH") || plan.digest == "" {
+		t.Errorf("pratinjau write panjang tidak utuh/digest kosong")
 	}
 }
 

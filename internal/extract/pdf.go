@@ -186,6 +186,9 @@ func pdfContentText(content []byte) string {
 			applyPDFOperator(&out, word, operands)
 			operands = nil
 		}
+		if len(operands) > 10000 {
+			operands = operands[len(operands)-1000:]
+		}
 		if out.Len() > MaxTextBytes {
 			break
 		}

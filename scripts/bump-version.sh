@@ -22,8 +22,9 @@
 #   frontend/src/bridge.ts        versi pratinjau + latest simulasi
 #
 # TIDAK diubah: versi Wails CLI (v2.12.0), versi dependency, go.mod/go.sum.
-# Setelah bump: bangun ulang frontend (frontend/dist ter-commit), build
-# exe + installer, lalu commit semuanya bersamaan.
+# Setelah bump: bangun ulang frontend (frontend/dist TIDAK di-commit;
+# ia hasil build lokal/CI), build exe + installer, regenerasi
+# docs/THIRD_PARTY_NOTICES.md bila dependensi berubah, lalu commit.
 set -euo pipefail
 
 V="${1:-}"
@@ -35,8 +36,8 @@ cd "$(dirname "$0")/.."
 
 # Pola pemeriksaan (grep -E) per file: file|pola
 CHECKS=(
-  'wails.json|"productVersion":"[0-9]+\.[0-9]+\.[0-9]+"'
-  'frontend/package.json|"version":"[0-9]+\.[0-9]+\.[0-9]+"'
+  'wails.json|"productVersion": ?"[0-9]+\.[0-9]+\.[0-9]+"'
+  'frontend/package.json|"version": ?"[0-9]+\.[0-9]+\.[0-9]+"'
   'frontend/package-lock.json|"version": "[0-9]+\.[0-9]+\.[0-9]+"'
   'installer/Lexosflow.nsi|!define APPVERSION "[0-9]+\.[0-9]+\.[0-9]+"'
   'installer/Lexosflow.nsi|VIProductVersion "[0-9]+\.[0-9]+\.[0-9]+\.0"'
@@ -66,8 +67,8 @@ fi
 # Versi diteruskan lewat environment agar program Perl tidak perlu
 # interpolasi shell (menghindari bug escaping).
 export LEXOSFLOW_NEW_VERSION="$V"
-perl -i -pe 's/("productVersion":")[0-9]+\.[0-9]+\.[0-9]+(")/$1$ENV{LEXOSFLOW_NEW_VERSION}$2/' wails.json
-perl -i -pe 's/("version":")[0-9]+\.[0-9]+\.[0-9]+(")/$1$ENV{LEXOSFLOW_NEW_VERSION}$2/' frontend/package.json
+perl -i -pe 's/("productVersion": ?")[0-9]+\.[0-9]+\.[0-9]+(")/$1$ENV{LEXOSFLOW_NEW_VERSION}$2/' wails.json
+perl -i -pe 's/("version": ?")[0-9]+\.[0-9]+\.[0-9]+(")/$1$ENV{LEXOSFLOW_NEW_VERSION}$2/' frontend/package.json
 # package-lock: hanya 2 kemunculan pertama (root + packages[""]), bukan dependency.
 perl -i -pe 's/("version": ")[0-9]+\.[0-9]+\.[0-9]+(")/$n++ < 2 ? "$1$ENV{LEXOSFLOW_NEW_VERSION}$2" : $&/ge' frontend/package-lock.json
 perl -i -pe 's/(!define APPVERSION ")[0-9]+\.[0-9]+\.[0-9]+(")/$1$ENV{LEXOSFLOW_NEW_VERSION}$2/; s/(VIProductVersion ")[0-9]+\.[0-9]+\.[0-9]+\.0(")/$1$ENV{LEXOSFLOW_NEW_VERSION}.0$2/; s/(VIAddVersionKey "(?:FileVersion|ProductVersion)" ")[0-9]+\.[0-9]+\.[0-9]+\.0(")/$1$ENV{LEXOSFLOW_NEW_VERSION}.0$2/g; s/Lexosflow-Setup-[0-9]+\.[0-9]+\.[0-9]+\.exe/Lexosflow-Setup-$ENV{LEXOSFLOW_NEW_VERSION}.exe/g' installer/Lexosflow.nsi
@@ -86,4 +87,4 @@ for file in wails.json frontend/package.json frontend/package-lock.json \
   fi
   echo "[OK] $file -> $V"
 done
-echo "Selesai. Berikutnya: bangun ulang frontend/dist, exe, dan installer Lexosflow-Setup-$V.exe, lalu commit bersamaan."
+echo "Selesai. Berikutnya: bangun ulang frontend, exe, dan installer Lexosflow-Setup-$V.exe (frontend/dist tidak di-commit), lalu commit."

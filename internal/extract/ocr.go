@@ -27,7 +27,9 @@ const (
 	maxOCRImages     = 20
 	maxOCRImageBytes = 8 << 20
 	maxOCRTotalBytes = 32 << 20
-	maxOCRDimension  = 10000 // Windows.Media.Ocr OcrEngine.MaxImageDimension
+	// Total piksel semua gambar OCR (di samping batas per gambar).
+	maxOCRTotalPixels = 80_000_000
+	maxOCRDimension   = 10000 // Windows.Media.Ocr OcrEngine.MaxImageDimension
 )
 
 // pdfImage adalah satu gambar halaman siap OCR (JPEG atau PNG).
@@ -58,6 +60,8 @@ var (
 // yang formatnya tidak terdekode lokal (JBIG2/JPX/dll).
 func extractEmbeddedImages(data []byte) (images []pdfImage, unsupported int, skipped int) {
 	total := 0
+	decodedTotal := 0
+	pixelsTotal := int64(0)
 	rest := data
 	streams := 0
 	for streams < maxPDFStreams {
@@ -96,8 +100,18 @@ func extractEmbeddedImages(data []byte) (images []pdfImage, unsupported int, ski
 			}
 			continue
 		}
+		// Batas total hasil DEKODE (PNG bisa jauh lebih besar dari
+		// stream sumbernya): jangan tahan 20 PNG raksasa di memori.
+		pixels := int64(img.width) * int64(img.height)
+		if decodedTotal+len(img.data) > maxOCRTotalBytes ||
+			pixelsTotal+pixels > maxOCRTotalPixels {
+			skipped++
+			continue
+		}
 		images = append(images, img)
 		total += len(raw)
+		decodedTotal += len(img.data)
+		pixelsTotal += pixels
 	}
 	return images, unsupported, skipped
 }

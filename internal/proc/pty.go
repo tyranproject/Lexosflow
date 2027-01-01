@@ -27,7 +27,6 @@ import (
 	"os"
 	"os/exec"
 	"runtime"
-	"strings"
 	"sync"
 	"time"
 
@@ -65,6 +64,7 @@ type ptySession struct {
 	fbIn io.WriteCloser
 
 	mu        sync.Mutex
+	ioMu      sync.Mutex // menserialkan Write/Resize/Close PTY & pipa
 	closed    bool
 	closeOnce sync.Once     // pt.Close go-pty tidak aman dipanggil dua kali
 	done      chan struct{} // ditutup setelah event exit terkirim
@@ -175,8 +175,8 @@ func ptyEnv() []string {
 // persisten lewat pipa). Error hanya bila shell/cwd tidak valid, id sudah
 // dipakai, atau fallback pun gagal mulai.
 func StartPTY(emit EmitFunc, id, cwd, shell string, cols, rows int) (string, error) {
-	if strings.TrimSpace(id) == "" {
-		return "", errors.New("id terminal kosong")
+	if err := validateProcessID(id); err != nil {
+		return "", err
 	}
 	if emit == nil {
 		emit = func(string, string) {}
@@ -222,7 +222,17 @@ func (s *ptySession) start(cwd, shell string, cols, rows int) (string, error) {
 		if err := cmd.Start(); err == nil {
 			s.mu.Lock()
 			s.pty, s.cmd, s.mode = pt, cmd, ModePTY
+			closed := s.closed
 			s.mu.Unlock()
+			if closed {
+				// KillPTY datang selama start: jangan tinggalkan sesi hidup.
+				if cmd.Process != nil {
+					_ = killTreePID(cmd.Process.Pid)
+				}
+				s.closePTY()
+				go s.pump(pt, func() error { return cmd.Wait() }, s.closePTY)
+				return "", errors.New("terminal dibatalkan saat dimulai")
+			}
 			go s.pump(pt, func() error { return cmd.Wait() }, s.closePTY)
 			return ModePTY, nil
 		}
@@ -258,7 +268,15 @@ func (s *ptySession) startFallback(cwd, shell string) (string, error) {
 	}
 	s.mu.Lock()
 	s.fb, s.fbIn, s.mode = cmd, stdin, ModeFallback
+	closed := s.closed
 	s.mu.Unlock()
+	if closed {
+		if cmd.Process != nil {
+			_ = killTreePID(cmd.Process.Pid)
+		}
+		go s.pump(stdout, func() error { return cmd.Wait() }, func() { _ = stdin.Close() })
+		return "", errors.New("terminal dibatalkan saat dimulai")
+	}
 	go s.pump(stdout, func() error { return cmd.Wait() }, func() { _ = stdin.Close() })
 	return ModeFallback, nil
 }
@@ -270,9 +288,21 @@ func (s *ptySession) closePTY() {
 		pt := s.pty
 		s.mu.Unlock()
 		if pt != nil {
+			s.ioMu.Lock()
 			_ = pt.Close()
+			s.ioMu.Unlock()
 		}
 	})
+}
+
+// snapshot mengambil field sesi di bawah lock (anti data-race).
+func (s *ptySession) snapshot() (mode string, closed bool, pt interface {
+	io.Writer
+	Resize(int, int) error
+}, fbIn io.WriteCloser) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.mode, s.closed, s.pty, s.fbIn
 }
 
 // pump mengalirkan output mentah ke event data sampai EOF, lalu menunggu
@@ -308,7 +338,9 @@ func (s *ptySession) pump(r io.Reader, wait func() error, closeIO func()) {
 	case <-time.After(2 * time.Second):
 	}
 	ptyMu.Lock()
-	delete(ptySessions, s.id)
+	if ptySessions[s.id] == s {
+		delete(ptySessions, s.id)
+	}
 	ptyMu.Unlock()
 	s.emitEvent(PTYEvent{Type: "exit", Exit: &exit})
 	close(s.done)
@@ -404,20 +436,24 @@ func WritePTY(id, data string) error {
 	if err != nil {
 		return err
 	}
-	s.mu.Lock()
-	closed, mode := s.closed, s.mode
-	s.mu.Unlock()
+	mode, closed, pt, fbIn := s.snapshot()
 	if closed {
 		return fmt.Errorf("terminal %q sudah selesai", id)
 	}
 	if mode == "" {
 		return fmt.Errorf("terminal %q sedang dimulai", id)
 	}
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	// Periksa ulang di bawah ioMu: Kill/Close tidak boleh balapan tulis.
+	if _, closedNow, _, _ := s.snapshot(); closedNow {
+		return fmt.Errorf("terminal %q sudah selesai", id)
+	}
 	if mode == ModeFallback {
-		_, err = io.WriteString(s.fbIn, data)
+		_, err = io.WriteString(fbIn, data)
 		return err
 	}
-	_, err = io.WriteString(s.pty, data)
+	_, err = io.WriteString(pt, data)
 	return err
 }
 
@@ -429,11 +465,20 @@ func ResizePTY(id string, cols, rows int) error {
 	if err != nil {
 		return err
 	}
-	if s.mode == ModeFallback {
+	mode, closed, pt, _ := s.snapshot()
+	if mode == ModeFallback {
 		return nil
 	}
+	if closed || pt == nil {
+		return fmt.Errorf("terminal %q sudah selesai", id)
+	}
 	cols, rows = clampSize(cols, rows)
-	return s.pty.Resize(cols, rows)
+	s.ioMu.Lock()
+	defer s.ioMu.Unlock()
+	if _, closedNow, _, _ := s.snapshot(); closedNow {
+		return fmt.Errorf("terminal %q sudah selesai", id)
+	}
+	return pt.Resize(cols, rows)
 }
 
 // KillPTY menghentikan shell beserta pohon anaknya (Unix: sinyal ke
@@ -448,22 +493,29 @@ func KillPTY(id string) error {
 	s.mu.Lock()
 	already := s.closed
 	s.closed = true
+	mode := s.mode
+	var pid int
+	var fbIn io.WriteCloser
+	if mode == ModeFallback {
+		fbIn = s.fbIn
+		if s.fb != nil && s.fb.Process != nil {
+			pid = s.fb.Process.Pid
+		}
+	} else if s.cmd != nil && s.cmd.Process != nil {
+		pid = s.cmd.Process.Pid
+	}
 	s.mu.Unlock()
 	if already {
 		return nil
 	}
-	var pid int
-	if s.mode == ModeFallback {
-		if s.fb.Process != nil {
-			pid = s.fb.Process.Pid
-		}
-		_ = s.fbIn.Close()
-	} else if s.cmd.Process != nil {
-		pid = s.cmd.Process.Pid
-	}
 	var killErr error
 	if pid > 0 {
 		killErr = killTreePID(pid)
+	}
+	if fbIn != nil {
+		s.ioMu.Lock()
+		_ = fbIn.Close()
+		s.ioMu.Unlock()
 	}
 	s.closePTY()
 	return killErr
@@ -496,12 +548,12 @@ func RunningPTY() []string {
 
 // PTYMode melaporkan mode sesi ("pty"/"fallback"), "" bila tidak berjalan.
 func PTYMode(id string) string {
-	ptyMu.Lock()
-	defer ptyMu.Unlock()
-	if s, ok := ptySessions[id]; ok {
-		return s.mode
+	s, err := getPTYSession(id)
+	if err != nil {
+		return ""
 	}
-	return ""
+	mode, _, _, _ := s.snapshot()
+	return mode
 }
 
 // PTYSupported melaporkan apakah platform ini punya jalur PTY sungguhan

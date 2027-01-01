@@ -23,7 +23,7 @@ export interface Message {
 }
 /** Level usaha (effort) chat: dikirim ke backend sebagai field "effort". */
 export type Effort = 'low' | 'medium' | 'high';
-export interface Session { id: string; title: string; harness: string; model: string; messages: Message[] }
+export interface Session { id: string; title: string; harness: string; model: string; messages: Message[]; /** Draft composer per sesi (belum terkirim). */ draft?: string }
 export interface Task {
   id: string; ticket: string; title: string; description: string; status: TaskStatus;
   priority: 'P1' | 'P2' | 'P3'; model: string; criteria: string[]; agentCtx: string;
@@ -71,6 +71,9 @@ export interface PerProject {
   sessions: Session[]; activeSessionId: string; tasks: Task[]; memories: Memory[];
   activity: Activity[]; terminalHistory: string[]; extensions: ExtensionsState;
   artifacts: Artifact[];
+  /** Tab editor Files yang terbuka (rel path) + tab aktif, persisten per
+   *  proyek. Isi tab kotor TIDAK disimpan di sini, hanya daftar path. */
+  openFiles?: string[]; activeFile?: string;
 }
 /** Satu profil provider AI (v2.3.0). API key-nya di secret store backend
  * dengan nama `provider:<id>` (lihat providerSecretName), bukan di state. */
@@ -143,14 +146,14 @@ export interface AppState {
   perProject: Record<string, PerProject>; settings: Settings;
 }
 
-export const EXT_META: { id: ExtId; label: string; desc: string }[] = [
-  { id: 'prd', label: 'PRD', desc: 'Brief → node persona, fitur, milestone, risiko → PRD.md' },
-  { id: 'vibe', label: 'Vibe Guard', desc: 'Guardrail produksi: pindai secret, TODO, console.log' },
-  { id: 'uicraft', label: 'UI Craft', desc: 'Checklist kualitas UI + DESIGN.md per proyek' },
-  { id: 'design', label: 'Design', desc: 'Canvas blok sederhana → ekspor HTML' },
-  { id: 'rewrite', label: 'Rewrite', desc: 'Petakan proyek referensi → draft task ke Backlog' },
-  { id: 'notion', label: 'Notion', desc: 'Ekspor board ke Markdown (lokal, bukan sinkron OAuth)' },
-  { id: 'companion', label: 'Companion', desc: 'Status, antrean persetujuan, pengingat (tanpa vision)' },
+export const EXT_META: { id: ExtId; label: string; desc: string; descEn: string }[] = [
+  { id: 'prd', label: 'PRD', desc: 'Brief → node persona, fitur, milestone, risiko → PRD.md', descEn: 'Brief → persona, feature, milestone, risk nodes → PRD.md' },
+  { id: 'vibe', label: 'Vibe Guard', desc: 'Guardrail produksi: pindai secret, TODO, console.log', descEn: 'Production guardrails: scan for secrets, TODOs, console.log' },
+  { id: 'uicraft', label: 'UI Craft', desc: 'Checklist kualitas UI + DESIGN.md per proyek', descEn: 'UI quality checklist + per-project DESIGN.md' },
+  { id: 'design', label: 'Design', desc: 'Canvas blok sederhana → ekspor HTML', descEn: 'Simple block canvas → export HTML' },
+  { id: 'rewrite', label: 'Rewrite', desc: 'Petakan proyek referensi → draft task ke Backlog', descEn: 'Map a reference project → draft tasks to Backlog' },
+  { id: 'notion', label: 'Notion', desc: 'Ekspor board ke Markdown (lokal, bukan sinkron OAuth)', descEn: 'Export the board to Markdown (local, not OAuth sync)' },
+  { id: 'companion', label: 'Companion', desc: 'Status, antrean persetujuan, pengingat (tanpa vision)', descEn: 'Status, approval queue, reminders (no vision)' },
 ];
 
 export const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36);
@@ -161,7 +164,7 @@ export function emptyExtensions(): ExtensionsState {
 }
 export function emptyPerProject(): PerProject {
   const s: Session = { id: uid(), title: 'Sesi baru', harness: 'builtin', model: '', messages: [] };
-  return { sessions: [s], activeSessionId: s.id, tasks: [], memories: [], activity: [], terminalHistory: [], extensions: emptyExtensions(), artifacts: [] };
+  return { sessions: [s], activeSessionId: s.id, tasks: [], memories: [], activity: [], terminalHistory: [], extensions: emptyExtensions(), artifacts: [], openFiles: [], activeFile: '' };
 }
 /** Profil provider bawaan (OpenAI) untuk instalasi baru. */
 export function defaultProviderProfile(): ProviderProfile {
@@ -384,6 +387,22 @@ export function syncActiveMirror(settings: Settings): Settings {
   return settings;
 }
 
+/** True bila Base URL menunjuk server lokal (Ollama, LM Studio, llama.cpp,
+ *  router lokal, dll). Provider lokal boleh dipanggil TANPA API key:
+ *  server lokal yang memang butuh key akan menolak dengan error auth yang
+ *  jujur, bukan digantikan jawaban template lokal. Selaras isLocalBase
+ *  di backend (internal/chat). */
+export function isLocalProviderBaseURL(baseURL: string): boolean {
+  try {
+    const host = new URL(baseURL.trim()).hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    return host === 'localhost' || host === '::1' || host === '0.0.0.0'
+      || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  } catch { return false; }
+}
+export function isLocalProvider(profile: Pick<ProviderProfile, 'baseURL'> | null | undefined): boolean {
+  return !!profile && isLocalProviderBaseURL(profile.baseURL);
+}
+
 /** Nama secret API key satu profil di backend: `provider:<id>`. */
 export function providerSecretName(profileId: string): string {
   return `provider:${profileId}`;
@@ -500,6 +519,7 @@ function normalizeSession(raw: unknown): Session | null {
     title: asStr(raw.title, 'Sesi baru') || 'Sesi baru',
     harness: asStr(raw.harness, 'builtin') || 'builtin',
     model: asStr(raw.model),
+    ...(typeof raw.draft === 'string' && raw.draft ? { draft: raw.draft.slice(0, 20000) } : {}),
     messages: Array.isArray(raw.messages)
       ? raw.messages.map(normalizeMessage).filter((m): m is Message => !!m) : [],
   };
@@ -554,7 +574,10 @@ function normalizeExtensions(raw: unknown): ExtensionsState {
     vibe: {
       findings: Array.isArray(vibe.findings)
         ? vibe.findings.filter(isObj).map((f) => ({
-            rel: asStr(f.rel), line: asNum(f.line), rule: asStr(f.rule), preview: asStr(f.preview),
+            rel: asStr(f.rel), line: asNum(f.line), rule: asStr(f.rule),
+            // Preview temuan secret tidak pernah disimpan/ditampilkan:
+            // state lama yang terlanjur menyimpan preview dibersihkan di sini.
+            preview: /secret/i.test(asStr(f.rule)) ? '[redacted]' : asStr(f.preview).slice(0, 300),
           }))
         : undefined,
       scannedAt: typeof vibe.scannedAt === 'number' ? vibe.scannedAt : undefined,
@@ -767,6 +790,8 @@ export function normalizeState(raw: unknown): AppState | null {
       extensions: normalizeExtensions(pp.extensions),
       artifacts: (Array.isArray(pp.artifacts) ? pp.artifacts : [])
         .map(normalizeArtifact).filter((a): a is Artifact => !!a).slice(0, 200),
+      openFiles: [...new Set(asStrArr(pp.openFiles).map((f) => f.trim()).filter(Boolean))].slice(0, 30),
+      activeFile: asStr(pp.activeFile),
     };
   }
   return state;
@@ -842,32 +867,47 @@ export function memoryEmbeddingFresh(m: Memory, model: string): boolean {
     && m.embedding.vector.length > 0;
 }
 
-/** Jawaban lokal berbasis aturan (tanpa API key) — selalu dilabeli jujur di UI. */
-export function localReply(prompt: string, ctx: { projectName: string; memories: Memory[]; attachments: Attachment[] }): string {
+/** Jawaban lokal berbasis aturan (tanpa API key) — selalu dilabeli jujur di UI.
+ *  Hanya dipakai bila provider aktif BUKAN provider lokal dan belum ada key;
+ *  provider lokal (Ollama/LM Studio/dll) selalu dipanggil sungguhan. */
+export function localReply(prompt: string, ctx: { projectName: string; memories: Memory[]; attachments: Attachment[] }, lang: Language = 'id'): string {
+  const en = lang === 'en';
   const p = prompt.toLowerCase();
   const lines: string[] = [];
   if (ctx.attachments.length) {
-    lines.push(`Saya membaca ${ctx.attachments.length} file konteks: ${ctx.attachments.map((a) => '`' + a.rel + '`').join(', ')} (${ctx.attachments.reduce((n, a) => n + a.content.split('\n').length, 0)} baris total).`);
+    lines.push(en
+      ? `I read ${ctx.attachments.length} context file(s): ${ctx.attachments.map((a) => '`' + a.rel + '`').join(', ')} (${ctx.attachments.reduce((n, a) => n + a.content.split('\n').length, 0)} lines total).`
+      : `Saya membaca ${ctx.attachments.length} file konteks: ${ctx.attachments.map((a) => '`' + a.rel + '`').join(', ')} (${ctx.attachments.reduce((n, a) => n + a.content.split('\n').length, 0)} baris total).`);
     const todos = ctx.attachments.flatMap((a) => a.content.split('\n').map((l, i) => ({ a: a.rel, i: i + 1, l })).filter((x) => /TODO|FIXME|console\.log/.test(x.l)));
-    if (todos.length) lines.push('Temuan cepat:\n' + todos.slice(0, 6).map((t) => `- ${t.a}:${t.i} — ${t.l.trim().slice(0, 90)}`).join('\n'));
+    if (todos.length) lines.push((en ? 'Quick findings:\n' : 'Temuan cepat:\n') + todos.slice(0, 6).map((t) => `- ${t.a}:${t.i} — ${t.l.trim().slice(0, 90)}`).join('\n'));
   }
-  if (/task|tugas|pecah|backlog|board/.test(p)) {
-    lines.push('Usulan pecahan task (mode lokal):\n1. Tulis acceptance criteria yang bisa diuji\n2. Implementasikan perubahan terkecil yang memenuhi criteria\n3. Jalankan tes/build dan catat hasilnya\n4. Review diff sebelum commit\n\nGunakan tombol **Create Task** untuk mengubah jawaban ini jadi draft task di Backlog.');
-  } else if (/halo|hai|hello|pagi|siang|malam/.test(p)) {
-    lines.push(`Halo! Saya asisten lokal Lexosflow untuk proyek **${ctx.projectName}**. Saya bisa membantu merencanakan task, membaca file yang Anda mention dengan @, dan merangkum konteks memory proyek.`);
-  } else if (/memory|ingat|aturan|house/.test(p)) {
+  if (/task|tugas|pecah|backlog|board|split/.test(p)) {
+    lines.push(en
+      ? 'Suggested task split (local mode):\n1. Write testable acceptance criteria\n2. Implement the smallest change that meets the criteria\n3. Run tests/build and record the result\n4. Review the diff before committing\n\nUse **Create Task** to turn this answer into draft tasks in the Backlog.'
+      : 'Usulan pecahan task (mode lokal):\n1. Tulis acceptance criteria yang bisa diuji\n2. Implementasikan perubahan terkecil yang memenuhi criteria\n3. Jalankan tes/build dan catat hasilnya\n4. Review diff sebelum commit\n\nGunakan tombol **Create Task** untuk mengubah jawaban ini jadi draft task di Backlog.');
+  } else if (/halo|hai|hello|pagi|siang|malam|hi\b/.test(p)) {
+    lines.push(en
+      ? `Hello! I am the local Lexosflow assistant for **${ctx.projectName}**. I can help plan tasks, read files you mention with @, and summarize project memory context.`
+      : `Halo! Saya asisten lokal Lexosflow untuk proyek **${ctx.projectName}**. Saya bisa membantu merencanakan task, membaca file yang Anda mention dengan @, dan merangkum konteks memory proyek.`);
+  } else if (/memory|ingat|aturan|house|remember/.test(p)) {
     lines.push(ctx.memories.length
-      ? 'Memory relevan yang saya pakai:\n' + ctx.memories.map((m) => `- [${m.kind}] ${m.content}`).join('\n')
-      : 'Belum ada memory relevan untuk pertanyaan ini. Tambahkan di menu Memory.');
-  } else if (/error|bug|gagal|rusak/.test(p)) {
-    lines.push('Langkah debug yang disarankan (mode lokal):\n1. Salin pesan error persisnya ke sini atau mention file terkait dengan @\n2. Reproduksi dengan perintah terkecil\n3. Periksa perubahan terakhir di Files → Source Control\n4. Buat task perbaikan dengan criteria yang jelas di Board');
+      ? (en ? 'Relevant memory I used:\n' : 'Memory relevan yang saya pakai:\n') + ctx.memories.map((m) => `- [${m.kind}] ${m.content}`).join('\n')
+      : (en ? 'No relevant memory for this question yet. Add some in the Memory menu.' : 'Belum ada memory relevan untuk pertanyaan ini. Tambahkan di menu Memory.'));
+  } else if (/error|bug|gagal|rusak|fail|broken/.test(p)) {
+    lines.push(en
+      ? 'Suggested debug steps (local mode):\n1. Paste the exact error message here or mention the related file with @\n2. Reproduce with the smallest command\n3. Check recent changes in Files → Source Control\n4. Create a fix task with clear criteria on the Board'
+      : 'Langkah debug yang disarankan (mode lokal):\n1. Salin pesan error persisnya ke sini atau mention file terkait dengan @\n2. Reproduksi dengan perintah terkecil\n3. Periksa perubahan terakhir di Files → Source Control\n4. Buat task perbaikan dengan criteria yang jelas di Board');
   } else {
-    lines.push(`Tentang "${prompt.slice(0, 120)}" — dalam mode lokal saya belum bisa bernalar penuh seperti model AI. Yang bisa saya lakukan sekarang: membaca file via mention @, memakai memory proyek sebagai konteks, dan memecah rencana jadi draft task.`);
+    lines.push(en
+      ? `About "${prompt.slice(0, 120)}" — in local mode I cannot reason fully like an AI model yet. What I can do now: read files via @ mentions, use project memory as context, and split plans into draft tasks.`
+      : `Tentang "${prompt.slice(0, 120)}" — dalam mode lokal saya belum bisa bernalar penuh seperti model AI. Yang bisa saya lakukan sekarang: membaca file via mention @, memakai memory proyek sebagai konteks, dan memecah rencana jadi draft task.`);
   }
-  if (ctx.memories.length && !/memory|ingat/.test(p)) {
-    lines.push('Konteks memory yang relevan: ' + ctx.memories.slice(0, 3).map((m) => m.content.slice(0, 80)).join(' · '));
+  if (ctx.memories.length && !/memory|ingat|remember/.test(p)) {
+    lines.push((en ? 'Relevant memory context: ' : 'Konteks memory yang relevan: ') + ctx.memories.slice(0, 3).map((m) => m.content.slice(0, 80)).join(' · '));
   }
-  lines.push('_Mode lokal (belum ada API key) — isi API key di Settings untuk jawaban model AI, atau pilih harness eksternal._');
+  lines.push(en
+    ? '_Local mode (no API key yet) — add an API key in Settings for AI model answers, use a local provider such as Ollama/LM Studio (no key needed), or pick an external harness._'
+    : '_Mode lokal (belum ada API key) — isi API key di Settings untuk jawaban model AI, pakai provider lokal seperti Ollama/LM Studio (tanpa key), atau pilih harness eksternal._');
   return lines.join('\n\n');
 }
 
@@ -882,15 +922,128 @@ export function splitDraftTasks(text: string): { title: string; description: str
 }
 
 export function estimateTokens(text: string): number { return Math.ceil(text.length / 4); }
-export function fmtTime(ts: number): string {
-  return new Date(ts).toLocaleString('id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
+export function fmtTime(ts: number, lang: Language = 'id'): string {
+  return new Date(ts).toLocaleString(lang === 'en' ? 'en-US' : 'id-ID', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
 }
-export function ageLabel(ts: number): string {
+export function ageLabel(ts: number, lang: Language = 'id'): string {
   const d = Math.floor((now() - ts) / 86400000);
+  if (lang === 'en') {
+    if (d <= 0) return 'today';
+    if (d === 1) return '1 day ago';
+    if (d < 30) return `${d} days ago`;
+    return `${Math.floor(d / 30)} months ago`;
+  }
   if (d <= 0) return 'hari ini';
   if (d === 1) return '1 hari lalu';
   if (d < 30) return `${d} hari lalu`;
   return `${Math.floor(d / 30)} bulan lalu`;
+}
+
+/**
+ * Draft copy-on-write (immer-lite) untuk update state: hanya jalur yang
+ * benar-benar diubah yang di-clone dangkal; cabang lain berbagi referensi
+ * dengan state lama. Menggantikan structuredClone seluruh state pada
+ * setiap update (termasuk per chunk streaming chat), yang mahal untuk
+ * state besar. Mutator tetap menulis draft seperti objek biasa
+ * (push/splice/delete/assign bersarang didukung lewat Proxy).
+ * Catatan: jangan menyimpan referensi draft ke dalam state; salin nilai
+ * primitif/array baru seperti biasa.
+ */
+export function produceState(prev: AppState, fn: (draft: AppState) => void): AppState {
+  interface Node { base: object; copy: object | null; parent: Node | null; key: string | symbol | null }
+  const nodes = new WeakMap<object, Node>();
+  const proxies = new WeakMap<object, object>();
+  const isWrappable = (v: unknown): v is object =>
+    !!v && typeof v === 'object' && (Array.isArray(v)
+      || Object.getPrototypeOf(v) === Object.prototype || Object.getPrototypeOf(v) === null);
+  const ensureCopy = (node: Node): object => {
+    if (node.copy) return node.copy;
+    node.copy = Array.isArray(node.base) ? [...(node.base as unknown[])] : { ...(node.base as object) };
+    if (node.parent && node.key !== null) {
+      const parentCopy = ensureCopy(node.parent) as Record<string | symbol, unknown>;
+      parentCopy[node.key] = node.copy;
+    }
+    return node.copy;
+  };
+  const wrap = (value: object, parent: Node | null, key: string | symbol | null): object => {
+    const existing = proxies.get(value);
+    if (existing) {
+      const n = nodes.get(value);
+      if (n && !n.parent && parent) { n.parent = parent; n.key = key; }
+      return existing;
+    }
+    const node: Node = { base: value, copy: null, parent, key };
+    nodes.set(value, node);
+    const proxy = new Proxy(value, {
+      get(target, prop, receiver) {
+        const source = (node.copy ?? target) as Record<string | symbol, unknown>;
+        const v = Reflect.get(source, prop, receiver);
+        return isWrappable(v) ? wrap(v, node, prop) : v;
+      },
+      set(_target, prop, v) {
+        const copy = ensureCopy(node) as Record<string | symbol, unknown>;
+        copy[prop] = unwrap(v);
+        return true;
+      },
+      deleteProperty(_target, prop) {
+        const copy = ensureCopy(node) as Record<string | symbol, unknown>;
+        delete copy[prop];
+        return true;
+      },
+      has(_target, prop) { return prop in (node.copy ?? node.base); },
+      ownKeys() { return Reflect.ownKeys(node.copy ?? node.base); },
+      getOwnPropertyDescriptor(_target, prop) {
+        const source = node.copy ?? node.base;
+        const desc = Reflect.getOwnPropertyDescriptor(source, prop);
+        if (!desc) return desc;
+        // Proxy atas array: 'length' non-configurable di target.
+        if (Array.isArray(node.base) && prop === 'length') {
+          return { ...desc, value: (source as unknown[]).length };
+        }
+        return { ...desc, configurable: true };
+      },
+    });
+    proxies.set(value, proxy);
+    // Proxy juga dipetakan agar set() mengenali nilai draft.
+    nodes.set(proxy, node);
+    return proxy;
+  };
+  // Nilai yang disimpan ke draft tidak boleh mengandung proxy (mis.
+  // hasil filter/map atas array draft): ganti tiap proxy dengan
+  // salinan/basanya, rekursif, agar state hasil selalu objek polos
+  // (structuredClone/JSON/autosave aman).
+  const unwrap = (v: unknown): unknown => {
+    if (!v || typeof v !== 'object') return v;
+    const node = nodes.get(v as object);
+    if (node) return node.copy ?? node.base;
+    if (Array.isArray(v)) {
+      let changed = false;
+      const out = v.map((item) => {
+        const u = unwrap(item);
+        if (u !== item) changed = true;
+        return u;
+      });
+      return changed ? out : v;
+    }
+    if (isWrappable(v)) {
+      let changed = false;
+      const out: Record<string, unknown> = {};
+      for (const [k, item] of Object.entries(v as Record<string, unknown>)) {
+        const u = unwrap(item);
+        if (u !== item) changed = true;
+        out[k] = u;
+      }
+      return changed ? out : v;
+    }
+    return v;
+  };
+  const rootNode: Node = { base: prev, copy: null, parent: null, key: null };
+  nodes.set(prev, rootNode);
+  const draft = wrap(prev, null, null) as AppState;
+  // wrap() membuat node sendiri untuk root; samakan dengan rootNode.
+  const actualRoot = nodes.get(prev)!;
+  fn(draft);
+  return (actualRoot.copy ?? prev) as AppState;
 }
 
 /** Markdown sangat sederhana (escape dulu) untuk preview .md dan PRD. */

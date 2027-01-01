@@ -6,7 +6,7 @@ import {
 import { useApp } from '../ctx';
 import { bridge, type DirEntry, type SearchHit, type AnalyzeFinding } from '../bridge';
 import { mdToHtml, hashString } from '../state';
-import { Badge, Empty, Field } from './ui';
+import { Badge, Empty, Field, Modal } from './ui';
 // Monaco terbundel lokal (tanpa CDN): pustaka dimuat dinamis saat panel
 // File pertama dibuka agar bundel awal tetap ringan; worker bahasa
 // dibundel Vite lewat ?worker dan hanya dibuat saat bahasanya dipakai.
@@ -189,7 +189,7 @@ function loadMonaco(): Promise<MonacoApi> {
 }
 
 export default function Files() {
-  const { state, project, approve, notify, navigate, openFileRequest, setChatContext, addActivity, registerProjectSwitchGuard } = useApp();
+  const { state, project, per, update, view, approve, notify, navigate, openFileRequest, setChatContext, addActivity, registerProjectSwitchGuard } = useApp();
   const lang = state.settings.language === 'en' ? 'en' : 'id';
   /** Teks dwibahasa lokal komponen ini: tr(indonesia, english). */
   const tr = (id: string, en: string) => (lang === 'en' ? en : id);
@@ -226,35 +226,52 @@ export default function Files() {
   const shownRelRef = useRef<string>('');
   const [monacoReady, setMonacoReady] = useState(false);
   const [monacoError, setMonacoError] = useState('');
+  const [namePrompt, setNamePrompt] = useState<{ kind: 'file' | 'folder' | 'rename'; value: string } | null>(null);
+  // Generasi proyek: hasil async proyek lama tidak pernah menulis UI
+  // proyek baru (race ganti proyek).
+  const genRef = useRef(0);
+  const perRef = useRef(per);
+  perRef.current = per;
+  const restoredRef = useRef('');
+  const pendingJumpRef = useRef<{ rel: string; line: number } | null>(null);
 
   const activeTab = tabs.find((t) => t.rel === activeRel) ?? null;
   tabsRef.current = tabs;
   snippetLang = lang;
 
-  const loadDir = useCallback(async (rel: string) => {
-    if (!project) return;
+  const loadDir = useCallback(async (rel: string, gen = genRef.current, path = project?.path) => {
+    if (!path) return;
     try {
-      const entries = await bridge.listDir(project.path, rel);
+      const entries = await bridge.listDir(path, rel);
+      if (gen !== genRef.current) return; // proyek sudah berganti
       setTree((t) => ({ ...t, [rel]: entries }));
-    } catch (e) { notify(tr(`Gagal membaca folder: ${(e as Error).message}`, `Failed to read folder: ${(e as Error).message}`)); }
+    } catch (e) {
+      if (gen === genRef.current) notify(tr(`Gagal membaca folder: ${(e as Error).message}`, `Failed to read folder: ${(e as Error).message}`));
+    }
   }, [project, notify, lang]);
 
-  const refreshGit = useCallback(async () => {
-    if (!project) return;
+  const refreshGit = useCallback(async (gen = genRef.current, path = project?.path) => {
+    if (!path) return;
+    const stale = () => gen !== genRef.current;
     try {
-      const probe = await bridge.git(project.path, ['rev-parse', '--is-inside-work-tree'], false);
+      const probe = await bridge.git(path, ['rev-parse', '--is-inside-work-tree'], false);
+      if (stale()) return;
       const repo = probe.exit === 0 && probe.stdout.trim() === 'true';
       setIsRepo(repo);
       if (!repo) { setGitStatus([]); return; }
-      const st = await bridge.git(project.path, ['status', '--porcelain'], false);
+      const st = await bridge.git(path, ['status', '--porcelain'], false);
+      if (stale()) return;
       setGitStatus(st.stdout.split('\n').filter(Boolean).map((l) => ({ x: l[0] ?? ' ', y: l[1] ?? ' ', path: l.slice(3).trim() })));
-      const br = await bridge.git(project.path, ['branch'], false);
+      const br = await bridge.git(path, ['branch'], false);
+      if (stale()) return;
       setBranches(br.stdout.split('\n').map((s) => s.trim()).filter(Boolean));
-      const stash = await bridge.git(project.path, ['stash', 'list'], false);
+      const stash = await bridge.git(path, ['stash', 'list'], false);
+      if (stale()) return;
       setStashes(stash.stdout.split('\n').filter(Boolean));
-      const log = await bridge.git(project.path, ['log', '--graph', '--oneline', '--decorate', '-n', '50'], false);
+      const log = await bridge.git(path, ['log', '--graph', '--oneline', '--decorate', '-n', '50'], false);
+      if (stale()) return;
       setGraphLines(log.stdout.split('\n').filter(Boolean));
-    } catch (e) { setIsRepo(null); notify(`Git: ${(e as Error).message}`); }
+    } catch (e) { if (!stale()) { setIsRepo(null); notify(`Git: ${(e as Error).message}`); } }
   }, [project, notify, lang]);
 
   useEffect(() => {
@@ -269,25 +286,107 @@ export default function Files() {
   }, [approve, registerProjectSwitchGuard, lang]);
 
   useEffect(() => {
+    const gen = ++genRef.current;
     setTree({}); setExpanded(new Set([''])); setTabs([]); setActiveRel(''); setSelected('');
     setIsRepo(null); setGitStatus([]); setReview(null); setDiffText(''); setBlameText('');
+    setSearchHits([]); setCommitDetail('');
+    pendingJumpRef.current = null;
+    // Model Monaco proyek lama dibuang agar path sama di proyek lain
+    // tidak tertukar isi/undo-nya.
+    for (const model of modelsRef.current.values()) model.dispose();
+    modelsRef.current.clear();
+    viewStatesRef.current.clear();
+    shownRelRef.current = '';
+    if (editorRef.current?.getModel()) editorRef.current.setModel(null);
     void loadDir(''); void refreshGit();
+    // Pulihkan tab persisten proyek ini (daftar path saja; isi dibaca
+    // ulang dari disk, tab kotor sesi lalu tidak ikut tersimpan).
+    const pid = project?.id ?? '';
+    const path = project?.path;
+    const savedTabs = perRef.current?.openFiles ?? [];
+    const savedActive = perRef.current?.activeFile ?? '';
+    if (!pid || !path || !savedTabs.length) {
+      restoredRef.current = pid;
+    } else {
+      void (async () => {
+        const restored: Tab[] = [];
+        let missing = 0;
+        for (const rel of savedTabs) {
+          try {
+            const f = await bridge.readFile(path, rel);
+            restored.push({ rel, content: f.content, saved: f.content });
+          } catch { missing++; }
+          if (gen !== genRef.current) return;
+        }
+        if (gen !== genRef.current) return;
+        restoredRef.current = pid;
+        setTabs((ts) => {
+          const merged = [...ts];
+          for (const t of restored) if (!merged.some((x) => x.rel === t.rel)) merged.push(t);
+          return merged;
+        });
+        setActiveRel((cur) => cur || (restored.some((t) => t.rel === savedActive) ? savedActive : restored[0]?.rel ?? ''));
+        if (missing) notify(tr(`${missing} tab tersimpan tidak ditemukan lagi di disk dan dilewati.`, `${missing} saved tab(s) no longer exist on disk and were skipped.`));
+      })();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [project?.id]);
 
-  const openFile = useCallback(async (rel: string) => {
+  /* Simpan daftar tab terbuka per proyek (setelah pemulihan selesai,
+     agar daftar lama tidak tertimpa tab kosong saat mount). */
+  useEffect(() => {
+    if (!project || restoredRef.current !== project.id) return;
+    const rels = tabs.map((t) => t.rel);
+    const cur = perRef.current;
+    if (cur && (cur.openFiles ?? []).join('\n') === rels.join('\n') && (cur.activeFile ?? '') === activeRel) return;
+    update((d) => {
+      const pp = d.perProject[project.id];
+      if (pp) { pp.openFiles = rels; pp.activeFile = activeRel; }
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [tabs, activeRel, project?.id]);
+
+  const tryJump = useCallback(() => {
+    const jump = pendingJumpRef.current;
+    const editor = editorRef.current;
+    if (!jump || !editor) return;
+    if (shownRelRef.current !== jump.rel) return;
+    const model = modelsRef.current.get(jump.rel);
+    if (!model) return;
+    const line = Math.min(Math.max(1, jump.line), model.getLineCount());
+    editor.setPosition({ lineNumber: line, column: 1 });
+    editor.revealLineInCenter(line);
+    editor.focus();
+    pendingJumpRef.current = null;
+  }, []);
+  useEffect(() => {
+    const raf = requestAnimationFrame(() => tryJump());
+    return () => cancelAnimationFrame(raf);
+  }, [activeRel, tabs, monacoReady, tryJump]);
+
+  const openFile = useCallback(async (rel: string, line?: number) => {
     if (!project) return;
+    const gen = genRef.current;
+    const path = project.path;
     setSelected(rel);
-    if (tabs.some((t) => t.rel === rel)) { setActiveRel(rel); return; }
-    try {
-      const f = await bridge.readFile(project.path, rel);
-      setTabs((ts) => [...ts, { rel, content: f.content, saved: f.content }]);
+    if (line) pendingJumpRef.current = { rel, line };
+    if (tabsRef.current.some((t) => t.rel === rel)) {
       setActiveRel(rel);
-    } catch (e) { notify(tr(`Gagal membuka ${rel}: ${(e as Error).message}`, `Failed to open ${rel}: ${(e as Error).message}`)); }
-  }, [project, tabs, notify, lang]);
+      requestAnimationFrame(() => tryJump());
+      return;
+    }
+    try {
+      const f = await bridge.readFile(path, rel);
+      if (gen !== genRef.current) return; // proyek berganti saat membaca
+      setTabs((ts) => (ts.some((t) => t.rel === rel) ? ts : [...ts, { rel, content: f.content, saved: f.content }]));
+      setActiveRel(rel);
+    } catch (e) {
+      if (gen === genRef.current) notify(tr(`Gagal membuka ${rel}: ${(e as Error).message}`, `Failed to open ${rel}: ${(e as Error).message}`));
+    }
+  }, [project, notify, lang, tryJump]);
 
   useEffect(() => {
-    if (openFileRequest) void openFile(openFileRequest.rel);
+    if (openFileRequest) void openFile(openFileRequest.rel, openFileRequest.line);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openFileRequest?.nonce]);
 
@@ -302,12 +401,18 @@ export default function Files() {
     // Isi model Monaco adalah yang terbaru (state React bisa tertinggal
     // satu render bila Ctrl+S ditekan tepat setelah mengetik).
     const content = modelsRef.current.get(activeTab.rel)?.getValue() ?? activeTab.content;
+    const gen = genRef.current;
+    const path = project.path;
+    const rel = activeTab.rel;
     try {
-      await bridge.writeFile(project.path, activeTab.rel, content);
-      setTabs((ts) => ts.map((t) => t.rel === activeTab.rel ? { ...t, content, saved: content, diskChanged: false } : t));
-      notify(tr(`Tersimpan: ${activeTab.rel}`, `Saved: ${activeTab.rel}`));
-      void refreshGit();
-    } catch (e) { notify(tr(`Gagal menyimpan: ${(e as Error).message}`, `Failed to save: ${(e as Error).message}`)); }
+      await bridge.writeFile(path, rel, content);
+      if (gen !== genRef.current) return; // tersimpan di proyek asal; UI proyek baru tidak disentuh
+      setTabs((ts) => ts.map((t) => t.rel === rel ? { ...t, content, saved: content, diskChanged: false } : t));
+      notify(tr(`Tersimpan: ${rel}`, `Saved: ${rel}`));
+      void refreshGit(gen, path);
+    } catch (e) {
+      if (gen === genRef.current) notify(tr(`Gagal menyimpan: ${(e as Error).message}`, `Failed to save: ${(e as Error).message}`));
+    }
   }, [project, activeTab, notify, refreshGit, approve, lang]);
 
   const sendToChat = useCallback(() => {
@@ -332,13 +437,16 @@ export default function Files() {
   themeRef.current = state.settings.theme;
 
   useEffect(() => {
+    // Keep-alive: pintasan Files HANYA aktif saat view Files tampil,
+    // tidak mencuri Ctrl+S di Chat/Settings/dll.
+    if (view !== 'files') return;
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); void saveActive(); }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'l') { e.preventDefault(); sendToChat(); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [saveActive, sendToChat]);
+  }, [saveActive, sendToChat, view]);
 
   /**
    * Samakan model Monaco dengan tab: model dibuat per tab (agar saran kata
@@ -485,47 +593,91 @@ export default function Files() {
   const parentOf = (rel: string) => rel.includes('/') ? rel.slice(0, rel.lastIndexOf('/')) : '';
   const selectedDir = selected && tree[parentOf(selected)]?.find((e) => e.rel === selected)?.isDir ? selected : parentOf(selected);
 
-  /** Mengembalikan true hanya bila operasi disk sukses; gagal dilaporkan gagal. */
+  /** Mengembalikan true hanya bila operasi disk sukses; gagal dilaporkan gagal.
+   *  Path+generasi ditangkap di awal: operasi selalu mengenai proyek asal,
+   *  dan UI proyek lain tidak disentuh bila pengguna berganti proyek. */
   const fileOp = async (op: string, rel: string, rel2 = ''): Promise<boolean> => {
+    const gen = genRef.current;
+    const path = project.path;
     try {
-      await bridge.fileOp(op, project.path, rel, rel2);
-      await loadDir(parentOf(rel));
-      if (rel2) await loadDir(parentOf(rel2));
-      void refreshGit();
+      await bridge.fileOp(op, path, rel, rel2);
+      if (gen !== genRef.current) return true;
+      await loadDir(parentOf(rel), gen, path);
+      if (rel2) await loadDir(parentOf(rel2), gen, path);
+      void refreshGit(gen, path);
       return true;
     } catch (e) {
-      notify(tr(`Operasi gagal: ${(e as Error).message}`, `Operation failed: ${(e as Error).message}`));
+      if (gen === genRef.current) notify(tr(`Operasi gagal: ${(e as Error).message}`, `Operation failed: ${(e as Error).message}`));
       return false;
     }
   };
-  const newFile = async () => {
-    const name = window.prompt(tr('Nama file baru (relatif folder terpilih)', 'New file name (relative to the selected folder)'), tr('baru.txt', 'new.txt'));
-    if (!name?.trim()) return;
-    const rel = selectedDir ? `${selectedDir}/${name.trim()}` : name.trim();
-    if (await fileOp('newfile', rel)) await openFile(rel);
+  const validRelName = (name: string, allowSlash: boolean): string | null => {
+    const v = name.trim().replace(/\\/g, '/');
+    if (!v || v.startsWith('/') || /^[a-zA-Z]:/.test(v)) return null;
+    if (!allowSlash && v.includes('/')) return null;
+    if (v.split('/').some((seg) => !seg || seg === '.' || seg === '..')) return null;
+    return v;
   };
-  const newFolder = async () => {
-    const name = window.prompt(tr('Nama folder baru', 'New folder name'), tr('folder-baru', 'new-folder'));
-    if (!name?.trim()) return;
-    const rel = selectedDir ? `${selectedDir}/${name.trim()}` : name.trim();
-    if (await fileOp('mkdir', rel)) await loadDir(selectedDir);
+  const newFile = () => setNamePrompt({ kind: 'file', value: tr('baru.txt', 'new.txt') });
+  const newFolder = () => setNamePrompt({ kind: 'folder', value: tr('folder-baru', 'new-folder') });
+  const renameSel = () => {
+    if (selected) setNamePrompt({ kind: 'rename', value: selected.split('/').pop() ?? selected });
   };
-  const renameSel = async () => {
+  const submitNamePrompt = async () => {
+    if (!namePrompt) return;
+    const { kind } = namePrompt;
+    const name = validRelName(namePrompt.value, kind !== 'rename');
+    if (!name) {
+      notify(tr('Nama tidak valid: tanpa path absolut, tanpa "..", dan rename tanpa "/".', 'Invalid name: no absolute paths, no "..", and rename takes no "/".'));
+      return;
+    }
+    setNamePrompt(null);
+    if (kind === 'file') {
+      const rel = selectedDir ? `${selectedDir}/${name}` : name;
+      if (await fileOp('newfile', rel)) await openFile(rel);
+      return;
+    }
+    if (kind === 'folder') {
+      const rel = selectedDir ? `${selectedDir}/${name}` : name;
+      if (await fileOp('mkdir', rel)) await loadDir(selectedDir);
+      return;
+    }
+    // rename
     if (!selected) return;
-    const name = window.prompt(tr('Nama baru', 'New name'), selected.split('/').pop());
-    if (!name?.trim()) return;
-    const rel2 = parentOf(selected) ? `${parentOf(selected)}/${name.trim()}` : name.trim();
-    if (!(await fileOp('rename', selected, rel2))) return; // gagal: UI tidak berubah
-    const remap = (rel: string) => (rel === selected ? rel2
-      : rel.startsWith(selected + '/') ? rel2 + rel.slice(selected.length) : rel);
-    // Path tab (termasuk di dalam folder yang di-rename) mengikuti nama baru.
+    const from = selected;
+    const rel2 = parentOf(from) ? `${parentOf(from)}/${name}` : name;
+    if (rel2 === from) return;
+    if (!(await fileOp('rename', from, rel2))) return; // gagal: UI tidak berubah
+    const remap = (rel: string) => (rel === from ? rel2
+      : rel.startsWith(from + '/') ? rel2 + rel.slice(from.length) : rel);
+    // Semua referensi path mengikuti nama baru: tab, tree (kunci DAN
+    // entri di dalamnya), expanded, model Monaco, hasil search, git.
     setTabs((ts) => ts.map((t) => ({ ...t, rel: remap(t.rel) })));
     setActiveRel((r) => remap(r));
     setSelected(rel2);
     setExpanded((prev) => new Set([...prev].map(remap)));
-    setTree((prev) => Object.fromEntries(Object.entries(prev).map(([k, v]) => [remap(k), v])));
+    setTree((prev) => Object.fromEntries(Object.entries(prev).map(([k, v]) => [
+      remap(k),
+      v.map((e) => ({ ...e, rel: remap(e.rel), name: e.rel === from ? name : e.name })),
+    ])));
+    for (const [rel, model] of [...modelsRef.current]) {
+      const next = remap(rel);
+      if (next !== rel) {
+        modelsRef.current.delete(rel);
+        modelsRef.current.set(next, model);
+        const m = monacoRef.current;
+        if (m) m.editor.setModelLanguage(model, languageOf(next));
+        const vs = viewStatesRef.current.get(rel);
+        viewStatesRef.current.delete(rel);
+        if (vs) viewStatesRef.current.set(next, vs);
+      }
+    }
+    if (shownRelRef.current) shownRelRef.current = remap(shownRelRef.current);
+    if (pendingJumpRef.current) pendingJumpRef.current = { ...pendingJumpRef.current, rel: remap(pendingJumpRef.current.rel) };
+    setSearchHits((hits) => hits.map((h) => ({ ...h, rel: remap(h.rel) })));
+    setGitStatus((gs) => gs.map((g) => ({ ...g, path: remap(g.path) })));
     setReview((r) => (r && remap(r.rel) !== r.rel ? { ...r, rel: remap(r.rel) } : r));
-    notify(tr(`Ubah nama berhasil: ${selected} → ${rel2}`, `Rename succeeded: ${selected} → ${rel2}`));
+    notify(tr(`Ubah nama berhasil: ${from} → ${rel2}`, `Rename succeeded: ${from} → ${rel2}`));
   };
   const deleteSel = async () => {
     if (!selected) return;
@@ -568,13 +720,15 @@ export default function Files() {
    * tab kotor ditandai berubah-di-disk agar Simpan tidak menimpa diam-diam.
    */
   const refreshTabsFromDisk = async (reason: string) => {
+    const gen = genRef.current;
+    const path = project.path;
     const current = tabsRef.current;
     if (!current.length) return;
     const updates = new Map<string, Tab>();
     let reloaded = 0; let warned = 0;
     for (const t of current) {
       try {
-        const f = await bridge.readFile(project.path, t.rel);
+        const f = await bridge.readFile(path, t.rel);
         if (t.content === t.saved) {
           if (f.content !== t.saved) reloaded++;
           updates.set(t.rel, { ...t, content: f.content, saved: f.content, diskChanged: false });
@@ -587,6 +741,7 @@ export default function Files() {
         else updates.set(t.rel, { ...t, diskChanged: true });
       }
     }
+    if (gen !== genRef.current) return;
     setTabs((ts) => ts.map((t) => updates.get(t.rel) ?? t));
     if (reloaded) notify(tr(`${reason}: ${reloaded} tab dimuat ulang dari disk.`, `${reason}: ${reloaded} tabs reloaded from disk.`));
     if (warned) notify(tr(`${reason}: ${warned} tab berubah di disk — periksa sebelum Simpan menimpa.`, `${reason}: ${warned} tabs changed on disk — check before Save overwrites them.`));
@@ -662,11 +817,16 @@ export default function Files() {
 
   const runSearch = async () => {
     if (!searchQ.trim()) return;
+    const gen = genRef.current;
+    const path = project.path;
     setSearchState('loading'); setSearchError('');
     try {
-      setSearchHits(await bridge.searchFiles(project.path, searchQ.trim(), 'content'));
+      const hits = await bridge.searchFiles(path, searchQ.trim(), 'content');
+      if (gen !== genRef.current) return;
+      setSearchHits(hits);
       setSearchState('done');
     } catch (e) {
+      if (gen !== genRef.current) return;
       setSearchHits([]);
       setSearchError((e as Error).message);
       setSearchState('error');
@@ -741,15 +901,13 @@ export default function Files() {
         <div className="editor-tabs">
           {tabs.map((t) => (
             <span key={t.rel} className={`editor-tab${t.rel === activeRel ? ' active' : ''}`}
-              role="button" tabIndex={0}
-              aria-label={tr(`Buka tab ${t.rel}${t.content !== t.saved ? ' (belum disimpan)' : ''}${t.diskChanged ? ' (berubah di disk)' : ''}`, `Open tab ${t.rel}${t.content !== t.saved ? ' (unsaved)' : ''}${t.diskChanged ? ' (changed on disk)' : ''}`)}
-              onKeyDown={(e) => {
-                if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                  e.preventDefault(); setActiveRel(t.rel);
-                }
-              }}
               onClick={() => setActiveRel(t.rel)}>
-              {t.rel.split('/').pop()}{t.content !== t.saved ? ' ●' : ''}
+              <button type="button" className="link-btn"
+                aria-label={tr(`Buka tab ${t.rel}${t.content !== t.saved ? ' (belum disimpan)' : ''}${t.diskChanged ? ' (berubah di disk)' : ''}`, `Open tab ${t.rel}${t.content !== t.saved ? ' (unsaved)' : ''}${t.diskChanged ? ' (changed on disk)' : ''}`)}
+                aria-current={t.rel === activeRel ? 'true' : undefined}
+                onClick={(e) => { e.stopPropagation(); setActiveRel(t.rel); }}>
+                {t.rel.split('/').pop()}{t.content !== t.saved ? ' ●' : ''}
+              </button>
               {t.diskChanged && <Badge tone="warn">{tr('berubah di disk', 'changed on disk')}</Badge>}
               <button className="icon-btn" aria-label={tr(`Tutup ${t.rel}`, `Close ${t.rel}`)} onClick={async (e) => {
                 e.stopPropagation();
@@ -815,11 +973,11 @@ export default function Files() {
               <div className="row">
                 <Search size={15} />
                 <input className="grow" aria-label={tr('Cari isi proyek', 'Search project content')} placeholder={tr('Cari isi proyek…', 'Search project content…')} value={searchQ}
-                  onChange={(e) => setSearchQ(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void runSearch()} />
+                  onChange={(e) => setSearchQ(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) void runSearch(); }} />
                 <button className="btn btn-small btn-accent" onClick={() => void runSearch()}>{tr('Cari', 'Search')}</button>
               </div>
               {searchHits.map((h, i) => (
-                <button key={i} className="search-hit" onClick={() => void openFile(h.rel)}>
+                <button key={i} className="search-hit" onClick={() => void openFile(h.rel, h.line)}>
                   <span className="mono">{h.rel}{h.line ? `:${h.line}` : ''}</span> <span className="hint">{h.preview}</span>
                 </button>
               ))}
@@ -951,6 +1109,28 @@ export default function Files() {
           )}
         </div>
       </section>
+
+      {namePrompt && (
+        <Modal title={namePrompt.kind === 'file'
+          ? tr('Nama file baru (relatif folder terpilih)', 'New file name (relative to the selected folder)')
+          : namePrompt.kind === 'folder' ? tr('Nama folder baru', 'New folder name')
+          : tr('Nama baru', 'New name')}
+          onClose={() => setNamePrompt(null)}>
+          <Field label={tr('Nama', 'Name')}>
+            <input autoFocus className="mono" value={namePrompt.value}
+              aria-label={tr('Nama', 'Name')}
+              onChange={(e) => setNamePrompt({ ...namePrompt, value: e.target.value })}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) void submitNamePrompt();
+              }} />
+          </Field>
+          <div className="row-end">
+            <button className="btn" onClick={() => setNamePrompt(null)}>{tr('Batal', 'Cancel')}</button>
+            <button className="btn btn-accent" disabled={!namePrompt.value.trim()}
+              onClick={() => void submitNamePrompt()}>{tr('Simpan', 'Save')}</button>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }

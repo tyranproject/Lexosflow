@@ -329,7 +329,7 @@ func TestGenerateImageErrorHTTPDanValidasi(t *testing.T) {
 	}
 }
 
-func TestGenerateImageRedirectLintasHostMembuangHeaderAuth(t *testing.T) {
+func TestGenerateImageRedirectDitolak(t *testing.T) {
 	var gotAuth, gotXKey string
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
@@ -346,8 +346,8 @@ func TestGenerateImageRedirectLintasHostMembuangHeaderAuth(t *testing.T) {
 	res := NewClient().GenerateImage(context.Background(), ImageRequest{
 		BaseURL: origin.URL + "/v1", Model: "model-gambar", Prompt: "kucing",
 	}, "sk-rahasia")
-	if !res.OK {
-		t.Fatalf("GenerateImage lewat redirect gagal: %+v", res)
+	if res.OK || !strings.Contains(res.Message, "redirect provider ditolak") {
+		t.Fatalf("GenerateImage redirect ber-body harus ditolak: %+v", res)
 	}
 	if gotAuth != "" || gotXKey != "" {
 		t.Fatalf("header auth bocor ke host redirect: Authorization=%q x-api-key=%q", gotAuth, gotXKey)

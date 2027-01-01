@@ -239,7 +239,7 @@ export const bridge = {
 
   async appInfo(): Promise<AppInfo> {
     if (isWails()) return parse(await app().AppInfo(), {} as AppInfo);
-    return { version: '2.6.1-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
+    return { version: '2.7.0-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
       shells: [{ id: 'bash', label: 'bash (simulasi)', available: true }, { id: 'powershell', label: 'PowerShell (simulasi)', available: true }, { id: 'cmd', label: 'CMD (simulasi)', available: false }] };
   },
   async getState(): Promise<string> {
@@ -600,7 +600,7 @@ export const bridge = {
     if (isWails()) return parse(await app().CheckUpdate(url), { ok: false, message: 'Tidak ada respons', updateAvailable: false });
     if (!url) return { ok: false, message: '[simulasi] URL update kosong — pemeriksaan nonaktif di pratinjau.', updateAvailable: false };
     await delay(300);
-    return { ok: true, latest: '2.6.1', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
+    return { ok: true, latest: '2.7.0', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
   },
   async listModels(baseURL: string, providerId: string): Promise<{ ok: boolean; models: string[]; message: string }> {
     if (isWails()) return parse(await app().ListModels(baseURL, providerId), { ok: false, models: [] as string[], message: 'Tidak ada respons' });

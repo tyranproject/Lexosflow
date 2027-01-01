@@ -8,7 +8,7 @@ import { useApp } from '../ctx';
 import { bridge, type ChatEvent, type ChatProgressAction, type ProcEvent, type SearchHit } from '../bridge';
 import {
   uid, now, estimateTokens, houseRules, relevantMemories, localReply, splitDraftTasks,
-  newTask, activeModel, activeProvider, harnessLabel, hashString,
+  newTask, activeModel, activeProvider, harnessLabel, hashString, isLocalProvider,
   type Artifact, type Attachment, type Effort, type Message, type ProviderProfile, type Session,
 } from '../state';
 import { t, type Lang } from '../i18n';
@@ -205,27 +205,25 @@ function progressLabel(lang: Lang, p: LiveProgress): string {
   return p.step > 0 ? t(lang, 'chat.progressStep', { step: p.step, action }) : action;
 }
 
-/** Batas baris diff yang dirender di modal persetujuan tulis. */
-const WRITE_DIFF_MAX_LINES = 2000;
 /** Diff/pratinjau isi monospace yang bisa di-scroll; baris + hijau,
- * - merah, @@ penanda hunk. Semua teks di-escape React. */
+ * - merah, @@ penanda hunk. SELALU utuh: persetujuan tidak boleh buta.
+ * Diff sangat panjang dirender sebagai teks polos (tetap utuh) agar
+ * ribuan span tidak membuat modal macet. Semua teks di-escape React. */
 function WriteDiff({ diff, lang }: { diff: string; lang: Lang }) {
   const lines = diff.split('\n');
-  const shown = lines.slice(0, WRITE_DIFF_MAX_LINES);
+  const colored = lines.length <= 2000;
   return (
     <>
-      <pre className="write-diff" aria-label={t(lang, 'chat.writeDiffLabel')}>
-        {shown.map((line, i) => (
+      <pre className="write-diff" aria-label={t(lang, 'chat.writeDiffLabel')} tabIndex={0}>
+        {colored ? lines.map((line, i) => (
           <span key={i} className={
             line.startsWith('+') && !line.startsWith('+++') ? 'diff-add'
               : line.startsWith('-') && !line.startsWith('---') ? 'diff-del'
                 : line.startsWith('@@') ? 'diff-hunk' : undefined
           }>{line || ' '}{'\n'}</span>
-        ))}
+        )) : diff}
       </pre>
-      {lines.length > shown.length && (
-        <p className="hint">{t(lang, 'chat.writeDiffTruncated', { count: shown.length })}</p>
-      )}
+      <p className="hint">{t(lang, 'chat.writeDiffTruncated', { count: lines.length })}</p>
     </>
   );
 }
@@ -575,6 +573,10 @@ export default function Chat() {
   const [artifactId, setArtifactId] = useState<string | null>(null);
   const [artifactListOpen, setArtifactListOpen] = useState(false);
   const [liveProgress, setLiveProgress] = useState<LiveProgress | null>(null);
+  const [renameTarget, setRenameTarget] = useState<{ id: string; title: string } | null>(null);
+  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const inputRef = useRef('');
+  inputRef.current = input;
   const [sensitiveQueue, setSensitiveQueue] = useState<SensitiveRequest[]>([]);
   const [sensitiveDeciding, setSensitiveDeciding] = useState(false);
   const [writeQueue, setWriteQueue] = useState<WriteRequest[]>([]);
@@ -601,6 +603,9 @@ export default function Chat() {
   const model = (profile?.model ?? '').trim() || activeModel(state.settings);
   const harness = state.settings.harness || 'builtin';
   const effort = state.settings.effort;
+  // Provider lokal (Ollama/LM Studio/dll) dipanggil sungguhan tanpa key;
+  // mode lokal template hanya untuk provider remote tanpa key.
+  const canCallProvider = hasKey || isLocalProvider(profile);
   const recentModels = state.settings.recentModels ?? [];
   const artifacts: Artifact[] = per?.artifacts ?? [];
   const sessionArtifacts = session ? artifacts.filter((a) => a.sessionId === session.id) : [];
@@ -608,6 +613,16 @@ export default function Chat() {
 
   useEffect(() => { threadRef.current?.scrollTo({ top: threadRef.current.scrollHeight }); },
     [session?.messages.length, busy, liveProgress?.step, liveProgress?.action, liveProgress?.detail]);
+  /* Draft composer per sesi: dimuat saat sesi berganti, disimpan
+     ter-debounce saat mengetik, dibersihkan setelah terkirim. */
+  const sessionIdForDraft = session?.id;
+  useEffect(() => {
+    if (!sessionIdForDraft) return;
+    const s = per?.sessions.find((x) => x.id === sessionIdForDraft);
+    setInput(s?.draft ?? '');
+    setMentionHits([]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionIdForDraft]);
   useEffect(() => {
     if (chatContext) {
       setChips((c) => [...c.filter((x) => x.rel !== chatContext.rel), chatContext]);
@@ -710,15 +725,32 @@ export default function Chat() {
     } finally { setModelLoading(false); }
   };
 
-  const newSession = () => update((d) => {
-    const pp = d.perProject[project.id];
-    const s: Session = { id: uid(), title: t(lang, 'chat.newSessionTitle'), harness: d.settings.harness, model, messages: [] };
-    pp.sessions.unshift(s); pp.activeSessionId = s.id;
-  });
-  const renameSession = (s: Session) => {
-    const title = window.prompt(t(lang, 'chat.renamePrompt'), s.title);
-    if (title?.trim()) update((d) => { const x = d.perProject[project.id].sessions.find((y) => y.id === s.id); if (x) x.title = title.trim(); });
+  const flushDraft = (sessionId: string, value: string) => {
+    if (draftTimerRef.current) { clearTimeout(draftTimerRef.current); draftTimerRef.current = null; }
+    update((d) => {
+      const s = d.perProject[project.id]?.sessions.find((x) => x.id === sessionId);
+      if (s) s.draft = value ? value : undefined;
+    });
   };
+  const scheduleDraftSave = (value: string) => {
+    if (draftTimerRef.current) clearTimeout(draftTimerRef.current);
+    const sid = session.id;
+    draftTimerRef.current = setTimeout(() => flushDraft(sid, value), 500);
+  };
+  const switchSession = (s: Session) => {
+    if (s.id === session.id) return;
+    flushDraft(session.id, inputRef.current);
+    update((d) => { d.perProject[project.id].activeSessionId = s.id; });
+  };
+  const newSession = () => {
+    flushDraft(session.id, inputRef.current);
+    update((d) => {
+      const pp = d.perProject[project.id];
+      const s: Session = { id: uid(), title: t(lang, 'chat.newSessionTitle'), harness: d.settings.harness, model, messages: [] };
+      pp.sessions.unshift(s); pp.activeSessionId = s.id;
+    });
+  };
+  const renameSession = (s: Session) => setRenameTarget({ id: s.id, title: s.title });
   const deleteSession = async (s: Session) => {
     if (!(await approve(t(lang, 'chat.deleteSessionTitle'),
       t(lang, 'chat.deleteSessionBody', { title: s.title, count: s.messages.length })))) return;
@@ -754,6 +786,7 @@ export default function Chat() {
 
   const onInputChange = async (v: string) => {
     setInput(v);
+    scheduleDraftSave(v);
     const m = /@([\w./-]*)$/.exec(v);
     if (m) {
       try { setMentionHits((await bridge.searchFiles(project.path, m[1], 'name')).slice(0, 8)); }
@@ -762,7 +795,9 @@ export default function Chat() {
   };
   const pickMention = async (rel: string) => {
     setMentionHits([]);
-    setInput((v) => v.replace(/@[\w./-]*$/, ''));
+    const nextInput = inputRef.current.replace(/@[\w./-]*$/, '');
+    setInput(nextInput);
+    scheduleDraftSave(nextInput);
     try {
       const f = await bridge.readFile(project.path, rel);
       const truncated = f.content.length > EXTRACT_TEXT_MAX;
@@ -920,6 +955,7 @@ export default function Chat() {
     }
     if (appendUser) {
       setInput('');
+      flushDraft(session.id, '');
       setImageMode(false);
       appendMsg({ id: uid(), role: 'user', content: prompt, ts: now() });
       if (isDefaultTitle(session.title)) patchSession((s) => { s.title = prompt.slice(0, 42); });
@@ -927,7 +963,7 @@ export default function Chat() {
     update((d) => recordRecent(d, providerId, model));
     const replyId = uid();
     appendMsg({ id: replyId, role: 'assistant', content: '…', ts: now() });
-    if (bridge.isWails() && !hasKey) {
+    if (bridge.isWails() && !canCallProvider) {
       patchMsg(replyId, (m) => { m.content = t(lang, 'image.noKey'); });
       return;
     }
@@ -963,12 +999,12 @@ export default function Chat() {
       return;
     }
     if (!text && !chips.length && !imageChips.length && !fileChips.length) return;
-    if (harness === 'builtin' && hasKey && !model) {
+    if (harness === 'builtin' && canCallProvider && !model) {
       setComposerMsg(t(lang, 'chat.emptyModel'));
       return;
     }
     setComposerMsg('');
-    setInput(''); setMentionHits([]);
+    setInput(''); flushDraft(session.id, ''); setMentionHits([]);
     const attachments = chips; setChips([]);
     const images = imageChips; setImageChips([]);
     const unreadable = fileChips; setFileChips([]);
@@ -998,7 +1034,7 @@ export default function Chat() {
         if (used.some((u) => u.id === m.id)) { m.uses += 1; m.lastUsedAt = now(); }
       }
     });
-    if (harness === 'builtin' && hasKey) update((d) => recordRecent(d, providerId, model));
+    if (harness === 'builtin' && canCallProvider) update((d) => recordRecent(d, providerId, model));
     if (opts.appendUser) {
       appendMsg({
         id: uid(), role: 'user', content: promptText, ts: now(),
@@ -1042,22 +1078,44 @@ export default function Chat() {
         activeRunId = id;
         stopRef.current = { id, kind: 'harness' };
         patchMsg(replyId, (m) => { m.content = ''; });
+        let harnessBuf = '';
+        let harnessTimer: ReturnType<typeof setTimeout> | null = null;
+        const flushHarness = () => {
+          if (harnessTimer) { clearTimeout(harnessTimer); harnessTimer = null; }
+          if (!harnessBuf) return;
+          const text = harnessBuf; harnessBuf = '';
+          patchMsg(replyId, (m) => { m.content += text; });
+        };
         const off = bridge.onEvent(`harness:${id}`, (data) => {
           const ev = data as ProcEvent;
           if (stoppedIds.current.has(id)) { off(); return; }
           if (stopRef.current?.id !== id) { off(); return; }
-          if (ev.type === 'exit') { off(); stopRef.current = null; setBusy(false); patchMsg(replyId, (m) => { m.content += `\n\n${t(lang, 'chat.harnessDone', { code: ev.exit ?? 0 })}`; }); }
-          else if (ev.data) patchMsg(replyId, (m) => { m.content += ev.data + '\n'; });
+          if (ev.type === 'exit') { flushHarness(); off(); stopRef.current = null; setBusy(false); patchMsg(replyId, (m) => { m.content += `\n\n${t(lang, 'chat.harnessDone', { code: ev.exit ?? 0 })}`; }); }
+          else if (ev.data) {
+            harnessBuf += ev.data + '\n';
+            if (harnessBuf.length > 600) flushHarness();
+            else if (!harnessTimer) harnessTimer = setTimeout(flushHarness, 90);
+          }
         });
         await bridge.runHarness(id, template, fullPrompt, project.path);
         return;
       }
-      if (hasKey) {
+      if (canCallProvider) {
         const id = uid();
         activeRunId = id;
         stopRef.current = { id, kind: 'chat' };
         patchMsg(replyId, (m) => { m.content = ''; });
         let errorReported = false;
+        // Chunk streaming dibatch (~90ms / 600 char) agar update state
+        // tidak terjadi per chunk kecil dari provider.
+        let chunkBuf = '';
+        let chunkTimer: ReturnType<typeof setTimeout> | null = null;
+        const flushChunks = () => {
+          if (chunkTimer) { clearTimeout(chunkTimer); chunkTimer = null; }
+          if (!chunkBuf) return;
+          const text = chunkBuf; chunkBuf = '';
+          patchMsg(replyId, (m) => { m.content += text; });
+        };
         const clearLive = () => {
           setLiveProgress((p) => (p?.chatId === id ? null : p));
           setSensitiveQueue((q) => q.filter((r) => r.chatId !== id));
@@ -1073,6 +1131,7 @@ export default function Chat() {
           });
         };
         const reportStreamError = (message: string) => {
+          flushChunks();
           clearLive();
           if (errorReported || stoppedIds.current.has(id)) return;
           errorReported = true;
@@ -1087,7 +1146,11 @@ export default function Chat() {
           const ev = data as ChatEvent;
           if (stoppedIds.current.has(id)) { off(); return; }
           if (stopRef.current?.id !== id) { off(); return; }
-          if (ev.type === 'chunk' && ev.data) patchMsg(replyId, (m) => { m.content += ev.data; });
+          if (ev.type === 'chunk' && ev.data) {
+            chunkBuf += ev.data;
+            if (chunkBuf.length > 600) flushChunks();
+            else if (!chunkTimer) chunkTimer = setTimeout(flushChunks, 90);
+          }
           if (ev.type === 'progress') {
             // Langkah nyata dari backend menggantikan skeleton generik.
             setLiveProgress({
@@ -1120,6 +1183,7 @@ export default function Chat() {
             reportStreamError(ev.data || tr(lang, 'Koneksi streaming ke provider terputus.', 'The streaming connection to the provider was interrupted.'));
           }
           if (ev.type === 'done') {
+            flushChunks();
             saveContextMeta(ev.filesRead, ev.filesChanged, ev.contextMode);
             clearLive();
             if (ev.note) patchSession((sess) => { sess.messages.push({ id: uid(), role: 'system', content: ev.note as string, ts: now() }); });
@@ -1149,11 +1213,11 @@ export default function Chat() {
         } catch (e) {
           if (!stoppedIds.current.has(id)) reportStreamError((e as Error).message);
           else patchMsg(replyId, (m) => { if (!m.content.trim() || m.content === '…') m.content = t(lang, 'chat.stoppedNoAnswer'); });
-        } finally { off(); clearLive(); }
+        } finally { flushChunks(); off(); clearLive(); }
       } else {
         await new Promise((r) => setTimeout(r, 350));
         const answer = (brainstorm ? t(lang, 'chat.brainstormPrefix') : '') +
-          localReply(promptText, { projectName: project.name, memories: used, attachments }) +
+          localReply(promptText, { projectName: project.name, memories: used, attachments }, lang) +
           (imageUris.length ? t(lang, 'chat.localImageNote', { count: imageUris.length }) : '');
         patchMsg(replyId, (m) => { m.content = answer; });
       }
@@ -1205,7 +1269,7 @@ export default function Chat() {
     const userMsg = session.messages[userIdx];
     if (parsed.image) {
       if (!model) { setComposerMsg(t(lang, 'image.emptyModel')); return; }
-    } else if (harness === 'builtin' && hasKey && !model) {
+    } else if (harness === 'builtin' && canCallProvider && !model) {
       setComposerMsg(t(lang, 'chat.emptyModel'));
       return;
     }
@@ -1320,7 +1384,7 @@ export default function Chat() {
       ? models.filter((m) => m.toLowerCase().includes(pickerQ) || p.name.toLowerCase().includes(pickerQ))
       : models;
     return { provider: p, models: visible };
-  }).filter((g) => g.models.length);
+  }).filter((g) => g.models.length || !pickerQ || g.provider.name.toLowerCase().includes(pickerQ));
   const recentVisible = recentModels
     .map((r) => ({ ...r, provider: providers.find((p) => p.id === r.providerId) }))
     .filter((r) => r.provider && (!pickerQ
@@ -1337,15 +1401,11 @@ export default function Chat() {
         <div className="session-list">
           {filteredSessions.map((s) => (
             <div key={s.id} className={`session-item${s.id === session.id ? ' active' : ''}`}
-              role="button" tabIndex={0} aria-label={t(lang, 'chat.openSession', { title: s.title })}
-              onKeyDown={(e) => {
-                if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                  e.preventDefault();
-                  update((d) => { d.perProject[project.id].activeSessionId = s.id; });
-                }
-              }}
-              onClick={() => update((d) => { d.perProject[project.id].activeSessionId = s.id; })}>
-              <span className="session-title">{s.title}</span>
+              onClick={() => switchSession(s)}>
+              <button type="button" className="link-btn session-title"
+                aria-label={t(lang, 'chat.openSession', { title: s.title })}
+                aria-current={s.id === session.id ? 'true' : undefined}
+                onClick={(e) => { e.stopPropagation(); switchSession(s); }}>{s.title}</button>
               <span className="session-actions">
                 <button className="icon-btn" title={t(lang, 'chat.rename')} aria-label={t(lang, 'chat.renameSession', { title: s.title })} onClick={(e) => { e.stopPropagation(); renameSession(s); }}><Pencil size={13} /></button>
                 <button className="icon-btn" title={t(lang, 'common.delete')} aria-label={t(lang, 'chat.deleteSession', { title: s.title })} onClick={(e) => { e.stopPropagation(); void deleteSession(s); }}><Trash2 size={13} /></button>
@@ -1379,7 +1439,8 @@ export default function Chat() {
               : cli === 'error' ? t(lang, 'chat.cliDetectFailed')
                 : cli.found ? t(lang, 'chat.cliInstalled', { path: cli.path }) : t(lang, 'chat.cliMissing')}</span>
           )}
-          {harness === 'builtin' && !hasKey && <Badge tone="warn">{t(lang, 'common.localMode')}</Badge>}
+          {harness === 'builtin' && !canCallProvider && <Badge tone="warn">{t(lang, 'common.localMode')}</Badge>}
+          {harness === 'builtin' && !hasKey && canCallProvider && <Badge tone="ok">{t(lang, 'common.localProviderNoKey')}</Badge>}
           <span className="spacer" />
           <button className={`btn btn-small${artifactListOpen ? ' btn-accent' : ''}`}
             aria-pressed={artifactListOpen}
@@ -1564,7 +1625,7 @@ export default function Chat() {
             <textarea className="composer-input" rows={4} value={input} aria-label={t(lang, 'composer.inputLabel')}
               placeholder={imageMode ? t(lang, 'composer.placeholderImage') : t(lang, 'composer.placeholder')}
               onChange={(e) => void onInputChange(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void send(); } }} />
+              onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void send(); } }} />
             <div className="composer-bar">
               <div className="plus-wrap">
                 <button className="icon-btn composer-plus" aria-label={t(lang, 'composer.attachmentsAndImage')}
@@ -1604,7 +1665,20 @@ export default function Chat() {
                 {pickerOpen && (
                   <>
                     <div className="menu-backdrop" onClick={() => setPickerOpen(false)} />
-                    <div className="picker-panel" role="dialog" aria-label={t(lang, 'picker.label')} onKeyDown={(e) => { if (e.key === 'Escape') setPickerOpen(false); }}>
+                    <div className="picker-panel" role="dialog" aria-label={t(lang, 'picker.label')} onKeyDown={(e) => {
+                      if (e.key === 'Escape') { setPickerOpen(false); return; }
+                      if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+                      const items = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('.picker-item:not([disabled])')];
+                      if (!items.length) return;
+                      e.preventDefault();
+                      const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+                      const next = e.key === 'Home' ? items[0]
+                        : e.key === 'End' ? items[items.length - 1]
+                        : e.key === 'ArrowDown' ? items[Math.min(items.length - 1, idx + 1)]
+                        : items[Math.max(0, idx - 1)];
+                      next?.focus();
+                      next?.scrollIntoView({ block: 'nearest' });
+                    }}>
                       <div className="search-box picker-search"><Search size={14} />
                         <input autoFocus aria-label={t(lang, 'picker.searchLabel')}
                           placeholder={t(lang, 'picker.searchPlaceholder')}
@@ -1632,6 +1706,24 @@ export default function Chat() {
                         {pickerGroups.map(({ provider: p, models }) => (
                           <div key={p.id} className={`picker-group${p.id === providerId ? ' picker-group-active' : ''}`}>
                             <p className="picker-section"><span className="picker-section-name" title={p.name}>{p.name}</span></p>
+                            {!models.length && (
+                              <div className="picker-empty">
+                                <p className="hint">{t(lang, 'picker.providerNoModels')}</p>
+                                <p className="hint">{t(lang, 'picker.providerNoModelsHint')}</p>
+                                <div className="row-wrap">
+                                  {p.id === providerId && (
+                                    <button type="button" className="btn btn-small" disabled={modelLoading}
+                                      onClick={() => void refreshModels()}>
+                                      <RefreshCw size={13} className={modelLoading ? 'spin' : ''} /> {t(lang, 'picker.refreshThis')}
+                                    </button>
+                                  )}
+                                  <button type="button" className="btn btn-small"
+                                    onClick={() => { setPickerOpen(false); navigate('settings'); }}>
+                                    {t(lang, 'picker.openSettings')}
+                                  </button>
+                                </div>
+                              </div>
+                            )}
                             {models.map((m) => (
                               <button key={`${p.id}:${m}`} className="picker-item picker-item-model"
                                 aria-pressed={p.id === providerId && m === model}
@@ -1736,6 +1828,26 @@ export default function Chat() {
               onClick={() => void decideSensitive(false)}>{t(lang, 'chat.sensitiveReject')}</button>
             <button className="btn btn-accent" disabled={sensitiveDeciding}
               onClick={() => void decideSensitive(true)}>{t(lang, 'chat.sensitiveAllowOnce')}</button>
+          </div>
+        </Modal>
+      )}
+
+      {renameTarget && (
+        <Modal title={t(lang, 'chat.renamePrompt')} onClose={() => setRenameTarget(null)}>
+          <input autoFocus value={renameTarget.title} aria-label={t(lang, 'chat.renamePrompt')}
+            onChange={(e) => setRenameTarget({ ...renameTarget, title: e.target.value })}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && renameTarget.title.trim()) {
+                update((d) => { const x = d.perProject[project.id].sessions.find((y) => y.id === renameTarget.id); if (x) x.title = renameTarget.title.trim(); });
+                setRenameTarget(null);
+              }
+            }} />
+          <div className="row-end">
+            <button className="btn" onClick={() => setRenameTarget(null)}>{t(lang, 'common.cancel')}</button>
+            <button className="btn btn-accent" disabled={!renameTarget.title.trim()} onClick={() => {
+              update((d) => { const x = d.perProject[project.id].sessions.find((y) => y.id === renameTarget.id); if (x) x.title = renameTarget.title.trim(); });
+              setRenameTarget(null);
+            }}>{t(lang, 'common.save')}</button>
           </div>
         </Modal>
       )}

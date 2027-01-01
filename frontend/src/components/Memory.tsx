@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Plus, Pin, PinOff, Pencil, Trash2, Ban, CheckCircle2, Merge, Undo2, Sparkles, Search } from 'lucide-react';
 import { useApp } from '../ctx';
 import {
@@ -6,6 +6,7 @@ import {
   cosineSimilarity, memoryEmbeddingFresh, type Memory as Mem,
 } from '../state';
 import { Badge, Empty, Field, Modal, Toggle } from './ui';
+import { bridge } from '../bridge';
 
 /** Saran model embedding menurut provider aktif; selalu bisa diubah
  *  pengguna di kolom model, dan backend menyatakan jujur bila provider
@@ -35,7 +36,7 @@ const STR_ID = {
   filterLabel: 'Filter jenis memory', allKinds: 'Semua jenis',
   semanticTitle: 'Pencarian semantik (embedding)',
   semanticToggle: 'Aktifkan pencarian semantik',
-  semanticConsent: 'Persetujuan: bila toggle ini aktif, teks memory yang tidak nonaktif dan kata pencarianmu dikirim ke provider aktif untuk dibuatkan embedding (vektor makna), lalu disimpan lokal di state proyek. Bila toggle mati, tidak ada teks memory yang dikirim — pencarian memakai kata kunci lokal saja. Toggle selalu mulai mati setiap aplikasi dibuka.',
+  semanticConsent: 'Persetujuan: bila toggle ini aktif, teks memory yang tidak nonaktif dan kata pencarianmu dikirim ke provider aktif untuk dibuatkan embedding (vektor makna), lalu disimpan lokal di state proyek. Bila toggle mati, tidak ada teks memory yang dikirim — pencarian memakai kata kunci lokal saja. Mematikan toggle di tengah jalan membatalkan batch berikutnya dan membuang hasilnya; batch yang sudah terlanjur terkirim ke provider tidak bisa ditarik. Toggle selalu mulai mati setiap aplikasi dibuka.',
   semanticModelLabel: 'Model embedding',
   semanticModelHint: 'Harus model embedding yang didukung provider aktif (bukan model chat). Mengganti model membuat embedding lama basi; yang baru dibuat saat toggle aktif.',
   semanticSearch: 'Cari semantik', semanticBusy: 'Membuat embedding…',
@@ -92,7 +93,7 @@ const STR_EN: typeof STR_ID = {
   filterLabel: 'Filter memory kind', allKinds: 'All kinds',
   semanticTitle: 'Semantic search (embeddings)',
   semanticToggle: 'Enable semantic search',
-  semanticConsent: 'Consent: while this toggle is on, the text of memories that are not disabled and your search words are sent to the active provider to create embeddings (meaning vectors), which are then stored locally in the project state. While the toggle is off, no memory text is sent — search uses local keywords only. The toggle always starts off when the app opens.',
+  semanticConsent: 'Consent: while this toggle is on, the text of memories that are not disabled and your search words are sent to the active provider to create embeddings (meaning vectors), which are then stored locally in the project state. While the toggle is off, no memory text is sent — search uses local keywords only. Turning the toggle off mid-run cancels the next batches and discards their results; a batch already sent to the provider cannot be recalled. The toggle always starts off when the app opens.',
   semanticModelLabel: 'Embedding model',
   semanticModelHint: 'Must be an embedding model the active provider supports (not a chat model). Changing the model makes old embeddings stale; new ones are created while the toggle is on.',
   semanticSearch: 'Semantic search', semanticBusy: 'Creating embeddings…',
@@ -139,6 +140,7 @@ const STR_EN: typeof STR_ID = {
 export default function Memory() {
   const { state, project, per, update, approve, notify, addActivity } = useApp();
   const L = state.settings.language === 'en' ? STR_EN : STR_ID;
+  const lang = state.settings.language === 'en' ? 'en' : 'id';
   const kindLabel = (k: string) => L.kindLabels[k] ?? k;
   const age = (ts: number) => { const d = Math.floor((now() - ts) / 86400000); return d <= 0 ? L.today : d === 1 ? L.yesterday : d < 30 ? L.daysAgo(d) : L.monthsAgo(Math.floor(d / 30)); };
   const [kindFilter, setKindFilter] = useState('semua');
@@ -157,6 +159,16 @@ export default function Memory() {
   const [semanticError, setSemanticError] = useState('');
   const [queryVector, setQueryVector] = useState<{ model: string; query: string; vector: number[] } | null>(null);
   const semanticRunRef = useRef(0);
+  const semanticOnRef = useRef(false);
+  const [editTarget, setEditTarget] = useState<{ id: string; content: string } | null>(null);
+  const [embedModelDraft, setEmbedModelDraft] = useState('');
+  const embedModelDirtyRef = useRef(false);
+
+  useEffect(() => {
+    if (!embedModelDirtyRef.current) {
+      setEmbedModelDraft(state.settings.memoryEmbeddingModel ?? '');
+    }
+  }, [state.settings.memoryEmbeddingModel]);
 
   const stats = useMemo(() => {
     if (!per) return null;
@@ -252,13 +264,10 @@ export default function Memory() {
   // EmbedTexts backend (chat.EmbedTexts). Bila binding belum ada di
   // build ini, lempar error berlabel jelas -> UI fallback kata kunci.
   const embedTexts = async (texts: string[]): Promise<number[][]> => {
-    const fn = (window as any).go?.main?.App?.EmbedTexts;
-    if (typeof fn !== 'function') throw new Error(L.semanticNoBinding);
-    const raw = await fn(JSON.stringify({
-      baseURL: profile.baseURL, providerID: profile.id, providerId: profile.id,
+    const parsed = await bridge.embedTexts({
+      baseURL: profile.baseURL, providerID: profile.id,
       model: embedModel, texts,
-    }));
-    const parsed = JSON.parse(raw) as { embeddings?: unknown };
+    });
     if (!Array.isArray(parsed.embeddings) || parsed.embeddings.length !== texts.length
       || parsed.embeddings.some((v) => !Array.isArray(v) || v.length === 0
         || v.some((x) => typeof x !== 'number' || !Number.isFinite(x)))) {
@@ -273,11 +282,15 @@ export default function Memory() {
   };
   // Buat embedding untuk memory aktif yang belum punya / basi (model
   // atau isi berubah), per batch 32. Memory nonaktif tidak dikirim.
-  const ensureEmbeddings = async () => {
+  const ensureEmbeddings = async (run: number) => {
     const targets = enabledMemories.filter((m) => !memoryEmbeddingFresh(m, embedModel));
     for (let i = 0; i < targets.length; i += 32) {
+      // Toggle dimatikan / run digantikan: batch berikutnya TIDAK dikirim.
+      if (!semanticOnRef.current || semanticRunRef.current !== run) return;
       const batch = targets.slice(i, i + 32);
       const vectors = await embedTexts(batch.map((m) => m.content));
+      // Hasil batch yang selesai setelah toggle mati dibuang, tidak disimpan.
+      if (!semanticOnRef.current || semanticRunRef.current !== run) return;
       const projectId = project.id;
       update((d) => {
         const pp = d.perProject[projectId];
@@ -298,13 +311,14 @@ export default function Memory() {
     }
   };
   const toggleSemantic = async (on: boolean) => {
+    semanticOnRef.current = on;
     setSemanticOn(on);
     setSemanticError('');
     const run = ++semanticRunRef.current;
     if (!on) { setQueryVector(null); setSemanticBusy(false); return; }
     setSemanticBusy(true);
     try {
-      await ensureEmbeddings();
+      await ensureEmbeddings(run);
     } catch (e) {
       if (semanticRunRef.current === run) setSemanticError(semanticErrorText(e));
     } finally {
@@ -317,7 +331,8 @@ export default function Memory() {
     setSemanticBusy(true);
     setSemanticError('');
     try {
-      await ensureEmbeddings();
+      await ensureEmbeddings(run);
+      if (!semanticOnRef.current || semanticRunRef.current !== run) return;
       const [vector] = await embedTexts([query.trim()]);
       if (semanticRunRef.current === run) {
         setQueryVector({ model: embedModel, query: query.trim(), vector });
@@ -382,7 +397,7 @@ export default function Memory() {
             {KINDS.map((k) => <option key={k} value={k}>{kindLabel(k)}</option>)}
           </select>
           <input className="grow" aria-label={L.newContentLabel} placeholder={L.newContentPh} value={newContent}
-            onChange={(e) => setNewContent(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && add()} />
+            onChange={(e) => setNewContent(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) add(); }} />
           <button className="btn btn-accent btn-small" onClick={add}><Plus size={14} /> {L.add}</button>
         </div>
         <p className="hint">{L.addHint}</p>
@@ -400,12 +415,27 @@ export default function Memory() {
         <div className="row">
           <label className="hint" htmlFor="memory-embed-model">{L.semanticModelLabel}</label>
           <input id="memory-embed-model" className="inline-input grow" aria-label={L.semanticModelLabel}
-            value={state.settings.memoryEmbeddingModel ?? ''} placeholder={suggestedEmbedModel(profile.baseURL)}
-            onChange={(e) => {
-              const value = e.target.value;
-              setQueryVector(null);
-              setSemanticError('');
-              update((d) => { d.settings.memoryEmbeddingModel = value; });
+            value={embedModelDraft} placeholder={suggestedEmbedModel(profile.baseURL)}
+            onChange={(e) => { embedModelDirtyRef.current = true; setEmbedModelDraft(e.target.value); }}
+            onBlur={() => {
+              embedModelDirtyRef.current = false;
+              const value = embedModelDraft.trim();
+              if (value.length > 256 || /\s/.test(value)) {
+                setEmbedModelDraft(state.settings.memoryEmbeddingModel ?? '');
+                notify(lang === 'en'
+                  ? 'Embedding model not saved: max 256 characters, no spaces.'
+                  : 'Model embedding tidak disimpan: maks 256 karakter, tanpa spasi.');
+                return;
+              }
+              setEmbedModelDraft(value);
+              if (value !== (state.settings.memoryEmbeddingModel ?? '')) {
+                setQueryVector(null);
+                setSemanticError('');
+                update((d) => { d.settings.memoryEmbeddingModel = value; });
+              }
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur();
             }} />
           <button className="btn btn-small" disabled={!semanticOn || semanticBusy || !query.trim()}
             onClick={() => void runSemanticSearch()}>
@@ -442,12 +472,8 @@ export default function Memory() {
               {m.pinned ? <PinOff size={13} /> : <Pin size={13} />} {m.pinned ? L.unpin : L.pin}</button>
             <button className="btn btn-small" onClick={() => patch(m.id, (x) => { x.disabled = !x.disabled; })}>
               {m.disabled ? <CheckCircle2 size={13} /> : <Ban size={13} />} {m.disabled ? L.enable : L.disable}</button>
-            <button className="btn btn-small" onClick={() => {
-              const v = window.prompt(L.editPrompt, m.content);
-              // Isi berubah: embedding lama basi, buang sekarang juga
-              // (hash juga akan menolaknya bila ada yang tersisa).
-              if (v?.trim()) patch(m.id, (x) => { x.content = v.trim(); delete x.embedding; });
-            }}><Pencil size={13} /> {L.edit}</button>
+            <button className="btn btn-small" onClick={() => setEditTarget({ id: m.id, content: m.content })}>
+              <Pencil size={13} /> {L.edit}</button>
             <button className="btn btn-small btn-danger" onClick={async () => {
               if (await approve(L.deleteTitle, m.content)) {
                 update((d) => { d.perProject[project.id].memories = d.perProject[project.id].memories.filter((x) => x.id !== m.id); });
@@ -457,6 +483,23 @@ export default function Memory() {
         </article>
       ))}
       {!filtered.length && <Empty title={L.noMatch} />}
+      {editTarget && (
+        <Modal title={L.editPrompt} onClose={() => setEditTarget(null)} wide>
+          <Field label={L.editPrompt}>
+            <textarea autoFocus rows={4} value={editTarget.content} aria-label={L.editPrompt}
+              onChange={(e) => setEditTarget({ ...editTarget, content: e.target.value })} />
+          </Field>
+          <div className="row-end">
+            <button className="btn" onClick={() => setEditTarget(null)}>{L.cancel}</button>
+            <button className="btn btn-accent" disabled={!editTarget.content.trim()} onClick={() => {
+              const v = editTarget.content.trim();
+              // Isi berubah: embedding lama basi, buang sekarang juga.
+              patch(editTarget.id, (x) => { x.content = v; delete x.embedding; });
+              setEditTarget(null);
+            }}>{L.edit}</button>
+          </div>
+        </Modal>
+      )}
       {consolidatePreview && (
         <Modal title={L.previewTitle} onClose={() => setConsolidatePreview(null)} wide>
           <p>{L.previewText}</p>

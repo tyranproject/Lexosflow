@@ -52,6 +52,16 @@ const (
 
 	maxZipEntryBytes = 32 << 20 // batas satu entri XML ter-dekompresi
 	maxZipEntries    = 4096
+	// Batas TOTAL anti-DoS: akumulasi teks, dekompresi zip, shared
+	// strings, dan jumlah slide/sheet dibatasi, bukan hanya per entri.
+	maxZipTotalBytes      = 64 << 20
+	maxSlides             = 500
+	maxSheets             = 200
+	maxSharedStrings      = 100000
+	maxSharedStringBytes  = 8 << 20
+	maxCellsPerRow        = 16384
+	maxCellTextBytes      = 32 << 10
+	textBuilderSlackBytes = 4 << 10
 )
 
 // textExts adalah ekstensi yang diperlakukan sebagai teks/kode polos.
@@ -76,6 +86,15 @@ var textExts = map[string]bool{
 // dikembalikan sebagai Result ok=false + pesan bahasa Indonesia yang jelas,
 // bukan error Go, agar frontend bisa menampilkannya apa adanya.
 func Extract(name, base64Content string) Result {
+	if len(name) > 1024 {
+		return Result{OK: false, Kind: "unknown", Message: "Nama file terlalu panjang."}
+	}
+	// Tolak input raksasa sebelum menyalin/memprosesnya.
+	if len(base64Content) > MaxBase64Bytes+(1<<20) {
+		ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(strings.TrimSpace(name)), "."))
+		return Result{OK: false, Kind: kindOf(ext), Message: fmt.Sprintf(
+			"File terlalu besar untuk dilampirkan (maks ~%d MB). Perkecil file atau lampirkan sebagian isinya.", MaxFileBytes>>20)}
+	}
 	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(strings.TrimSpace(name)), "."))
 	kind := kindOf(ext)
 
@@ -170,6 +189,47 @@ func finish(kind, text string) Result {
 	return Result{OK: true, Kind: kind, Text: text}
 }
 
+// cappedBuilder mengakumulasi teks hasil ekstraksi sampai batas total;
+// sesudah penuh, penulisan berikutnya dibuang dan truncated ditandai,
+// sehingga dokumen zip-bomb teks tidak menumbuhkan memori tanpa batas.
+type cappedBuilder struct {
+	sb        strings.Builder
+	limit     int
+	truncated bool
+}
+
+func newCappedBuilder() *cappedBuilder {
+	return &cappedBuilder{limit: MaxTextBytes + textBuilderSlackBytes}
+}
+
+func (b *cappedBuilder) WriteString(text string) {
+	if b.truncated {
+		return
+	}
+	room := b.limit - b.sb.Len()
+	if len(text) > room {
+		if room > 0 {
+			b.sb.WriteString(text[:room])
+		}
+		b.truncated = true
+		return
+	}
+	b.sb.WriteString(text)
+}
+
+func (b *cappedBuilder) Len() int { return b.sb.Len() }
+
+// finishCapped seperti finish, dengan penanda pemotongan eksplisit bila
+// builder berhenti karena batas total (bukan hanya panjang akhir).
+func finishCapped(kind string, b *cappedBuilder) Result {
+	res := finish(kind, b.sb.String())
+	if b.truncated && res.OK && !strings.Contains(res.Text, "dipotong") {
+		res.Text += "\n\n[... teks dipotong pada ~200 KB pertama ...]"
+		res.Message = "Teks file panjang; hanya ~200 KB pertama yang dilampirkan."
+	}
+	return res
+}
+
 // decodeText mengonversi byte menjadi string UTF-8: BOM UTF-8 dibuang,
 // UTF-16 LE/BE ber-BOM dikonversi, sisanya wajib UTF-8 valid tanpa NUL.
 func decodeText(data []byte) (string, bool) {
@@ -250,11 +310,20 @@ func openZip(data []byte) (*zip.Reader, error) {
 	return r, nil
 }
 
-// zipEntry membaca satu entri zip dengan batas ukuran ter-dekompresi.
-func zipEntry(r *zip.Reader, name string) ([]byte, bool) {
-	for _, f := range r.File {
+// zipBudget membatasi TOTAL byte ter-dekompresi semua entri yang dibaca
+// dari satu arsip, di samping batas per entri.
+type zipBudget struct {
+	r     *zip.Reader
+	total int64
+}
+
+func (z *zipBudget) entry(name string) ([]byte, bool) {
+	for _, f := range z.r.File {
 		if f.Name != name {
 			continue
+		}
+		if f.UncompressedSize64 > maxZipEntryBytes {
+			return nil, false
 		}
 		rc, err := f.Open()
 		if err != nil {
@@ -263,6 +332,10 @@ func zipEntry(r *zip.Reader, name string) ([]byte, bool) {
 		defer rc.Close()
 		data, err := io.ReadAll(io.LimitReader(rc, maxZipEntryBytes+1))
 		if err != nil || len(data) > maxZipEntryBytes {
+			return nil, false
+		}
+		z.total += int64(len(data))
+		if z.total > maxZipTotalBytes {
 			return nil, false
 		}
 		return data, true
@@ -274,7 +347,7 @@ func zipEntry(r *zip.Reader, name string) ([]byte, bool) {
 // atribut (local->value), dan teks langsung di dalamnya. Elemen penutup
 // dilaporkan dengan teks "" dan closing=true. Parser longgar: XML rusak di
 // tengah jalan menghentikan urai dan mengembalikan yang sudah terkumpul.
-func xmlWalk(data []byte, fn func(local string, attrs map[string]string, text string, closing bool)) {
+func xmlWalk(data []byte, fn func(local string, attrs map[string]string, text string, closing bool) bool) {
 	dec := xml.NewDecoder(bytes.NewReader(data))
 	dec.Strict = false
 	type frame struct {
@@ -295,7 +368,9 @@ func xmlWalk(data []byte, fn func(local string, attrs map[string]string, text st
 				attrs[a.Name.Local] = a.Value
 			}
 			stack = append(stack, &frame{local: t.Name.Local, attrs: attrs})
-			fn(t.Name.Local, attrs, "", false)
+			if !fn(t.Name.Local, attrs, "", false) {
+				return
+			}
 		case xml.CharData:
 			if len(stack) > 0 {
 				stack[len(stack)-1].text.Write([]byte(t))
@@ -306,7 +381,9 @@ func xmlWalk(data []byte, fn func(local string, attrs map[string]string, text st
 			}
 			top := stack[len(stack)-1]
 			stack = stack[:len(stack)-1]
-			fn(top.local, top.attrs, top.text.String(), true)
+			if !fn(top.local, top.attrs, top.text.String(), true) {
+				return
+			}
 			// Teks anak tidak diteruskan ke induk: pemanggil hanya
 			// peduli teks elemen daun (w:t, a:t, v, dst).
 		}
@@ -318,27 +395,28 @@ func extractDOCX(data []byte) Result {
 	if err != nil {
 		return Result{OK: false, Kind: "docx", Message: "File DOCX rusak: bukan arsip Office yang valid."}
 	}
-	doc, ok := zipEntry(r, "word/document.xml")
+	zb := &zipBudget{r: r}
+	doc, ok := zb.entry("word/document.xml")
 	if !ok {
 		return Result{OK: false, Kind: "docx", Message: "File DOCX rusak: word/document.xml tidak ditemukan."}
 	}
-	var sb strings.Builder
-	xmlWalk(doc, func(local string, _ map[string]string, text string, closing bool) {
-		if !closing {
-			return
+	sb := newCappedBuilder()
+	xmlWalk(doc, func(local string, _ map[string]string, text string, closing bool) bool {
+		if closing {
+			switch local {
+			case "t":
+				sb.WriteString(text)
+			case "tab":
+				sb.WriteString("\t")
+			case "br", "cr":
+				sb.WriteString("\n")
+			case "p":
+				sb.WriteString("\n")
+			}
 		}
-		switch local {
-		case "t":
-			sb.WriteString(text)
-		case "tab":
-			sb.WriteString("\t")
-		case "br", "cr":
-			sb.WriteString("\n")
-		case "p":
-			sb.WriteString("\n")
-		}
+		return !sb.truncated
 	})
-	res := finish("docx", sb.String())
+	res := finishCapped("docx", sb)
 	if !res.OK {
 		res.Message = "Tidak ada teks yang ditemukan di dokumen DOCX ini."
 	}
@@ -360,29 +438,36 @@ func extractPPTX(data []byte) Result {
 		return Result{OK: false, Kind: "pptx", Message: "File PPTX rusak: tidak ada slide (ppt/slides/slide*.xml) di dalamnya."}
 	}
 	sort.Slice(slides, func(i, j int) bool { return slideNumber(slides[i]) < slideNumber(slides[j]) })
-	var sb strings.Builder
+	if len(slides) > maxSlides {
+		slides = slides[:maxSlides]
+	}
+	zb := &zipBudget{r: r}
+	sb := newCappedBuilder()
 	for _, name := range slides {
-		data, ok := zipEntry(r, name)
+		if sb.truncated {
+			break
+		}
+		data, ok := zb.entry(name)
 		if !ok {
 			continue
 		}
-		fmt.Fprintf(&sb, "--- Slide %d ---\n", slideNumber(name))
-		xmlWalk(data, func(local string, _ map[string]string, text string, closing bool) {
-			if !closing {
-				return
+		sb.WriteString(fmt.Sprintf("--- Slide %d ---\n", slideNumber(name)))
+		xmlWalk(data, func(local string, _ map[string]string, text string, closing bool) bool {
+			if closing {
+				switch local {
+				case "t":
+					sb.WriteString(text)
+				case "br":
+					sb.WriteString("\n")
+				case "p":
+					sb.WriteString("\n")
+				}
 			}
-			switch local {
-			case "t":
-				sb.WriteString(text)
-			case "br":
-				sb.WriteString("\n")
-			case "p":
-				sb.WriteString("\n")
-			}
+			return !sb.truncated
 		})
 		sb.WriteString("\n")
 	}
-	res := finish("pptx", sb.String())
+	res := finishCapped("pptx", sb)
 	if !res.OK {
 		res.Message = "Tidak ada teks yang ditemukan di presentasi PPTX ini."
 	}
@@ -405,31 +490,38 @@ func extractXLSX(data []byte) Result {
 		return Result{OK: false, Kind: "xlsx", Message: "File XLSX rusak: bukan arsip Office yang valid."}
 	}
 	// Shared strings: tiap <si> bisa memuat beberapa <t>.
+	zb := &zipBudget{r: r}
 	var shared []string
-	if ss, ok := zipEntry(r, "xl/sharedStrings.xml"); ok {
+	sharedBytes := 0
+	if ss, ok := zb.entry("xl/sharedStrings.xml"); ok {
 		var cur strings.Builder
 		inSI := false
-		xmlWalk(ss, func(local string, _ map[string]string, text string, closing bool) {
+		xmlWalk(ss, func(local string, _ map[string]string, text string, closing bool) bool {
 			switch {
 			case local == "si" && !closing:
 				inSI = true
 				cur.Reset()
 			case local == "t" && closing && inSI:
-				cur.WriteString(text)
+				if cur.Len() < maxCellTextBytes {
+					cur.WriteString(text)
+				}
 			case local == "si" && closing:
 				shared = append(shared, cur.String())
+				sharedBytes += cur.Len()
 				inSI = false
 			}
+			return len(shared) < maxSharedStrings && sharedBytes < maxSharedStringBytes
 		})
 	}
 	// Nama sheet dari workbook.xml (urutan tampil), file sheet diurutkan
 	// numerik; keduanya biasanya sejajar.
 	var sheetNames []string
-	if wb, ok := zipEntry(r, "xl/workbook.xml"); ok {
-		xmlWalk(wb, func(local string, attrs map[string]string, _ string, closing bool) {
+	if wb, ok := zb.entry("xl/workbook.xml"); ok {
+		xmlWalk(wb, func(local string, attrs map[string]string, _ string, closing bool) bool {
 			if local == "sheet" && !closing && attrs["name"] != "" {
 				sheetNames = append(sheetNames, attrs["name"])
 			}
+			return len(sheetNames) < maxSheets
 		})
 	}
 	sheets := []string{}
@@ -442,10 +534,16 @@ func extractXLSX(data []byte) Result {
 		return Result{OK: false, Kind: "xlsx", Message: "File XLSX rusak: tidak ada sheet (xl/worksheets/sheet*.xml) di dalamnya."}
 	}
 	sort.Slice(sheets, func(i, j int) bool { return sheetNumber(sheets[i]) < sheetNumber(sheets[j]) })
+	if len(sheets) > maxSheets {
+		sheets = sheets[:maxSheets]
+	}
 
-	var sb strings.Builder
+	sb := newCappedBuilder()
 	for idx, name := range sheets {
-		data, ok := zipEntry(r, name)
+		if sb.truncated {
+			break
+		}
+		data, ok := zb.entry(name)
 		if !ok {
 			continue
 		}
@@ -453,7 +551,7 @@ func extractXLSX(data []byte) Result {
 		if idx < len(sheetNames) {
 			label = sheetNames[idx]
 		}
-		fmt.Fprintf(&sb, "--- Sheet: %s ---\n", label)
+		sb.WriteString(fmt.Sprintf("--- Sheet: %s ---\n", label))
 		// Sel: <c r="A1" t="s|inlineStr|str|b"><v>..</v> / <is><t>..</t></is></c>
 		var row []string
 		var cellType, cellValue string
@@ -469,7 +567,7 @@ func extractXLSX(data []byte) Result {
 			}
 			row = nil
 		}
-		xmlWalk(data, func(local string, attrs map[string]string, text string, closing bool) {
+		xmlWalk(data, func(local string, attrs map[string]string, text string, closing bool) bool {
 			switch {
 			case local == "row" && closing:
 				flushRow()
@@ -478,18 +576,26 @@ func extractXLSX(data []byte) Result {
 				cellType = attrs["t"]
 				cellValue = ""
 			case local == "v" && closing && inCell:
+				if len(text) > maxCellTextBytes {
+					text = text[:maxCellTextBytes]
+				}
 				cellValue = text
 			case local == "t" && closing && inCell:
-				cellValue += text // inlineStr
+				if len(cellValue) < maxCellTextBytes {
+					cellValue += text // inlineStr
+				}
 			case local == "c" && closing && inCell:
 				inCell = false
-				row = append(row, xlsxCellText(cellType, cellValue, shared))
+				if len(row) < maxCellsPerRow {
+					row = append(row, xlsxCellText(cellType, cellValue, shared))
+				}
 			}
+			return !sb.truncated
 		})
 		flushRow()
 		sb.WriteString("\n")
 	}
-	res := finish("xlsx", sb.String())
+	res := finishCapped("xlsx", sb)
 	if !res.OK {
 		res.Message = "Tidak ada data sel yang ditemukan di file XLSX ini."
 	}

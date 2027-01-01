@@ -30,6 +30,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -173,8 +174,32 @@ func shellCommand(shell, command string) (string, []string, error) {
 	}
 }
 
+var processIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
+// validEventPrefixes adalah prefix event yang boleh diminta frontend.
+// Prefix bebas ditolak agar proses tidak bisa menyamar sebagai event
+// lain (mis. "chat", "mcp", "pty") dan membingungkan UI.
+var validEventPrefixes = map[string]bool{
+	"proc": true, "task": true, "harness": true,
+}
+
+func validateProcessID(id string) error {
+	if !processIDRe.MatchString(id) {
+		return fmt.Errorf("id proses tidak valid: %q (huruf, angka, ., _, -; maks 128)", id)
+	}
+	return nil
+}
+
+func validateEventPrefix(prefix string) error {
+	if !validEventPrefixes[prefix] {
+		return fmt.Errorf("event prefix tidak diizinkan: %q (pilih proc, task, atau harness)", prefix)
+	}
+	return nil
+}
+
 // Start menjalankan command di shell; output mengalir ke event
-// "<eventPrefix>:<id>" dan diakhiri event exit.
+// "<eventPrefix>:<id>" dan diakhiri event exit. eventPrefix wajib
+// salah satu proc/task/harness (kosong = proc).
 func (m *Manager) Start(id, cwd, shell, command, eventPrefix string) error {
 	return m.start(id, cwd, shell, command, eventPrefix, "", nil)
 }
@@ -183,14 +208,20 @@ func (m *Manager) Start(id, cwd, shell, command, eventPrefix string) error {
 // non-kosong, cleanup (bila ada) dipanggil setelah proses selesai/gagal
 // mulai (mis. menghapus file prompt sementara).
 func (m *Manager) start(id, cwd, shell, command, eventPrefix, stdinData string, cleanup func()) error {
-	if strings.TrimSpace(id) == "" {
+	if err := validateProcessID(id); err != nil {
 		if cleanup != nil {
 			cleanup()
 		}
-		return errors.New("id proses kosong")
+		return err
 	}
 	if eventPrefix == "" {
 		eventPrefix = "proc"
+	}
+	if err := validateEventPrefix(eventPrefix); err != nil {
+		if cleanup != nil {
+			cleanup()
+		}
+		return err
 	}
 	exe, args, err := shellCommand(shell, command)
 	if err != nil {
@@ -472,12 +503,137 @@ func quoteArg(s string) string {
 	return quoteForShell(defaultShell(), s)
 }
 
+// quoteStateAt melaporkan apakah posisi pos di template berada di dalam
+// kutip (single/double) menurut aturan shell tujuan.
+func quoteStateAt(template string, pos int, shell string) (inSingle, inDouble bool) {
+	for i := 0; i < pos && i < len(template); i++ {
+		c := template[i]
+		switch shell {
+		case "powershell":
+			if inSingle {
+				if c == '\'' {
+					if i+1 < pos && template[i+1] == '\'' {
+						i++ // '' adalah escape di single-quote PowerShell
+					} else {
+						inSingle = false
+					}
+				}
+				continue
+			}
+			if c == '`' && i+1 < pos {
+				i++ // backtick meng-escape karakter berikutnya
+				continue
+			}
+			if inDouble {
+				if c == '"' {
+					if i+1 < pos && template[i+1] == '"' {
+						i++
+					} else {
+						inDouble = false
+					}
+				}
+				continue
+			}
+			if c == '\'' {
+				inSingle = true
+			} else if c == '"' {
+				inDouble = true
+			}
+		case "cmd":
+			if c == '^' && !inDouble && i+1 < pos {
+				i++
+				continue
+			}
+			if c == '"' {
+				inDouble = !inDouble
+			}
+		default: // bash/sh/wsl POSIX
+			if inSingle {
+				if c == '\'' {
+					inSingle = false
+				}
+				continue
+			}
+			if c == '\\' && i+1 < pos {
+				i++
+				continue
+			}
+			if inDouble {
+				if c == '"' {
+					inDouble = false
+				}
+				continue
+			}
+			if c == '\'' {
+				inSingle = true
+			} else if c == '"' {
+				inDouble = true
+			}
+		}
+	}
+	return inSingle, inDouble
+}
+
+// substitutePlaceholder mengganti placeholder ({prompt}/{promptFile})
+// dengan nilai yang sudah di-quote aman untuk shell. Bentuk berkuotasi
+// persis ("{prompt}" atau '{prompt}') kutip template-nya DIBUANG dan
+// diganti quoting aman: tanpa itu, prompt di dalam double-quote
+// PowerShell tetap mengevaluasi $(...) (audit 2027-01-01). Placeholder
+// di dalam kutip yang lebih besar (mis. "prefix {prompt}") ditolak
+// jelas karena tidak ada quoting yang aman untuk bentuk itu.
+func substitutePlaceholder(template, placeholder, quotedValue, shell string) (string, error) {
+	var out strings.Builder
+	rest := template
+	offset := 0 // posisi rest di template asli untuk quoteStateAt
+	for {
+		idx := strings.Index(rest, placeholder)
+		if idx < 0 {
+			out.WriteString(rest)
+			return out.String(), nil
+		}
+		abs := offset + idx
+		before := rest[:idx]
+		after := rest[idx+len(placeholder):]
+		// Bentuk berkuotasi persis: "{prompt}" / '{prompt}'.
+		if len(before) > 0 && len(after) > 0 &&
+			(before[len(before)-1] == '"' || before[len(before)-1] == '\'') &&
+			after[0] == before[len(before)-1] {
+			// Pastikan kutip pembuka itu memang membuka token ini,
+			// bukan penutup string sebelumnya.
+			inS, inD := quoteStateAt(template, abs-1, shell)
+			quote := before[len(before)-1]
+			if (quote == '"' && !inD && !inS) || (quote == '\'' && !inS && !inD) {
+				out.WriteString(before[:len(before)-1])
+				out.WriteString(quotedValue)
+				rest = after[1:]
+				offset = abs + len(placeholder) + 1
+				continue
+			}
+		}
+		if inS, inD := quoteStateAt(template, abs, shell); inS || inD {
+			return "", fmt.Errorf("template harness tidak aman: %s berada di dalam kutip; tulis %s tanpa kutip (mis. claude -p %s) atau gunakan {promptFile}/stdin", placeholder, placeholder, placeholder)
+		}
+		out.WriteString(before)
+		out.WriteString(quotedValue)
+		rest = after
+		offset = abs + len(placeholder)
+	}
+}
+
 // RunHarness menjalankan template CLI harness; lihat dokumentasi paket.
 // Shell yang dipakai adalah shell default OS, dan quoting {prompt} /
-// {promptFile} mengikuti shell itu (PowerShell di Windows).
+// {promptFile} mengikuti shell itu (PowerShell di Windows). Template
+// berkuotasi persis ("{prompt}") ditangani aman; placeholder di dalam
+// kutip yang lebih besar ditolak.
 func (m *Manager) RunHarness(id, template, prompt, cwd string) error {
+	if err := validateProcessID(id); err != nil {
+		return err
+	}
 	if strings.TrimSpace(template) == "" {
 		return errors.New("template harness kosong")
+	}
+	if len(template) > 64<<10 {
+		return errors.New("template harness terlalu panjang (maks 64 KB)")
 	}
 	if len(prompt) > maxPromptBytes {
 		return fmt.Errorf("prompt harness terlalu besar: %d byte (maks %d); gunakan {promptFile} atau persingkat prompt", len(prompt), maxPromptBytes)
@@ -486,9 +642,9 @@ func (m *Manager) RunHarness(id, template, prompt, cwd string) error {
 	command := template
 	stdinData := ""
 	var cleanup func()
+	hasPlaceholder := false
 	if strings.Contains(command, "{promptFile}") {
-		// Prompt ditulis ke file sementara 0600; file dihapus setelah
-		// proses selesai (cleanup di start), bukan ditinggal di %TEMP%.
+		hasPlaceholder = true
 		f, err := os.CreateTemp("", "lexosflow-prompt-*.txt")
 		if err != nil {
 			return err
@@ -508,13 +664,31 @@ func (m *Manager) RunHarness(id, template, prompt, cwd string) error {
 			cleanup()
 			return err
 		}
-		command = strings.ReplaceAll(command, "{promptFile}", quoteForShell(shell, name))
+		command, err = substitutePlaceholder(command, "{promptFile}", quoteForShell(shell, name), shell)
+		if err != nil {
+			cleanup()
+			return err
+		}
 	}
 	if strings.Contains(command, "{prompt}") {
-		command = strings.ReplaceAll(command, "{prompt}", quoteForShell(shell, prompt))
-	} else if cleanup == nil {
-		// Tanpa placeholder sama sekali: prompt lewat stdin (paling aman).
+		hasPlaceholder = true
+		var err error
+		command, err = substitutePlaceholder(command, "{prompt}", quoteForShell(shell, prompt), shell)
+		if err != nil {
+			if cleanup != nil {
+				cleanup()
+			}
+			return err
+		}
+	}
+	if !hasPlaceholder {
 		stdinData = prompt
+	}
+	if len(command) > maxCommandLen {
+		if cleanup != nil {
+			cleanup()
+		}
+		return fmt.Errorf("perintah harness hasil substitusi terlalu panjang: %d byte (maks %d); gunakan {promptFile} atau stdin (tanpa placeholder)", len(command), maxCommandLen)
 	}
 	return m.start(id, cwd, shell, command, "harness", stdinData, cleanup)
 }

@@ -73,13 +73,13 @@ func TestSafeArgsOverrideKonfigurasiBerbahaya(t *testing.T) {
 	joined := " " + strings.Join(args, " ") + " "
 	for _, want := range []string{
 		" -C /proyek ",
-		" -c core.fsmonitor= ",
+		" -c core.fsmonitor=false ",
 		" -c core.pager=cat ",
 		" -c diff.external= ",
-		" -c core.hooksPath= ",
+		" -c core.hooksPath=/dev/null ",
 		" -c core.editor=true ",
 		" -c core.askPass= ",
-		" -c core.sshCommand= ",
+		" -c core.sshCommand=ssh ",
 		" -c protocol.ext.allow=never ",
 		" -c credential.helper= ",
 	} {
@@ -95,7 +95,7 @@ func TestSafeArgsOverrideKonfigurasiBerbahaya(t *testing.T) {
 	if strings.Contains(joined, "credential.helper=") {
 		t.Errorf("push tidak boleh mengosongkan credential.helper: %s", joined)
 	}
-	if !strings.Contains(joined, "core.fsmonitor=") {
+	if !strings.Contains(joined, "core.fsmonitor=false") {
 		t.Errorf("push tetap wajib override fsmonitor: %s", joined)
 	}
 }

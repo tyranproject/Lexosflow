@@ -22,6 +22,8 @@ package projectctx
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -83,15 +85,49 @@ var binaryExts = map[string]bool{
 // sensitiveDirSegments adalah folder yang seluruh isinya dianggap sensitif.
 var sensitiveDirSegments = map[string]bool{
 	".ssh": true, ".aws": true, ".gnupg": true, ".git": true,
+	".kube": true, ".azure": true, ".docker": true,
+	".password-store": true, ".terraform": true,
 }
 
 var windowsAbsRe = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
 
+// sensitiveExactNames adalah nama file persis yang selalu sensitif.
+var sensitiveExactNames = map[string]bool{
+	".envrc": true, ".npmrc": true, ".netrc": true, ".pypirc": true,
+	".dockercfg": true, ".git-credentials": true, ".htpasswd": true,
+	".pgpass": true, ".my.cnf": true, ".curlrc": true, ".wgetrc": true,
+	".vault-token": true, ".terraformrc": true, "kubeconfig": true,
+	"credentials": true, "credential": true, "auth.json": true,
+	"wp-config.php": true, ".yarnrc.yml": true, ".yarnrc.yaml": true,
+	"terraform.tfstate": true, "terraform.tfstate.backup": true,
+}
+
+// sensitiveSuffixes adalah akhiran nama file sensitif (kunci, keystore,
+// state infrastruktur, brankas kata sandi, profil provisioning, dll).
+var sensitiveSuffixes = []string{
+	".pem", ".key", ".p12", ".pfx", ".pkcs12", ".ppk", ".keystore",
+	".jks", ".bks", ".keytab", ".kdbx", ".tfvars", ".tfstate",
+	".ovpn", ".p8", ".mobileprovision", ".provisionprofile",
+	".keychain", ".agilekeychain", ".der", ".gpg", ".asc",
+	".tfvars.json", ".env",
+}
+
+// sensitiveContains adalah potongan nama yang menandai kredensial/rahasia.
+var sensitiveContains = []string{
+	"secret", "credential", "password", "passwd", "private_key",
+	"privatekey", "api_key", "apikey", "access_token", "refresh_token",
+	"service-account", "serviceaccount", "kubeconfig",
+}
+
 // IsSensitive melaporkan apakah path relatif menunjuk file sensitif yang
 // tidak boleh dibaca/dikirim tanpa izin eksplisit pengguna. Pemeriksaan
-// konservatif berdasarkan nama file (huruf kecil): .env*, *.pem, *.key,
-// *.p12, *.pfx, id_rsa*/id_ed25519*/id_ecdsa*/id_dsa*, *secret*,
-// *credential*, *password*, serta apa pun di dalam .ssh/.aws/.gnupg.
+// konservatif berdasarkan nama file (huruf kecil) dan folder induk:
+// .env*, .envrc, .npmrc, .netrc, *.pem, *.key, *.p12, *.pfx,
+// *.keystore, *.jks, *.tfvars, *.tfstate, kubeconfig, id_rsa* dan kunci
+// privat SSH lain, *secret*, *credential*, *password*, *api_key*,
+// *access_token*, serta apa pun di dalam .ssh/.aws/.gnupg/.git/.kube/
+// .azure/.docker/.password-store. Daftar ini SATU-SATUNYA daftar sensitif
+// backend: Agent dan MCP sama-sama memakainya.
 func IsSensitive(rel string) bool {
 	rel = strings.ReplaceAll(strings.TrimSpace(rel), "\\", "/")
 	if rel == "" {
@@ -99,25 +135,137 @@ func IsSensitive(rel string) bool {
 	}
 	segments := strings.Split(rel, "/")
 	for _, seg := range segments[:len(segments)-1] {
-		if sensitiveDirSegments[strings.ToLower(seg)] {
+		lower := strings.ToLower(seg)
+		if sensitiveDirSegments[lower] {
+			return true
+		}
+		// Folder kredensial cloud di bawah .config, mis. .config/gcloud.
+		if lower == "gcloud" {
 			return true
 		}
 	}
 	name := strings.ToLower(segments[len(segments)-1])
-	switch {
-	case name == ".env" || strings.HasPrefix(name, ".env."):
-		return true
-	case strings.HasSuffix(name, ".pem") || strings.HasSuffix(name, ".key") ||
-		strings.HasSuffix(name, ".p12") || strings.HasSuffix(name, ".pfx"):
-		return true
-	case strings.HasPrefix(name, "id_rsa") || strings.HasPrefix(name, "id_ed25519") ||
-		strings.HasPrefix(name, "id_ecdsa") || strings.HasPrefix(name, "id_dsa"):
-		return true
-	case strings.Contains(name, "secret") || strings.Contains(name, "credential") ||
-		strings.Contains(name, "password"):
+	if sensitiveDirSegments[name] {
+		return true // path itu sendiri folder sensitif (.ssh, .aws, ...)
+	}
+	if sensitiveExactNames[name] {
 		return true
 	}
+	if name == ".env" || strings.HasPrefix(name, ".env.") ||
+		strings.HasPrefix(name, "kubeconfig.") || strings.HasPrefix(name, "kubeconfig-") {
+		return true
+	}
+	for _, suffix := range sensitiveSuffixes {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	if strings.HasPrefix(name, "id_rsa") || strings.HasPrefix(name, "id_ed25519") ||
+		strings.HasPrefix(name, "id_ecdsa") || strings.HasPrefix(name, "id_dsa") ||
+		strings.HasPrefix(name, "id_ecdsa_sk") || strings.HasPrefix(name, "id_ed25519_sk") {
+		return true
+	}
+	for _, needle := range sensitiveContains {
+		if strings.Contains(name, needle) {
+			return true
+		}
+	}
 	return false
+}
+
+// IsHardlinkedPath melaporkan apakah path adalah file reguler dengan
+// lebih dari satu hardlink. Hardlink alias tidak bisa dibedakan dari
+// nama aslinya (mis. link.txt yang inode-nya sama dengan .env), jadi
+// jalur Agent/MCP memperlakukan file ber-hardlink sebagai sensitif:
+// Agent wajib minta izin, MCP memblokir. Kegagalan memeriksa metadata
+// dianggap tidak ber-hardlink (pemeriksaan nama/target tetap berjalan).
+func IsHardlinkedPath(path string) bool {
+	info, err := os.Stat(path)
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+	n, ok := linkCount(path, info)
+	return ok && n > 1
+}
+
+func isHardlinked(info os.FileInfo, path string) bool {
+	if info == nil || !info.Mode().IsRegular() {
+		return false
+	}
+	n, ok := linkCount(path, info)
+	return ok && n > 1
+}
+
+// TargetInfo adalah hasil resolusi satu path proyek: nama yang diminta,
+// nama target sebenarnya setelah symlink dievaluasi, dan apakah target
+// itu sensitif (nama permintaan sensitif, nama target sensitif, atau
+// file ber-hardlink). SHA256 terisi untuk file sensitif reguler sampai
+// 10 MB agar persetujuan baca bisa diikat ke isi persis (anti-TOCTOU).
+type TargetInfo struct {
+	Rel         string
+	ResolvedRel string
+	Sensitive   bool
+	Hardlinked  bool
+	IsDir       bool
+	Size        int64
+	SHA256      string
+}
+
+// InspectTarget meresolusi rel di dalam root (menolak symlink keluar
+// root) dan melaporkan sensitivitas TARGET sebenarnya, bukan hanya nama
+// yang diminta. Inilah yang wajib dipakai sebelum membaca: link.txt ->
+// .env terdeteksi sensitif walau namanya polos.
+func InspectTarget(root, rel string) (TargetInfo, error) {
+	rootAbs, err := resolveRoot(root)
+	if err != nil {
+		return TargetInfo{}, err
+	}
+	clean, err := NormalizeRel(rel)
+	if err != nil {
+		return TargetInfo{}, err
+	}
+	return inspectTarget(rootAbs, clean)
+}
+
+func inspectTarget(rootAbs, clean string) (TargetInfo, error) {
+	target, err := resolveInRoot(rootAbs, clean)
+	if err != nil {
+		return TargetInfo{}, err
+	}
+	info, err := os.Stat(target)
+	if err != nil {
+		return TargetInfo{}, fmt.Errorf("file %s tidak bisa dibuka: %w", clean, err)
+	}
+	resolvedRel, err := filepath.Rel(rootAbs, target)
+	if err != nil {
+		return TargetInfo{}, err
+	}
+	resolvedRel = filepath.ToSlash(resolvedRel)
+	hardlinked := isHardlinked(info, target)
+	ti := TargetInfo{
+		Rel: clean, ResolvedRel: resolvedRel, Hardlinked: hardlinked,
+		IsDir: info.IsDir(), Size: info.Size(),
+		Sensitive: IsSensitive(clean) || IsSensitive(resolvedRel) || hardlinked,
+	}
+	if ti.Sensitive && info.Mode().IsRegular() && info.Size() <= 10<<20 {
+		if sum, herr := hashFile(target); herr == nil {
+			ti.SHA256 = sum
+		}
+	}
+	return ti, nil
+}
+
+func hashFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, (10<<20)+1)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // NormalizeRel membersihkan path relatif dari model/pengguna menjadi bentuk
@@ -351,6 +499,12 @@ func ListFilesAt(root, rel string) (Listing, error) {
 		if !info.IsDir() {
 			return Listing{}, fmt.Errorf("path bukan folder: %s", clean)
 		}
+		// Subfolder symlink ke folder sensitif (mis. tautan -> .ssh)
+		// tidak boleh didaftar isinya tanpa izin; daftar nama file
+		// sensitif di folder biasa tetap boleh (isi tidak ikut).
+		if ti, ierr := inspectTarget(rootAbs, clean); ierr == nil && ti.Sensitive {
+			return Listing{}, fmt.Errorf("%w: folder %s (target %s) tidak boleh didaftar agent", ErrSensitive, clean, ti.ResolvedRel)
+		}
 		startRel = clean
 	}
 	patterns := loadGitignore(rootAbs)
@@ -415,11 +569,27 @@ func isBinaryName(name string) bool {
 
 // --- Baca file ---
 
-// ReadFile membaca file teks rel di dalam root proyek. File sensitif hanya
-// dibaca bila allowSensitive=true (izin eksplisit pengguna); tanpa izin
-// dikembalikan ErrSensitive tanpa isi apa pun. File binary ditolak
-// (ErrBinary). Isi dibatasi MaxReadBytes; pemotongan ditandai di akhir teks.
+// ReadFile membaca file teks rel di dalam root proyek. Sensitivitas
+// dinilai dari TARGET sebenarnya setelah symlink dievaluasi (dan
+// hardlink): alias polos ke .env tetap sensitif. File sensitif hanya
+// dibaca bila allowSensitive=true (izin eksplisit pengguna untuk target
+// itu); tanpa izin dikembalikan ErrSensitive tanpa isi apa pun. File
+// binary ditolak (ErrBinary). Isi dibatasi MaxReadBytes; pemotongan
+// ditandai di akhir teks.
 func ReadFile(root, rel string, allowSensitive bool) (string, error) {
+	return readFileBound(root, rel, allowSensitive, "", "")
+}
+
+// ReadFileApproved seperti ReadFile dengan allowSensitive=true, tetapi
+// hanya bila target teresolusi dan hash isi masih persis seperti saat
+// pengguna menyetujui (expectedResolvedRel/expectedSHA256 dari
+// InspectTarget). Bila file ditukar di antara persetujuan dan baca
+// (TOCTOU), pembacaan gagal dan persetujuan harus diminta ulang.
+func ReadFileApproved(root, rel, expectedResolvedRel, expectedSHA256 string) (string, error) {
+	return readFileBound(root, rel, true, expectedResolvedRel, expectedSHA256)
+}
+
+func readFileBound(root, rel string, allowSensitive bool, expectedResolvedRel, expectedSHA256 string) (string, error) {
 	rootAbs, err := resolveRoot(root)
 	if err != nil {
 		return "", err
@@ -428,8 +598,26 @@ func ReadFile(root, rel string, allowSensitive bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if IsSensitive(clean) && !allowSensitive {
+	ti, err := inspectTarget(rootAbs, clean)
+	if err != nil {
+		// Nama sensitif yang tidak ada tetap dilaporkan sensitif lebih
+		// dulu agar keberadaan file sensitif tidak dibocorkan beda error.
+		if IsSensitive(clean) && !allowSensitive {
+			return "", fmt.Errorf("%w: %s hanya bisa dibaca setelah izin eksplisit pengguna", ErrSensitive, clean)
+		}
+		return "", err
+	}
+	if ti.Sensitive && !allowSensitive {
+		if ti.ResolvedRel != clean {
+			return "", fmt.Errorf("%w: %s menunjuk file sensitif %s; hanya bisa dibaca setelah izin eksplisit pengguna", ErrSensitive, clean, ti.ResolvedRel)
+		}
 		return "", fmt.Errorf("%w: %s hanya bisa dibaca setelah izin eksplisit pengguna", ErrSensitive, clean)
+	}
+	if expectedResolvedRel != "" && ti.ResolvedRel != expectedResolvedRel {
+		return "", fmt.Errorf("file %s berubah target sejak persetujuan (%s -> %s); tidak dibaca, minta persetujuan ulang", clean, expectedResolvedRel, ti.ResolvedRel)
+	}
+	if expectedSHA256 != "" && ti.SHA256 != expectedSHA256 {
+		return "", fmt.Errorf("isi file %s berubah sejak persetujuan; tidak dibaca, minta persetujuan ulang", clean)
 	}
 	target, err := resolveInRoot(rootAbs, clean)
 	if err != nil {
@@ -460,7 +648,6 @@ func ReadFile(root, rel string, allowSensitive bool) (string, error) {
 		return "", fmt.Errorf("%w: %s tidak bisa dibaca sebagai teks", ErrBinary, clean)
 	}
 	text := strings.TrimSuffix(string(data), "\x00")
-	// Potongan bisa membelah karakter UTF-8 di ujung; rapikan.
 	for len(text) > 0 && !utf8.ValidString(text) {
 		text = text[:len(text)-1]
 	}
@@ -548,12 +735,13 @@ func SearchText(root, query string) ([]Hit, error) {
 		if IsSensitive(relSlash) || ignored(patterns, relSlash, false) || isBinaryName(d.Name()) {
 			return nil
 		}
-		if d.Type()&fs.ModeSymlink != 0 {
-			if _, err := resolveInRoot(rootAbs, relSlash); err != nil {
-				return nil
-			}
+		// Alias symlink/hardlink ke file sensitif tidak boleh bocor
+		// lewat pencarian: nilai target sebenarnya, bukan namanya.
+		ti, ierr := inspectTarget(rootAbs, relSlash)
+		if ierr != nil || ti.Sensitive || ti.IsDir {
+			return nil
 		}
-		info, err := d.Info()
+		info, err := os.Stat(p)
 		if err != nil || info.Size() > maxSearchFileBytes {
 			return nil
 		}

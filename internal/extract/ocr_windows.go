@@ -136,7 +136,7 @@ func ocrImages(images []pdfImage) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), ocrTimeout)
 	defer cancel()
 	args := append([]string{
-		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+		"-NoProfile", "-NonInteractive",
 		"-EncodedCommand", encodePowerShellCommand(ocrPowerShellScript),
 	}, paths...)
 	cmd := exec.CommandContext(ctx, powershell, args...)
@@ -219,7 +219,7 @@ func ocrRenderPDFPages(data []byte) ([]string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), ocrTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, powershell,
-		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+		"-NoProfile", "-NonInteractive",
 		"-EncodedCommand", encodePowerShellCommand(ocrRenderPowerShellScript),
 		pdfPath, dir)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -295,11 +295,17 @@ for ($i = 0; $i -lt $count; $i++) {
   try {
     $options = New-Object Windows.Data.Pdf.PdfPageRenderOptions
     $options.DestinationWidth = [uint32]2480
+    $options.DestinationHeight = [uint32]3508
     $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
     try {
       [System.WindowsRuntimeSystemExtensions]::AsTask($page.RenderToStreamAsync($stream, $options)).Wait()
       $stream.Seek(0)
       $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+      if ($decoder.PixelWidth -gt [Windows.Media.Ocr.OcrEngine]::MaxImageDimension -or $decoder.PixelHeight -gt [Windows.Media.Ocr.OcrEngine]::MaxImageDimension) {
+        [Console]::Out.WriteLine('===LEXOSFLOW-OCR-PAGE===')
+        [Console]::Out.WriteLine('')
+        continue
+      }
       $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
       if ($bitmap.BitmapPixelFormat -ne [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8) {
         $bitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($bitmap, [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8)

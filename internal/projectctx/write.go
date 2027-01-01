@@ -21,6 +21,8 @@ package projectctx
 //   - Tulis atomik: file sementara di folder yang sama lalu rename.
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -31,23 +33,35 @@ import (
 // MaxWriteBytes adalah batas konten write_file / hasil edit_file.
 const MaxWriteBytes = 500 << 10 // 500 KB
 
-// maxDiffBytes membatasi ukuran diff pratinjau yang dikirim ke UI.
-const maxDiffBytes = 16 << 10
-
-// maxDiffLines membatasi baris diff pratinjau.
-const maxDiffLines = 400
+// Diff pratinjau TIDAK dipotong: persetujuan pengguna wajib melihat
+// perubahan utuh (isi dibatasi MaxWriteBytes, jadi diff terikat).
 
 // WritePlan adalah rencana penulisan yang sudah divalidasi dan dilengkapi
 // diff pratinjau, tetapi belum diterapkan ke disk.
 type WritePlan struct {
 	Rel   string // path relatif ternormalisasi
 	IsNew bool   // file belum ada (akan dibuat, termasuk folder induk)
-	Diff  string // diff terpadu terbatas ukuran; file baru ditandai
+	Diff  string // diff terpadu UTUH (tidak dipotong); file baru ditandai
+	// BaseSHA256/NewSHA256 mengikat persetujuan ke isi persis yang
+	// dipratinjau; BaseBytes/NewBytes ukuran isi lama/baru.
+	BaseSHA256 string
+	NewSHA256  string
+	BaseBytes  int
+	NewBytes   int
 
 	baseContent string // isi saat rencana dibuat ("" bila baru)
 	newContent  string
 	exists      bool
 	mode        os.FileMode
+}
+
+func (p *WritePlan) fillHashes() {
+	base := sha256.Sum256([]byte(p.baseContent))
+	next := sha256.Sum256([]byte(p.newContent))
+	p.BaseSHA256 = hex.EncodeToString(base[:])
+	p.NewSHA256 = hex.EncodeToString(next[:])
+	p.BaseBytes = len(p.baseContent)
+	p.NewBytes = len(p.newContent)
 }
 
 // PlanWrite memvalidasi penulisan penuh content ke rel dan menyusun diff
@@ -73,6 +87,7 @@ func PlanWrite(root, rel, content string) (WritePlan, error) {
 		plan.mode = mode
 	}
 	plan.Diff = unifiedDiff(clean, plan.baseContent, content, plan.IsNew)
+	plan.fillHashes()
 	_ = rootAbs
 	return plan, nil
 }
@@ -109,11 +124,13 @@ func PlanEdit(root, rel, oldText, newText string) (WritePlan, error) {
 	if looksBinary([]byte(newText)) {
 		return WritePlan{}, fmt.Errorf("newText untuk %s terdeteksi binary; hanya teks yang boleh ditulis", clean)
 	}
-	return WritePlan{
+	plan := WritePlan{
 		Rel: clean, IsNew: false, exists: true,
 		baseContent: base, newContent: content, mode: mode,
 		Diff: unifiedDiff(clean, base, content, false),
-	}, nil
+	}
+	plan.fillHashes()
+	return plan, nil
 }
 
 // prepareWrite menjalankan guard bersama write/edit: normalisasi path,
@@ -144,6 +161,13 @@ func prepareWrite(root, rel string) (clean, rootAbs, target string, exists bool,
 		if info.IsDir() {
 			return "", "", "", false, fmt.Errorf("path adalah folder, bukan file: %s", clean)
 		}
+		// Hardlink alias ke file sensitif (atau file lain) tidak boleh
+		// ditulis agent: inode yang sama berarti nama lain ikut berubah
+		// pada penulisan in-place, dan rename atomik akan memutus tautan
+		// diam-diam. Tolak mutlak seperti file sensitif.
+		if isHardlinked(info, target) {
+			return "", "", "", false, fmt.Errorf("%w: %s adalah hardlink (inode bersama, mungkin alias file sensitif) dan tidak boleh ditulis agent", ErrSensitive, clean)
+		}
 		exists = true
 	} else if !os.IsNotExist(lerr) {
 		return "", "", "", false, fmt.Errorf("path %s tidak bisa diperiksa: %w", clean, lerr)
@@ -168,6 +192,15 @@ func prepareWrite(root, rel string) (clean, rootAbs, target string, exists bool,
 	evaluated = filepath.Clean(evaluated)
 	if evaluated != rootAbs && !strings.HasPrefix(evaluated, rootAbs+string(filepath.Separator)) {
 		return "", "", "", false, fmt.Errorf("path keluar dari folder proyek (symlink): %s", clean)
+	}
+	// Folder induk symlink ke folder sensitif (mis. tautan -> .ssh)
+	// membuat target sebenarnya sensitif walau nama permintaan polos.
+	if rest, rerr := filepath.Rel(ancestor, target); rerr == nil {
+		evalTarget := filepath.Join(evaluated, rest)
+		if relEval, rerr := filepath.Rel(rootAbs, evalTarget); rerr == nil &&
+			IsSensitive(filepath.ToSlash(relEval)) {
+			return "", "", "", false, fmt.Errorf("%w: %s menunjuk target sensitif %s dan tidak boleh ditulis agent", ErrSensitive, clean, filepath.ToSlash(relEval))
+		}
 	}
 	return clean, rootAbs, target, exists, nil
 }
@@ -285,8 +318,8 @@ func EditFile(root, rel, oldText, newText string) error {
 // --- Diff terpadu terbatas ---
 
 // unifiedDiff menyusun diff terpadu sederhana (konteks 3 baris) antara isi
-// lama dan baru. Ukuran dibatasi maxDiffLines/maxDiffBytes dengan tanda
-// pemotongan yang jelas. File baru ditandai pada header.
+// lama dan baru, UTUH tanpa pemotongan agar persetujuan tidak buta.
+// File baru ditandai pada header.
 func unifiedDiff(rel, oldContent, newContent string, isNew bool) string {
 	var sb strings.Builder
 	if isNew {
@@ -310,26 +343,19 @@ func unifiedDiff(rel, oldContent, newContent string, isNew bool) string {
 			}
 		}
 	}
-	lines := 0
 	skipped := false
 	for i, op := range ops {
 		if !keep[i] {
 			if !skipped {
 				sb.WriteString("@@ ... @@\n")
-				lines++
 				skipped = true
 			}
 			continue
 		}
 		skipped = false
-		if lines >= maxDiffLines || sb.Len() >= maxDiffBytes {
-			sb.WriteString("[...diff dipotong: perubahan lebih besar dari pratinjau ini...]\n")
-			break
-		}
 		sb.WriteByte(op.kind)
 		sb.WriteString(op.text)
 		sb.WriteString("\n")
-		lines++
 	}
 	return sb.String()
 }

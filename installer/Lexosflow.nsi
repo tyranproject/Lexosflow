@@ -3,9 +3,9 @@
 ;
 ; Kompilasi (dari folder proyek):
 ;   makensis installer\Lexosflow.nsi
-; Hasil bawaan: build\bin\Lexosflow-Setup-2.6.1.exe
+; Hasil bawaan: build\bin\Lexosflow-Setup-2.7.0.exe
 ; Lokasi hasil dan exe sumber bisa ditimpa saat kompilasi, contoh:
-;   makensis /DOUTFILE=C:\hasil\Lexosflow-Setup-2.6.1.exe installer\Lexosflow.nsi
+;   makensis /DOUTFILE=C:\hasil\Lexosflow-Setup-2.7.0.exe installer\Lexosflow.nsi
 ;
 ; Prinsip data: installer ini TIDAK PERNAH menyentuh %AppData%\Lexosflow
 ; (data workspace, pengaturan, API key terenkripsi). Install, upgrade, dan
@@ -16,9 +16,11 @@ Unicode True
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "WordFunc.nsh" ; ${VersionCompare} untuk cek downgrade
+!include "x64.nsh"      ; ${RunningX64} untuk guard arsitektur
+!include "WinVer.nsh"   ; ${AtLeastWin10} untuk guard versi Windows
 
 !define APPNAME "Lexosflow"
-!define APPVERSION "2.6.1"
+!define APPVERSION "2.7.0"
 !define PUBLISHER "Argih (tyranproject)"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\Lexosflow"
 !define APP_KEY "Software\Lexosflow"
@@ -29,6 +31,15 @@ Unicode True
 !endif
 !ifndef OUTFILE
   !define OUTFILE "..\build\bin\Lexosflow-Setup-${APPVERSION}.exe"
+!endif
+; EstimatedSize (KB) untuk entri Installed apps. CI dan
+; BUAT-INSTALLER-WINDOWS.bat menghitungnya dari ukuran exe nyata dan
+; meneruskannya sebagai /DESTIMATED_SIZE_KB=<kb>; nilai bawaan di bawah
+; adalah ukuran terpasang v2.6.1 (exe 28.011.008 byte + LICENSE/NOTICE/
+; THIRD_PARTY_NOTICES + uninstaller). Perbarui bila build manual tanpa
+; skrip pembantu dan ukuran exe berubah jauh.
+!ifndef ESTIMATED_SIZE_KB
+  !define ESTIMATED_SIZE_KB 27611
 !endif
 
 Name "${APPNAME} ${APPVERSION}"
@@ -45,12 +56,12 @@ ShowUninstDetails show
 !define MUI_UNICON "..\build\windows\icon.ico"
 
 ; --- Info versi file installer ----------------------------------------------
-VIProductVersion "2.6.1.0"
+VIProductVersion "2.7.0.0"
 VIAddVersionKey "ProductName" "Lexosflow"
 VIAddVersionKey "CompanyName" "Argih (tyranproject)"
 VIAddVersionKey "FileDescription" "Lexosflow Setup"
-VIAddVersionKey "FileVersion" "2.6.1.0"
-VIAddVersionKey "ProductVersion" "2.6.1.0"
+VIAddVersionKey "FileVersion" "2.7.0.0"
+VIAddVersionKey "ProductVersion" "2.7.0.0"
 VIAddVersionKey "LegalCopyright" "Copyright 2026 Argih (tyranproject)"
 
 ; --- Teks halaman (Bahasa Indonesia) -----------------------------------------
@@ -78,35 +89,46 @@ VIAddVersionKey "LegalCopyright" "Copyright 2026 Argih (tyranproject)"
 ; Fungsi bantu
 ; ============================================================================
 
-; Minta pengguna menutup Lexosflow bila sedang berjalan (jendela berjudul
-; persis "Lexosflow"). Tidak pernah membunuh proses secara diam-diam.
-Function EnsureAppClosed
+; Minta pengguna menutup Lexosflow bila prosesnya berjalan. Deteksi lewat
+; daftar proses (tasklist, nama image persis Lexosflow.exe), BUKAN judul
+; jendela: judul bisa berubah/tertutup aplikasi lain, dan proses tanpa
+; jendela (mis. sedang start) tetap mengunci file exe. Tidak pernah
+; membunuh proses secara diam-diam.
+!macro EnsureAppClosedImpl FUNCNAME ACTION
+Function ${FUNCNAME}
   ${Do}
-    FindWindow $0 "" "Lexosflow"
-    ${If} $0 == 0
+    nsExec::ExecToStack 'tasklist /FI "IMAGENAME eq Lexosflow.exe" /NH'
+    Pop $R0 ; exit code tasklist
+    Pop $R1 ; keluaran tasklist
+    StrCpy $R9 0
+    ${If} $R0 == 0
+      ; Cari substring "Lexosflow.exe" (13 karakter) secara manual agar
+      ; tidak bergantung plugin/makro tambahan.
+      StrLen $R2 $R1
+      StrCpy $R3 0
+      ${DoWhile} $R3 < $R2
+        StrCpy $R4 $R1 13 $R3
+        ${If} $R4 == "Lexosflow.exe"
+          StrCpy $R9 1
+          ${ExitDo}
+        ${EndIf}
+        IntOp $R3 $R3 + 1
+      ${Loop}
+    ${EndIf}
+    ${If} $R9 == 0
       ${ExitDo}
     ${EndIf}
     ${If} ${Silent}
-      Abort "Lexosflow sedang berjalan. Tutup dulu aplikasinya, lalu jalankan installer lagi."
+      Abort "Lexosflow sedang berjalan. Tutup dulu aplikasinya, lalu jalankan ${ACTION} lagi."
     ${EndIf}
     MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Lexosflow sedang berjalan.$\r$\n$\r$\nTutup dulu aplikasinya agar file program bisa diperbarui dengan aman, lalu klik Coba Lagi. Data kamu tidak akan hilang." IDRETRY +2
-    Abort "Pemasangan dibatalkan karena Lexosflow masih berjalan."
+    Abort "${ACTION} dibatalkan karena Lexosflow masih berjalan."
   ${Loop}
 FunctionEnd
+!macroend
 
-Function un.EnsureAppClosed
-  ${Do}
-    FindWindow $0 "" "Lexosflow"
-    ${If} $0 == 0
-      ${ExitDo}
-    ${EndIf}
-    ${If} ${Silent}
-      Abort "Lexosflow sedang berjalan. Tutup dulu aplikasinya, lalu jalankan uninstall lagi."
-    ${EndIf}
-    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Lexosflow sedang berjalan.$\r$\n$\r$\nTutup dulu aplikasinya, lalu klik Coba Lagi." IDRETRY +2
-    Abort "Penghapusan dibatalkan karena Lexosflow masih berjalan."
-  ${Loop}
-FunctionEnd
+!insertmacro EnsureAppClosedImpl EnsureAppClosed "pemasangan"
+!insertmacro EnsureAppClosedImpl un.EnsureAppClosed "penghapusan"
 
 ; Cek Microsoft Edge WebView2 Runtime dari registry. Bila tidak ditemukan,
 ; beri tahu + tawarkan membuka halaman unduh resmi Microsoft. Installer
@@ -153,6 +175,22 @@ FunctionEnd
 
 Function .onInit
   SetShellVarContext current
+  ; Lexosflow hanya dibangun untuk Windows 10/11 x64 (windows/amd64).
+  ; Gagal jelas di awal lebih baik daripada terpasang lalu tidak jalan.
+  ${IfNot} ${RunningX64}
+    ${If} ${Silent}
+      Abort "Lexosflow membutuhkan Windows 64-bit (x64); komputer ini bukan x64."
+    ${EndIf}
+    MessageBox MB_OK|MB_ICONSTOP "Lexosflow membutuhkan Windows 64-bit (x64).$\r$\n$\r$\nKomputer ini tampaknya bukan x64, jadi pemasangan dibatalkan."
+    Abort
+  ${EndIf}
+  ${IfNot} ${AtLeastWin10}
+    ${If} ${Silent}
+      Abort "Lexosflow membutuhkan Windows 10 atau 11."
+    ${EndIf}
+    MessageBox MB_OK|MB_ICONSTOP "Lexosflow membutuhkan Windows 10 atau 11.$\r$\n$\r$\nVersi Windows di komputer ini lebih lama, jadi pemasangan dibatalkan."
+    Abort
+  ${EndIf}
   Call CheckDowngrade
   Call EnsureAppClosed
 FunctionEnd
@@ -171,6 +209,10 @@ Section "Lexosflow" SecMain
   ; Menimpa exe lama saat upgrade; folder data %AppData%\Lexosflow tidak
   ; disentuh sama sekali oleh installer ini.
   File "${EXE_SRC}"
+  ; Lisensi & atribusi pihak ketiga ikut terpasang di folder program.
+  File "..\LICENSE"
+  File "..\NOTICE"
+  File "..\docs\THIRD_PARTY_NOTICES.md"
 
   ; Shortcut Desktop + Start Menu (per-user). Ikon shortcut dinyatakan
   ; EKSPLISIT: ikon final yang tertanam di Lexosflow.exe (indeks 0), bukan
@@ -193,7 +235,7 @@ Section "Lexosflow" SecMain
   WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegStr HKCU "${UNINSTALL_KEY}" "QuietUninstallString" '"$INSTDIR\Uninstall.exe" /S'
-  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" 11400
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "EstimatedSize" ${ESTIMATED_SIZE_KB}
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
   WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
 
@@ -211,6 +253,9 @@ Section "Uninstall"
   RMDir "$SMPROGRAMS\Lexosflow"
 
   Delete "$INSTDIR\Lexosflow.exe"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\NOTICE"
+  Delete "$INSTDIR\THIRD_PARTY_NOTICES.md"
   Delete "$INSTDIR\Uninstall.exe"
   ; RMDir tanpa /r: hanya menghapus folder instalasi bila sudah kosong,
   ; supaya file lain milik pengguna di folder itu tidak ikut terhapus.

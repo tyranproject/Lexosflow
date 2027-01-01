@@ -31,7 +31,7 @@ import (
 )
 
 // Version adalah versi aplikasi Lexosflow.
-const Version = "2.6.1"
+const Version = "2.7.0"
 
 // App adalah binding Wails (window.go.main.App). Semua method bertukar JSON
 // string sesuai CONTRACT.md; kegagalan dikembalikan sebagai error.
@@ -260,9 +260,18 @@ func (a *App) ImportState() (string, error) {
 	if info.Size() > store.MaxStateBytes {
 		return "", fmt.Errorf("file impor terlalu besar: %d byte (maks %d)", info.Size(), store.MaxStateBytes)
 	}
-	data, err := os.ReadFile(path)
+	// Baca terbatas: file bisa tumbuh di antara Stat dan baca.
+	f, err := os.Open(path)
 	if err != nil {
 		return "", err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, store.MaxStateBytes+1))
+	if err != nil {
+		return "", err
+	}
+	if len(data) > store.MaxStateBytes {
+		return "", fmt.Errorf("file impor terlalu besar: lebih dari %d byte", store.MaxStateBytes)
 	}
 	return string(data), nil
 }
@@ -625,17 +634,19 @@ func (a *App) RunHarness(id, template, prompt, cwd string) error {
 // --- Chat AI & secret ---
 
 // providerKey mengambil API key profil provider dari secret store:
-// "provider:<profileId>" didahulukan, fallback legacy "provider" bila
-// kosong; profileID kosong (permintaan lama) memakai legacy saja.
-// Nilai key tidak pernah dikembalikan ke frontend.
+// "provider:<profileId>" didahulukan; key legacy "provider" HANYA untuk
+// profil asal migrasi yang tercatat (audit 2027-01-01), tidak pernah
+// untuk profil lain atau profileID kosong. Nilai key tidak pernah
+// dikembalikan ke frontend.
 func (a *App) providerKey(profileID string) (string, error) {
 	return a.secrets.ProviderKey(profileID)
 }
 
 // MigrateLegacySecret menyalin API key legacy "provider" ke nama per
-// profil "provider:<profileID>" bila nama per profil masih kosong dan key
-// legacy ada (v2.3.0). Key legacy tidak dihapus; idempoten. profileID
-// divalidasi huruf/angka/-/_ maks 64 karakter.
+// profil "provider:<profileID>" dan mencatat profil itu sebagai asal
+// migrasi. Hanya migrasi PERTAMA yang mengklaim key legacy; migrasi
+// profil lain sesudahnya no-op (key tidak disalin ke profil lain).
+// Key legacy tidak dihapus; idempoten untuk profil asal.
 func (a *App) MigrateLegacySecret(profileID string) error {
 	if err := a.ready(); err != nil {
 		return err
@@ -653,22 +664,27 @@ func (a *App) ExtractFile(name, base64Content string) (string, error) {
 }
 
 // ChatComplete memanggil provider OpenAI-compatible. API key diambil dari
-// secret store di Go (v2.3.0: "provider:<providerId>" dengan fallback
-// legacy "provider"), tidak pernah dari frontend. Hasil return adalah teks
-// jawaban polos (bukan JSON).
+// secret store di Go per profil providerId (key legacy hanya untuk
+// profil asal migrasi), tidak pernah dari frontend. Provider lokal
+// loopback dipanggil tanpa key; redirect ber-body/lintas host/berubah
+// skema ditolak. Hasil return adalah teks jawaban polos (bukan JSON).
 //
-// v2.4.0: reqJSON boleh memuat projectPath/projectName/
-// approvedSensitiveFiles. Bila projectPath terisi, agent bisa membaca dan
-// mengubah folder proyek aktif lewat tools (file sensitif butuh izin baca,
-// tulis/edit selalu butuh izin dengan diff; lihat ApproveSensitiveFile dan
-// ApproveWrite). Event "chat:<id>" payload JSON:
+// reqJSON boleh memuat projectPath/projectName. Field lama
+// approvedSensitiveFiles DIABAIKAN backend (tidak dipercaya dari
+// request/impor): persetujuan baca sensitif selalu diminta per chat.
+// Bila projectPath terisi, agent bisa membaca dan mengubah folder
+// proyek aktif lewat tools (file sensitif butuh izin baca terikat
+// target+hash, tulis/edit selalu butuh izin dengan diff UTUH).
+// Event "chat:<id>" payload JSON:
 //   - {type:"chunk", data}
 //   - {type:"progress", step, action, detail, filesRead, filesChanged}
 //     action: waiting_provider|list_files|read_file|search_text|
 //     write_file|edit_file|fallback_context|sensitive_request
-//   - {type:"sensitive_request", step, detail:relPath} (tunggu maks 60 dtk)
-//   - {type:"write_request", step, detail:relPath, action, diff, isNew}
-//     (tunggu maks 120 dtk)
+//   - {type:"sensitive_request", step, detail:relPath, resolvedPath,
+//     sha256} (tunggu maks 60 dtk)
+//   - {type:"write_request", step, detail:relPath, action, diff (utuh),
+//     isNew, baseSha256, newSha256, baseBytes, newBytes,
+//     diffTruncated:false} (tunggu maks 120 dtk)
 //   - {type:"done", note?, filesRead, filesChanged,
 //     contextMode:"tools"|"fallback"|"none"}
 //   - {type:"error", data, code?, status?, retryAfterSeconds?, filesRead, filesChanged, contextMode}
@@ -731,7 +747,7 @@ func (a *App) ChatComplete(reqJSON string) (string, error) {
 		emitError(err, nil, nil, chat.ContextModeNone)
 		return "", err
 	}
-	if strings.TrimSpace(apiKey) == "" && !chat.IsLocalBaseURL(req.BaseURL) {
+	if !chat.ProviderReady(req.BaseURL, apiKey) {
 		err := errors.New("[provider:missing_api_key] API key belum diatur; isi di Settings → Providers")
 		emitError(err, nil, nil, chat.ContextModeNone)
 		return "", err
@@ -775,11 +791,12 @@ func (a *App) ChatComplete(reqJSON string) (string, error) {
 		// Izin baca file sensitif: daftarkan penantian DULU, baru emit
 		// sensitive_request, agar ApproveSensitiveFile dari UI tidak
 		// pernah datang sebelum backend siap menerimanya.
-		ApproveSensitive: func(actx context.Context, step int, relPath string) bool {
+		ApproveSensitive: func(actx context.Context, step int, relPath, resolvedRel, sha256 string) bool {
 			ch := a.registerWaiter(&a.sensitiveWaiters, req.ID, relPath)
 			defer a.unregisterWaiter(&a.sensitiveWaiters, req.ID, relPath, ch)
 			emitPayload(map[string]any{
 				"type": "sensitive_request", "step": step, "detail": relPath,
+				"resolvedPath": resolvedRel, "sha256": sha256,
 			})
 			select {
 			case approved := <-ch:
@@ -789,12 +806,16 @@ func (a *App) ChatComplete(reqJSON string) (string, error) {
 			}
 		},
 		// Izin tulis/edit file: sama, dengan diff pratinjau untuk UI.
-		ApproveWrite: func(actx context.Context, step int, relPath, action, diff string, isNew bool) bool {
-			ch := a.registerWaiter(&a.writeWaiters, req.ID, relPath)
-			defer a.unregisterWaiter(&a.writeWaiters, req.ID, relPath, ch)
+		ApproveWrite: func(actx context.Context, wa chat.WriteApproval) bool {
+			ch := a.registerWaiter(&a.writeWaiters, req.ID, wa.RelPath)
+			defer a.unregisterWaiter(&a.writeWaiters, req.ID, wa.RelPath, ch)
+			// Diff UTUH (tidak dipotong backend) + hash isi lama/baru.
 			emitPayload(map[string]any{
-				"type": "write_request", "step": step, "detail": relPath,
-				"action": action, "diff": diff, "isNew": isNew,
+				"type": "write_request", "step": wa.Step, "detail": wa.RelPath,
+				"action": wa.Action, "diff": wa.Diff, "isNew": wa.IsNew,
+				"baseSha256": wa.BaseSHA256, "newSha256": wa.NewSHA256,
+				"baseBytes": wa.BaseBytes, "newBytes": wa.NewBytes,
+				"diffTruncated": false,
 			})
 			select {
 			case approved := <-ch:
@@ -938,8 +959,8 @@ func (a *App) CancelChat() error {
 }
 
 // ListModels mengambil daftar model provider (GET {baseURL}/models)
-// memakai API key profil providerID (v2.3.0: "provider:<id>", fallback
-// legacy "provider"). Hasil JSON selalu
+// memakai API key profil providerID ("provider:<id>"; key legacy hanya
+// untuk profil asal migrasi). Hasil JSON selalu
 // {"ok":bool,"models":[string],"message":string,"code"?,"status"?,
 // "retryAfterSeconds"?}; kegagalan provider
 // dilaporkan ok=false + pesan jelas, bukan error binding, agar frontend
@@ -960,7 +981,7 @@ func (a *App) ListModels(baseURL, providerID string) (string, error) {
 }
 
 // TestConnection memeriksa provider lewat GET /models memakai key profil
-// providerID (fallback legacy "provider").
+// providerID (key legacy hanya untuk profil asal migrasi).
 func (a *App) TestConnection(baseURL, model, providerID string) (string, error) {
 	if err := a.ready(); err != nil {
 		return "", err
@@ -975,7 +996,7 @@ func (a *App) TestConnection(baseURL, model, providerID string) (string, error) 
 
 // GenerateImage membuat gambar lewat POST {baseURL}/images/generations
 // (v2.2.0). reqJSON {baseURL, model, prompt, providerId}; API key dari
-// secret store profil providerId (fallback legacy "provider"), tidak
+// secret store profil providerId (key legacy hanya profil asal), tidak
 // pernah dari frontend. Hasil JSON selalu
 // {"ok":true,"image":"data:image/png;base64,..."|url} atau
 // {"ok":false,"message":"..."} — kegagalan provider/validasi dilaporkan
@@ -1015,6 +1036,23 @@ func (a *App) HasSecret(name string) (bool, error) {
 		return false, err
 	}
 	return a.secrets.Has(name)
+}
+
+// ProviderReady melaporkan apakah provider siap dipanggil backend
+// untuk profil providerID pada baseURL ini: provider lokal (loopback,
+// mis. Ollama/LM Studio) siap TANPA API key; provider jauh wajib punya
+// key profilnya (key legacy hanya untuk profil asal migrasi). Frontend
+// wajib memakai ini untuk logika hasKey, bukan HasSecret mentah, agar
+// provider lokal benar-benar dipanggil.
+func (a *App) ProviderReady(baseURL, providerID string) (bool, error) {
+	if err := a.ready(); err != nil {
+		return false, err
+	}
+	apiKey, err := a.providerKey(providerID)
+	if err != nil {
+		return false, err
+	}
+	return chat.ProviderReady(baseURL, apiKey), nil
 }
 
 // DeleteSecret menghapus secret.
@@ -1120,8 +1158,11 @@ func (a *App) CheckUpdate(updateURL string) (string, error) {
 			if len(via) >= 5 {
 				return errors.New("terlalu banyak redirect")
 			}
-			if via[0].URL.Scheme == "https" && req.URL.Scheme != "https" {
-				return errors.New("redirect update turun ke http ditolak")
+			if req.URL.User != nil {
+				return errors.New("redirect update ber-userinfo ditolak")
+			}
+			if req.URL.Scheme != via[0].URL.Scheme {
+				return errors.New("redirect update berubah skema ditolak")
 			}
 			return nil
 		},
@@ -1266,7 +1307,7 @@ func (a *App) KillPTY(id string) error {
 // EmbedTexts membuat embedding teks lewat provider OpenAI-compatible
 // (internal/chat). reqJSON: {baseURL, model, providerId?, texts:[...]};
 // API key diambil backend dari secret store per profil provider
-// (a.providerKey, fallback legacy) dan tidak pernah datang dari frontend.
+// (a.providerKey; key legacy hanya profil asal) dan tidak pernah dari frontend.
 // Mengembalikan JSON hasil embedding dari chat.EmbedTexts apa adanya.
 func (a *App) EmbedTexts(reqJSON string) (string, error) {
 	if err := a.ready(); err != nil {

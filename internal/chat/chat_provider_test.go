@@ -12,8 +12,9 @@ import (
 )
 
 // TestProviderKeyPerProfileHeader membuktikan alur v2.3.0: dua profil
-// dengan key berbeda mengirim header Authorization masing-masing, dan
-// profil tanpa key sendiri fallback ke key legacy "provider".
+// dengan key berbeda mengirim header Authorization masing-masing.
+// Profil tanpa key sendiri TIDAK menerima key legacy (hanya profil
+// asal migrasi yang boleh); ke server lokal ia jalan tanpa header auth.
 func TestProviderKeyPerProfileHeader(t *testing.T) {
 	store, err := secret.New(t.TempDir())
 	if err != nil {
@@ -64,10 +65,10 @@ func TestProviderKeyPerProfileHeader(t *testing.T) {
 	}
 	complete("p-a")
 	complete("p-b")
-	complete("p-tanpa-key") // fallback legacy
-	complete("")            // permintaan lama: legacy
+	complete("p-tanpa-key") // tanpa key: legacy tidak diberikan
+	complete("")            // tanpa profil: legacy tidak diberikan
 
-	want := []string{"Bearer sk-aaa", "Bearer sk-bbb", "Bearer sk-legacy", "Bearer sk-legacy"}
+	want := []string{"Bearer sk-aaa", "Bearer sk-bbb", "", ""}
 	if len(gotAuth) != len(want) {
 		t.Fatalf("header terkirim = %v, mau %v", gotAuth, want)
 	}

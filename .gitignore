@@ -1,5 +1,30 @@
+# Dependency & hasil build — tidak pernah di-commit.
 frontend/node_modules/
+# frontend/dist TIDAK di-commit: clone segar wajib membangun frontend dulu
+# (npm ci + npm run build, atau wails build yang melakukannya). Commit dist
+# sebagian pernah menghasilkan exe kosong diam-diam; lihat README
+# "Bangun dari sumber" dan scripts/check-frontend-dist.mjs.
+frontend/dist/
 build/bin/
 *.exe
-# frontend/dist SENGAJA ter-commit (jangan di-gitignore): hasil build
-# frontend ikut repo agar clone bisa langsung membangun aplikasi.
+*.msi
+
+# Sertifikat & rahasia penandatanganan — JANGAN PERNAH di-commit.
+# (docs/SIGNING.md; password PFX hanya lewat prompt aman.)
+*.pfx
+*.p12
+*.pem
+*.key
+*.cer
+*.crt
+*.keystore
+.env
+.env.*
+!.env.example
+id_rsa*
+id_ed25519*
+
+# Artefak lokal
+*.log
+.DS_Store
+Thumbs.db

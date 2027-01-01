@@ -9,11 +9,14 @@
 // pernah masuk sini.
 //
 // Keamanan data (v2.1.0):
-//   - Semua operasi dilindungi mutex; Update melakukan load-modify-save di
-//     bawah lock yang sama sehingga save frontend dan MCP (save_memory)
-//     tidak saling menimpa (lost-update).
-//   - Setiap Save yang menimpa state lama yang valid lebih dulu menyalin
-//     versi sebelumnya ke state.json.bak (backup bergilir satu generasi).
+//   - Semua operasi dilindungi mutex DALAM proses dan file lock
+//     ANTAR-proses (state.json.lock, flock/LockFileEx): dua instance
+//     Lexosflow tidak saling menimpa. Update melakukan load-modify-save
+//     di bawah kedua lock itu.
+//   - Pembacaan state dibatasi MaxStateBytes SEBELUM dibaca ke memori
+//     (Stat + LimitReader): file raksasa dikarantina, bukan OOM.
+//   - Setiap Save yang menimpa state lama yang valid lebih dulu
+//     menggeser backup: state.json.bak (terbaru), .bak.1, .bak.2.
 //   - Load atas file korup (bukan JSON, bukan objek, versi masa depan,
 //     terlalu besar) mengkarantina file itu menjadi
 //     state.json.corrupt-<timestamp> (tidak dihapus) lalu mengembalikan
@@ -28,6 +31,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -66,7 +70,12 @@ type JSONStore struct {
 	dir      string
 	path     string
 	revision int64 // naik setiap Save/Update berhasil; untuk diagnostik
+	// lockTimeout batas menunggu file lock antar-proses.
+	lockTimeout time.Duration
 }
+
+// backupGenerations adalah jumlah generasi backup yang dipertahankan.
+const backupGenerations = 3
 
 // DataDir mengembalikan folder data aplikasi: os.UserConfigDir()/Lexosflow
 // (Windows: %AppData%\Lexosflow, Linux: ~/.config/Lexosflow).
@@ -90,7 +99,8 @@ func New(dir string) (*JSONStore, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("membuat folder data: %w", err)
 	}
-	return &JSONStore{dir: dir, path: filepath.Join(dir, "state.json")}, nil
+	return &JSONStore{dir: dir, path: filepath.Join(dir, "state.json"),
+		lockTimeout: 10 * time.Second}, nil
 }
 
 // Dir mengembalikan folder data aplikasi.
@@ -181,14 +191,50 @@ func (s *JSONStore) quarantineLocked() (string, error) {
 	}
 }
 
-// loadLocked membaca dan memvalidasi state. Pemanggil wajib memegang s.mu.
-// File belum ada -> ("", nil). File korup -> dikarantina + error jelas.
+// readStateCapped membaca file state dengan batas MaxStateBytes yang
+// ditegakkan dari Stat dan LimitReader, bukan sesudah seluruh file
+// masuk memori. File melebihi batas adalah error validasi (korup).
+func readStateCapped(path string) ([]byte, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Size() > MaxStateBytes {
+		return nil, fmt.Errorf("state terlalu besar: %d byte (maks %d)", info.Size(), MaxStateBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, MaxStateBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxStateBytes {
+		return nil, fmt.Errorf("state terlalu besar: lebih dari %d byte", MaxStateBytes)
+	}
+	return data, nil
+}
+
+// loadLocked membaca dan memvalidasi state. Pemanggil wajib memegang
+// s.mu dan file lock. File belum ada -> ("", nil). File korup/terlalu
+// besar -> dikarantina + error jelas.
 func (s *JSONStore) loadLocked() (string, error) {
-	data, err := os.ReadFile(s.path)
+	data, err := readStateCapped(s.path)
 	if errors.Is(err, os.ErrNotExist) {
 		return "", nil
 	}
 	if err != nil {
+		// Ukuran melebihi batas diperlakukan korup: karantina tanpa
+		// membaca isinya ke memori.
+		if strings.Contains(err.Error(), "terlalu besar") {
+			name, qerr := s.quarantineLocked()
+			if qerr != nil {
+				return "", fmt.Errorf("state tersimpan korup (%v) dan gagal dikarantina: %w", err, qerr)
+			}
+			return "", fmt.Errorf("state tersimpan korup (%v); file asli dikarantina sebagai %s dan tidak dihapus", err, name)
+		}
 		return "", fmt.Errorf("membaca state: %w", err)
 	}
 	if verr := validateState(string(data)); verr != nil {
@@ -201,12 +247,33 @@ func (s *JSONStore) loadLocked() (string, error) {
 	return string(data), nil
 }
 
+// withLocks menjalankan fn di bawah mutex dalam-proses dan file lock
+// antar-proses (state.json.lock).
+func (s *JSONStore) withLocks(fn func() error) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	timeout := s.lockTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+	unlock, err := lockFile(s.path+".lock", timeout)
+	if err != nil {
+		return fmt.Errorf("mengunci state: %w", err)
+	}
+	defer unlock()
+	return fn()
+}
+
 // Load membaca state; file belum ada berarti "" tanpa error, file korup
 // dikarantina lalu error (bukan state kosong).
 func (s *JSONStore) Load() (string, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.loadLocked()
+	var out string
+	err := s.withLocks(func() error {
+		var err error
+		out, err = s.loadLocked()
+		return err
+	})
+	return out, err
 }
 
 // writeAtomicLocked menulis data ke dest secara atomik (tmp 0600 + fsync +
@@ -257,15 +324,21 @@ func (s *JSONStore) saveLocked(stateJSON string) error {
 	if err := validateStateForSave(stateJSON); err != nil {
 		return err
 	}
-	if prev, err := os.ReadFile(s.path); err == nil {
+	if prev, err := readStateCapped(s.path); err == nil {
 		if validateState(string(prev)) == nil {
-			if err := s.writeAtomicLocked(s.BackupPath(), string(prev)); err != nil {
-				return fmt.Errorf("membuat backup state.json.bak: %w", err)
+			if err := s.rotateBackupsLocked(string(prev)); err != nil {
+				return fmt.Errorf("membuat backup state: %w", err)
 			}
 		} else if _, qerr := s.quarantineLocked(); qerr != nil {
 			return fmt.Errorf("state lama korup dan gagal dikarantina: %w", qerr)
 		}
-	} else if !errors.Is(err, os.ErrNotExist) {
+	} else if errors.Is(err, os.ErrNotExist) {
+		// Belum ada state lama; tidak ada backup.
+	} else if strings.Contains(err.Error(), "terlalu besar") {
+		if _, qerr := s.quarantineLocked(); qerr != nil {
+			return fmt.Errorf("state lama korup dan gagal dikarantina: %w", qerr)
+		}
+	} else {
 		return fmt.Errorf("membaca state lama sebelum menyimpan: %w", err)
 	}
 	if err := s.writeAtomicLocked(s.path, stateJSON); err != nil {
@@ -275,12 +348,26 @@ func (s *JSONStore) saveLocked(stateJSON string) error {
 	return nil
 }
 
+// rotateBackupsLocked menggeser backup lama (.bak -> .bak.1 -> .bak.2,
+// yang tertua dibuang) lalu menulis prev sebagai .bak terbaru.
+func (s *JSONStore) rotateBackupsLocked(prev string) error {
+	for gen := backupGenerations - 1; gen >= 1; gen-- {
+		src := s.BackupPath()
+		if gen > 1 {
+			src = fmt.Sprintf("%s.%d", s.BackupPath(), gen-1)
+		}
+		dst := fmt.Sprintf("%s.%d", s.BackupPath(), gen)
+		if err := os.Rename(src, dst); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return s.writeAtomicLocked(s.BackupPath(), prev)
+}
+
 // Save memvalidasi JSON dan ukuran, lalu menulis atomik (tmp + rename)
-// dengan backup state.json.bak dari versi sebelumnya.
+// dengan backup bergilir dari versi sebelumnya.
 func (s *JSONStore) Save(stateJSON string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.saveLocked(stateJSON)
+	return s.withLocks(func() error { return s.saveLocked(stateJSON) })
 }
 
 // Update menjalankan load-modify-save di bawah satu lock: fn menerima
@@ -289,18 +376,18 @@ func (s *JSONStore) Save(stateJSON string) error {
 // wajib dipakai penulis parsial (mis. MCP save_memory) agar tidak
 // menimpa perubahan frontend yang terjadi di antara load dan save.
 func (s *JSONStore) Update(fn func(current string) (string, error)) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	current, err := s.loadLocked()
-	if err != nil {
-		return err
-	}
-	next, err := fn(current)
-	if err != nil {
-		return err
-	}
-	if next == "" || next == current {
-		return nil
-	}
-	return s.saveLocked(next)
+	return s.withLocks(func() error {
+		current, err := s.loadLocked()
+		if err != nil {
+			return err
+		}
+		next, err := fn(current)
+		if err != nil {
+			return err
+		}
+		if next == "" || next == current {
+			return nil
+		}
+		return s.saveLocked(next)
+	})
 }

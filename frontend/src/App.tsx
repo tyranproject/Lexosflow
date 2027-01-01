@@ -9,6 +9,7 @@ import {
 import { bridge, type AppInfo } from './bridge';
 import {
   demoState, emptyState, emptyPerProject, normalizeState, uid, EXT_META, activeModel, activeProvider,
+  produceState, isLocalProvider,
   type AppState, type ExtId, type View, isValidBgImage,
 } from './state';
 import { t, type Lang } from './i18n';
@@ -66,6 +67,46 @@ function safeBgImageUrl(value: string): string {
   // Hanya data URL gambar yang lolos validasi format+dimensi (anti force close).
   return isValidBgImage(value) ? value : '';
 }
+/* Kontras adaptif: luminansi relatif warna/gambar latar pengguna dipakai
+   untuk menguatkan scrim panel bila latar terlalu terang (tema gelap)
+   atau terlalu gelap (tema terang), agar teks tetap terbaca. */
+function relLuminance(r: number, g: number, b: number): number {
+  const f = (v: number) => { const x = v / 255; return x <= 0.03928 ? x / 12.92 : ((x + 0.055) / 1.055) ** 2.4; };
+  return 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+}
+function hexLuminance(hex: string): number | null {
+  const m = /^#([0-9a-f]{6})$/i.exec(hex.trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return relLuminance((n >> 16) & 255, (n >> 8) & 255, n & 255);
+}
+let bgLumCache: { value: string; lum: number } | null = null;
+/** Luminansi rata-rata gambar latar (sampel 24x24 di canvas); null bila gagal. */
+function sampleImageLuminance(dataUrl: string): Promise<number | null> {
+  if (bgLumCache?.value === dataUrl) return Promise.resolve(bgLumCache.lum);
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const c = document.createElement('canvas');
+        c.width = 24; c.height = 24;
+        const g = c.getContext('2d');
+        if (!g) { resolve(null); return; }
+        g.drawImage(img, 0, 0, 24, 24);
+        const data = g.getImageData(0, 0, 24, 24).data;
+        let sum = 0; let count = 0;
+        for (let i = 0; i < data.length; i += 16) {
+          sum += relLuminance(data[i], data[i + 1], data[i + 2]); count++;
+        }
+        const lum = count ? sum / count : 0;
+        bgLumCache = { value: dataUrl, lum };
+        resolve(lum);
+      } catch { resolve(null); }
+    };
+    img.onerror = () => resolve(null);
+    img.src = dataUrl;
+  });
+}
 
 interface ApprovalReq { id: string; title: string; detail: string; resolve: (v: boolean) => void }
 
@@ -76,7 +117,7 @@ export default function App() {
     const valid: View[] = ['chat', 'board', 'list', 'files', 'terminal', 'memory', 'extensions', 'settings', ...EXT_META.map((e) => e.id)];
     return valid.includes(h) ? h : 'chat';
   });
-  const [visited, setVisited] = useState<Set<string>>(() => new Set([EXT_META.some((e) => e.id === view) ? 'extensions' : view]));
+  const [visited, setVisited] = useState<Set<string>>(() => new Set([EXT_META.some((e) => e.id === view) ? 'extensions' : view === 'list' ? 'board' : view]));
   const [rail, setRail] = useState(false);
   const [approvals, setApprovals] = useState<ApprovalReq[]>([]);
   const [toast, setToast] = useState('');
@@ -86,7 +127,7 @@ export default function App() {
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQ, setSearchQ] = useState('');
   const [fileHits, setFileHits] = useState<string[]>([]);
-  const [openFileRequest, setOpenFileRequest] = useState<{ rel: string; nonce: number } | null>(null);
+  const [openFileRequest, setOpenFileRequest] = useState<{ rel: string; line?: number; nonce: number } | null>(null);
   const [chatContext, setChatContext] = useState<{ rel: string; content: string } | null>(null);
   const [newPath, setNewPath] = useState('');
   const [newName, setNewName] = useState('');
@@ -111,6 +152,8 @@ export default function App() {
   const projectSwitchGuardRef = useRef<(() => Promise<boolean>) | null>(null);
   const searchTokenRef = useRef(0);
   const [projectSwitching, setProjectSwitching] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<{ id: string; name: string } | null>(null);
+  const [bgImageLum, setBgImageLum] = useState<number | null>(null);
   const prevProjectIdRef = useRef<string | null>(null);
 
   /* Muat state awal: bedakan "belum ada state" ("") vs "gagal baca" (error/korup/versi asing). */
@@ -203,10 +246,23 @@ export default function App() {
     };
   }, [flushSave]);
 
-  /* Tema terang/gelap dari settings. */
+  /* Tema terang/gelap + bahasa dokumen dari settings. */
   useEffect(() => {
     document.documentElement.dataset.theme = state?.settings.theme ?? 'dark';
   }, [state?.settings.theme]);
+  useEffect(() => { document.documentElement.lang = lang; }, [lang]);
+  /* Sampel luminansi gambar latar untuk scrim adaptif (cache per gambar). */
+  const bgImageRaw = state?.settings.appearance?.bgImage ?? '';
+  const bgPresetRaw = state?.settings.appearance?.bgPreset;
+  useEffect(() => {
+    if (bgPresetRaw !== 'image' || !bgImageRaw || !isValidBgImage(bgImageRaw)) {
+      setBgImageLum(null);
+      return;
+    }
+    let alive = true;
+    void sampleImageLuminance(bgImageRaw).then((lum) => { if (alive) setBgImageLum(lum); });
+    return () => { alive = false; };
+  }, [bgImageRaw, bgPresetRaw]);
 
   /* Animasi halus saat ganti proyek (fade/slide ringan di .main;
      dimatikan CSS bila prefers-reduced-motion). Ganti proyek tidak
@@ -233,8 +289,9 @@ export default function App() {
   const update = useCallback((fn: (draft: AppState) => void) => {
     setState((prev) => {
       if (!prev) return prev;
-      const draft = structuredClone(prev) as AppState;
-      fn(draft);
+      // Copy-on-write: hanya jalur yang diubah yang di-clone, bukan
+      // seluruh state (penting saat streaming chat per chunk).
+      const draft = produceState(prev, fn);
       latestRef.current = draft;
       return draft;
     });
@@ -242,7 +299,9 @@ export default function App() {
 
   const navigate = useCallback((v: View) => {
     setView(v);
-    const key = EXT_META.some((e) => e.id === v) ? 'extensions' : v;
+    // Board & List adalah SATU instance (mode berganti) agar antrean
+    // task tidak pernah berjalan dobel dari dua komponen keep-alive.
+    const key = EXT_META.some((e) => e.id === v) ? 'extensions' : v === 'list' ? 'board' : v;
     setVisited((s) => new Set(s).add(key));
   }, []);
 
@@ -357,7 +416,7 @@ export default function App() {
       registerProjectSwitchGuard: (guard) => { projectSwitchGuardRef.current = guard; },
       approve, notify, hasKey, refreshHasKey, appInfo,
       openFileRequest,
-      requestOpenFile: (rel) => { setOpenFileRequest({ rel, nonce: Date.now() }); navigate('files'); },
+      requestOpenFile: (rel, line) => { setOpenFileRequest({ rel, line, nonce: Date.now() }); navigate('files'); },
       chatContext, setChatContext,
       addActivity: (text) => {
         if (!project) return;
@@ -414,10 +473,31 @@ export default function App() {
   const appearance = readAppearance(state.settings);
   const bgImageUrl = appearance.bgPreset === 'image' ? safeBgImageUrl(appearance.bgImage) : '';
   const bgPreset: BgPreset = appearance.bgPreset === 'image' && !bgImageUrl ? 'orange-blue' : appearance.bgPreset;
+  // Kontras adaptif latar pengguna (solid/gambar): scrim diperkuat bila
+  // luminansi latar bertabrakan dengan tema; teks di atas aksen dipilih
+  // menurut luminansi aksen agar tombol aksen tetap terbaca.
+  const bgLum = bgPreset === 'solid' ? hexLuminance(appearance.bgColor)
+    : bgPreset === 'image' ? bgImageLum : null;
+  const darkTheme = state.settings.theme !== 'light';
+  const scrimBase = bgLum === null ? null
+    : darkTheme ? (bgLum > 0.6 ? 0.76 : bgLum > 0.35 ? 0.64 : bgLum > 0.18 ? 0.54 : null)
+    : (bgLum < 0.08 ? 0.78 : bgLum < 0.2 ? 0.66 : bgLum < 0.35 ? 0.54 : null);
+  // Blur mati: scrim inline tidak boleh lebih lemah dari lantai no-blur CSS.
+  const scrimAlpha = scrimBase === null ? null
+    : appearance.blurEnabled ? scrimBase
+    : Math.max(scrimBase, darkTheme ? 0.88 : 0.90);
+  const accentLum = hexLuminance(accent);
   const appStyle = {
     ['--accent' as string]: accent,
     ['--glass-blur' as string]: `${appearance.blur}px`,
     ['--glass-alpha' as string]: String(appearance.panelOpacity),
+    ...(accentLum !== null ? { ['--on-accent' as string]: accentLum > 0.35 ? '#10131c' : '#ffffff' } : {}),
+    ...(scrimAlpha !== null ? {
+      ['--glass-scrim' as string]: darkTheme ? `rgba(9, 11, 17, ${scrimAlpha})` : `rgba(255, 255, 255, ${scrimAlpha})`,
+      ['--glass-scrim-strong' as string]: darkTheme
+        ? `rgba(9, 11, 17, ${Math.min(0.92, scrimAlpha + 0.14)})`
+        : `rgba(255, 255, 255, ${Math.min(0.94, scrimAlpha + 0.14)})`,
+    } : {}),
   } as React.CSSProperties;
   const bgStyle: React.CSSProperties | undefined =
     bgPreset === 'solid' ? { backgroundColor: appearance.bgColor }
@@ -457,8 +537,7 @@ export default function App() {
   const renderView = (key: string) => {
     switch (key) {
       case 'chat': return <Chat />;
-      case 'board': return <Board mode="board" />;
-      case 'list': return <Board mode="list" />;
+      case 'board': return <Board mode={view === 'list' ? 'list' : 'board'} />;
       case 'files': return <Files />;
       case 'terminal': return <Terminal />;
       case 'memory': return <Memory />;
@@ -467,7 +546,7 @@ export default function App() {
       default: return null;
     }
   };
-  const activeKey = EXT_META.some((e) => e.id === view) ? 'extensions' : view;
+  const activeKey = EXT_META.some((e) => e.id === view) ? 'extensions' : view === 'list' ? 'board' : view;
 
   return (
     <Ctx.Provider value={ctx}>
@@ -512,10 +591,12 @@ export default function App() {
             ))}
           </div>
           <span title={t(lang, 'app.modelBadgeTitle')}>
-            <Badge tone={hasKey ? 'ok' : 'warn'}>
+            <Badge tone={hasKey || isLocalProvider(profile) ? 'ok' : 'warn'}>
               {hasKey
                 ? `${providerDisplay} · ${modelDisplay}${bridge.isPreview() ? ` ${t(lang, 'common.simulation')}` : ''}`
-                : t(lang, 'app.localModeModel', { provider: providerDisplay, model: modelDisplay })}
+                : isLocalProvider(profile)
+                  ? `${providerDisplay} · ${modelDisplay} · ${t(lang, 'common.localProviderNoKey')}${bridge.isPreview() ? ` ${t(lang, 'common.simulation')}` : ''}`
+                  : t(lang, 'app.localModeModel', { provider: providerDisplay, model: modelDisplay })}
             </Badge>
           </span>
           {state.settings.extensionsEnabled.companion && (
@@ -566,13 +647,13 @@ export default function App() {
             {enabledExts.length > 0 && !rail && <p className="nav-section">{t(lang, 'nav.activeExtensions')}</p>}
             {enabledExts.map((e) => (
               <button key={e.id} className={`nav-item${view === e.id ? ' active' : ''}`}
-                title={rail ? `${e.label} — ${e.desc}` : e.label} aria-label={`${e.label} — ${e.desc}`}
+                title={rail ? `${e.label} — ${lang === 'en' ? e.descEn : e.desc}` : e.label} aria-label={`${e.label} — ${lang === 'en' ? e.descEn : e.desc}`}
                 aria-current={view === e.id ? 'page' : undefined} onClick={() => navigate(e.id)}>
                 <span className="nav-icon"><Sparkles size={16} /></span>
                 {!rail && (
                   <span className="nav-text">
                     <span className="nav-label">{e.label}</span>
-                    <small className="nav-desc">{e.desc}</small>
+                      <small className="nav-desc">{lang === 'en' ? e.descEn : e.desc}</small>
                   </span>
                 )}
               </button>
@@ -628,7 +709,7 @@ export default function App() {
           </main>
         </div>
 
-        {toast && <div className="toast">{toast}</div>}
+        {toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
 
         {approvals[0] && (
           <Modal title={approvals[0].title} onClose={() => { approvals[0].resolve(false); setApprovals(approvals.slice(1)); }}>
@@ -648,10 +729,7 @@ export default function App() {
                   <strong>{p.name}</strong>{p.sample ? ` ${t(lang, 'projects.sample')}` : ''} <span className="hint mono">{p.path}</span>
                   {p.id === state.activeProjectId && <Badge tone="ok">{t(lang, 'projects.active')}</Badge>}
                 </button>
-                <button className="btn btn-small" onClick={() => {
-                  const name = window.prompt(t(lang, 'projects.renamePrompt'), p.name);
-                  if (name?.trim()) update((d) => { const x = d.projects.find((y) => y.id === p.id); if (x) x.name = name.trim(); });
-                }}>{t(lang, 'projects.editName')}</button>
+                <button className="btn btn-small" onClick={() => setRenameTarget({ id: p.id, name: p.name })}>{t(lang, 'projects.editName')}</button>
                 <button className="btn btn-small btn-danger" title={t(lang, 'projects.removeTitle')}
                   onClick={async () => {
                     if (p.id === state.activeProjectId && !(await confirmProjectSwitch())) return;
@@ -661,6 +739,8 @@ export default function App() {
                       delete d.perProject[p.id];
                       if (d.activeProjectId === p.id) d.activeProjectId = d.projects[0]?.id ?? '';
                     });
+                    // Terminal menghentikan shell yatim proyek yang dihapus.
+                    window.dispatchEvent(new CustomEvent('lexosflow:project-removed', { detail: { path: p.path } }));
                   }}><Trash2 size={13} /> {t(lang, 'projects.removeFromList')}</button>
               </div>
             ))}
@@ -688,6 +768,28 @@ export default function App() {
           </Modal>
         )}
 
+        {renameTarget && (
+          <Modal title={t(lang, 'projects.renamePrompt')} onClose={() => setRenameTarget(null)}>
+            <Field label={t(lang, 'projects.nameLabel')}>
+              <input autoFocus value={renameTarget.name} aria-label={t(lang, 'projects.renamePrompt')}
+                onChange={(e) => setRenameTarget({ ...renameTarget, name: e.target.value })}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.nativeEvent.isComposing && renameTarget.name.trim()) {
+                    update((d) => { const x = d.projects.find((y) => y.id === renameTarget.id); if (x) x.name = renameTarget.name.trim(); });
+                    setRenameTarget(null);
+                  }
+                }} />
+            </Field>
+            <div className="row-end">
+              <button className="btn" onClick={() => setRenameTarget(null)}>{t(lang, 'common.cancel')}</button>
+              <button className="btn btn-accent" disabled={!renameTarget.name.trim()} onClick={() => {
+                update((d) => { const x = d.projects.find((y) => y.id === renameTarget.id); if (x) x.name = renameTarget.name.trim(); });
+                setRenameTarget(null);
+              }}>{t(lang, 'common.save')}</button>
+            </div>
+          </Modal>
+        )}
+
         {searchOpen && (
           <Modal title={t(lang, 'search.title')} onClose={() => setSearchOpen(false)} wide>
             <p className="hint">
@@ -704,7 +806,7 @@ export default function App() {
                 } else if (e.key === 'ArrowUp') {
                   e.preventDefault();
                   setSearchIndex((i) => Math.max(i - 1, 0));
-                } else if (e.key === 'Enter') {
+                } else if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
                   e.preventDefault();
                   searchItems[activeSearchIndex]?.run();
                 }

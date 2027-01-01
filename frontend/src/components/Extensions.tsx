@@ -3,7 +3,7 @@ import { ArrowUp, ArrowDown, Trash2, Plus, ScanSearch, Download, Bell, FolderSea
 import { useApp } from '../ctx';
 import { bridge } from '../bridge';
 import {
-  EXT_META, uid, now, mdToHtml, newTask,
+  EXT_META, uid, now, mdToHtml, newTask, activeProvider, isLocalProvider,
   type ExtId, type DesignBlock, type VibeFinding,
 } from '../state';
 import { Badge, Empty, Field, Toggle } from './ui';
@@ -52,6 +52,7 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
     { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' });
   const [selected, setSelected] = useState<ExtId>(focus ?? 'prd');
   const [busy, setBusy] = useState(false);
+  const [reminderDraft, setReminderDraft] = useState('');
   useEffect(() => { if (focus) setSelected(focus); }, [focus]);
 
   if (!project || !per) return <Empty title={tr('Belum ada proyek aktif', 'No active project yet')}>{tr('Tambahkan proyek lewat pemilih proyek di bilah atas.', 'Add a project via the project picker in the top bar.')}</Empty>;
@@ -133,10 +134,25 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
       ['apiKey', 'kemungkinan-secret'], ['secret', 'kemungkinan-secret'], ['eval(', 'eval'],
     ];
     const findings: VibeFinding[] = [];
+    const seen = new Set<string>();
+    const vendored = /(^|\/)(node_modules|\.git|dist|build|vendor|target|\.next|__pycache__)(\/|$)/;
     try {
       for (const [q, rule] of patterns) {
         const hits = await bridge.searchFiles(project.path, q, 'content');
-        for (const h of hits) findings.push({ rel: h.rel, line: h.line ?? 0, rule, preview: h.preview ?? q });
+        for (const h of hits) {
+          if (vendored.test(h.rel)) continue;
+          const key = `${h.rel}:${h.line ?? 0}:${rule}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          findings.push({
+            rel: h.rel, line: h.line ?? 0, rule,
+            // Preview secret TIDAK pernah disimpan ke state: hanya
+            // lokasi + aturan, isi barisnya disembunyikan.
+            preview: rule.includes('secret')
+              ? tr('[disembunyikan — kemungkinan secret]', '[redacted — possible secret]')
+              : (h.preview ?? q).slice(0, 300),
+          });
+        }
       }
       patchExt((e) => { e.vibe.findings = findings; e.vibe.scannedAt = now(); });
       notify(tr(`${sim}Vibe Guard: ${findings.length} temuan.`, `${sim}Vibe Guard: ${findings.length} findings.`));
@@ -187,12 +203,16 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
     setBusy(true);
     try {
       const files: string[] = [];
+      const SKIP_DIRS = new Set(['node_modules', '.git', 'dist', 'build', 'vendor', 'target', '.next', '__pycache__', '.venv', 'coverage']);
+      let skippedDirs = 0;
       const walk = async (rel: string, depth: number) => {
         if (depth > 3 || files.length > 400) return;
         const entries = await bridge.listDir(ref, rel);
         for (const e of entries) {
-          if (e.isDir) await walk(e.rel, depth + 1);
-          else files.push(e.rel);
+          if (e.isDir) {
+            if (SKIP_DIRS.has(e.name)) { skippedDirs++; continue; }
+            await walk(e.rel, depth + 1);
+          } else files.push(e.rel);
         }
       };
       await walk('', 0);
@@ -201,7 +221,7 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
       const keyFiles = files.filter((f) => /(^|\/)(README|package\.json|main\.|index\.|app\.|PRD)/i.test(f)).slice(0, 12);
       const report = [
         tr(`Referensi: ${ref}`, `Reference: ${ref}`),
-        tr(`Total file terpindai (kedalaman ≤3): ${files.length}`, `Total files scanned (depth ≤3): ${files.length}`),
+        tr(`Total file terpindai (kedalaman ≤3, node_modules/.git/dist dll dilewati: ${skippedDirs} folder): ${files.length}`, `Total files scanned (depth ≤3, node_modules/.git/dist etc. skipped: ${skippedDirs} folders): ${files.length}`),
         tr('Komposisi ekstensi: ', 'Extension mix: ') + [...byExt.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => `${k} ×${v}`).join(', '),
         tr('File kunci:', 'Key files:'), ...keyFiles.map((f) => `- ${f}`),
         '', tr('Kemampuan yang terpetakan (dari struktur, bukan menyalin kode):', 'Mapped capabilities (from structure, not copying code):'),
@@ -232,7 +252,13 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
       tr('_Ekspor Markdown lokal dari Lexosflow; bukan sinkronisasi OAuth Notion. Impor file ini ke Notion secara manual._',
          '_Local Markdown export from Lexosflow; not Notion OAuth sync. Import this file into Notion manually._'), '',
       ...cols.flatMap((c) => [`## ${c}`, ...per.tasks.filter((t) => t.status === c)
-        .map((t) => `- [${t.status === 'done' ? 'x' : ' '}] ${t.ticket} ${t.title} (${t.priority})`), ''])].join('\n');
+        .flatMap((t) => [
+          `- [${t.status === 'done' ? 'x' : ' '}] ${t.ticket} ${t.title} (${t.priority})`,
+          ...(t.description.trim() ? [`  ${t.description.trim().replace(/\n/g, '\n  ')}`] : []),
+          ...t.criteria.map((cr) => `  - [ ] ${tr('Criteria', 'Criterion')}: ${cr}`),
+          ...(t.command.trim() ? [`  - Command: \`${t.command.trim()}\``] : []),
+          ...(t.summary.trim() ? [`  - ${tr('Ringkasan', 'Summary')}: ${t.summary.trim().replace(/\n/g, ' ')}`] : []),
+        ]), ''])].join('\n');
     const path = await bridge.saveTextFile(`board-${project.name}-notion.md`, md);
     if (path) { patchExt((e) => { e.notion.lastExportAt = now(); }); notify(tr(`${sim}Diekspor: ${path}`, `${sim}Exported: ${path}`)); }
   };
@@ -247,14 +273,12 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
       <div className="ext-grid">
         {EXT_META.map((m) => (
           <article key={m.id} className={`ext-card${selected === m.id ? ' active' : ''}`}
-            role="button" tabIndex={0} aria-label={tr(`Pilih ekstensi ${m.label}`, `Select extension ${m.label}`)}
-            onKeyDown={(e) => {
-              if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                e.preventDefault(); setSelected(m.id);
-              }
-            }}
             onClick={() => setSelected(m.id)}>
-            <div className="row-between"><strong>{m.label}</strong>
+            <div className="row-between">
+              <button type="button" className="link-btn" style={{ fontWeight: 700 }}
+                aria-label={tr(`Pilih ekstensi ${m.label}`, `Select extension ${m.label}`)}
+                aria-pressed={selected === m.id}
+                onClick={(e) => { e.stopPropagation(); setSelected(m.id); }}>{m.label}</button>
               <span onClick={(e) => e.stopPropagation()}>
                 <Toggle label={tr(`Aktifkan ${m.label}`, `Enable ${m.label}`)} checked={state.settings.extensionsEnabled[m.id]} onChange={(v) => toggleExt(m.id, v)} />
               </span>
@@ -308,7 +332,10 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
             {(ext.vibe.findings ?? []).map((f, i) => (
               <div key={i} className="row finding">
                 <Badge tone={f.rule.includes('secret') || f.rule === 'eval' ? 'danger' : 'warn'}>{f.rule}</Badge>
-                <span className="mono">{f.rel}:{f.line}</span><span className="hint grow">{f.preview}</span>
+                <span className="mono">{f.rel}:{f.line}</span>
+                <span className="hint grow">{f.rule.includes('secret')
+                  ? tr('[disembunyikan — kemungkinan secret]', '[redacted — possible secret]')
+                  : f.preview}</span>
               </div>
             ))}
             {!ext.vibe.scannedAt && <p className="hint">{tr('Belum dipindai — status kebersihan belum diketahui. Tekan Pindai proyek.', 'Not scanned yet — cleanliness status unknown. Press Scan project.')}</p>}
@@ -391,7 +418,10 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
               <div>
                 <h4>Status</h4>
                 <p className="hint">{tr('Proyek:', 'Project:')} {project.name}<br />
-                  {tr('Mode:', 'Mode:')} {hasKey ? `API (${state.settings.model})` : tr('lokal (belum ada API key)', 'local (no API key yet)')}<br />
+                  {tr('Mode:', 'Mode:')} {hasKey ? `API (${state.settings.model})`
+                    : isLocalProvider(activeProvider(state.settings))
+                      ? tr(`provider lokal tanpa key (${state.settings.model})`, `local provider, no key (${state.settings.model})`)
+                      : tr('lokal (belum ada API key)', 'local (no API key yet)')}<br />
                   {tr('Antrean:', 'Queue:')} {per.tasks.filter((t) => t.status === 'queue').length} · {tr('Sedang Dikerjakan:', 'In Progress:')} {per.tasks.filter((t) => t.status === 'inprogress').length}</p>
                 <h4>{tr('Menunggu persetujuan Anda', 'Waiting for your approval')} ({waiting.length})</h4>
                 {waiting.map((t) => <p key={t.id}><button className="link-btn" onClick={() => navigate('board')}>{t.ticket} — {t.title}</button></p>)}
@@ -404,10 +434,21 @@ export default function Extensions({ focus }: { focus: ExtId | null }) {
                     <button className="icon-btn" aria-label={tr('Hapus pengingat', 'Delete reminder')} onClick={() => patchExt((x) => { x.companion.reminders = reminders.filter((_, j) => j !== i); })}><Trash2 size={13} /></button>
                   </div>
                 ))}
-                <button className="btn btn-small" onClick={() => {
-                  const v = window.prompt(tr('Pengingat baru', 'New reminder'));
-                  if (v?.trim()) patchExt((x) => { x.companion.reminders = [...reminders, v.trim()]; });
-                }}><Plus size={14} /> {tr('Tambah pengingat', 'Add reminder')}</button>
+                <div className="row">
+                  <input className="grow" aria-label={tr('Pengingat baru', 'New reminder')}
+                    placeholder={tr('Pengingat baru…', 'New reminder…')} value={reminderDraft}
+                    onChange={(e) => setReminderDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.nativeEvent.isComposing && reminderDraft.trim()) {
+                        patchExt((x) => { x.companion.reminders = [...reminders, reminderDraft.trim()]; });
+                        setReminderDraft('');
+                      }
+                    }} />
+                  <button className="btn btn-small" disabled={!reminderDraft.trim()} onClick={() => {
+                    patchExt((x) => { x.companion.reminders = [...reminders, reminderDraft.trim()]; });
+                    setReminderDraft('');
+                  }}><Plus size={14} /> {tr('Tambah pengingat', 'Add reminder')}</button>
+                </div>
               </div>
             </div>
           </div>

@@ -90,15 +90,19 @@ type Event struct {
 type Options struct {
 	// OnEvent menerima event chunk dan progress (boleh nil).
 	OnEvent func(Event)
-	// ApproveSensitive dipanggil saat model meminta membaca file sensitif
-	// yang belum disetujui; mengembalikan true hanya bila pengguna
-	// mengizinkan. ctx dibatalkan saat timeout izin (60 detik), Stop,
-	// atau batas total tercapai. Nil berarti selalu menolak tanpa bertanya.
-	ApproveSensitive func(ctx context.Context, step int, relPath string) bool
+	// ApproveSensitive dipanggil saat model meminta membaca file sensitif;
+	// relPath adalah path yang diminta, resolvedRel target sebenarnya
+	// setelah symlink dievaluasi (alias link.txt -> .env dilaporkan apa
+	// adanya), sha256 hash isi yang akan dibaca. Persetujuan terikat
+	// ketiganya: bila target/isi berubah sesudahnya, baca ditolak.
+	// Mengembalikan true hanya bila pengguna mengizinkan. ctx dibatalkan
+	// saat timeout izin (60 detik), Stop, atau batas total tercapai.
+	// Nil berarti selalu menolak tanpa bertanya.
+	ApproveSensitive func(ctx context.Context, step int, relPath, resolvedRel, sha256 string) bool
 	// ApproveWrite dipanggil sebelum write_file/edit_file diterapkan,
-	// dengan diff pratinjau. Timeout izin 120 detik. Nil berarti selalu
-	// menolak (file tidak berubah).
-	ApproveWrite func(ctx context.Context, step int, relPath, action, diff string, isNew bool) bool
+	// dengan diff pratinjau UTUH dan hash isi lama/baru. Timeout izin
+	// 120 detik. Nil berarti selalu menolak (file tidak berubah).
+	ApproveWrite func(ctx context.Context, approval WriteApproval) bool
 
 	// Batas waktu/langkah; nol berarti bawaan. Hanya diubah tes.
 	totalTimeout         time.Duration
@@ -106,6 +110,21 @@ type Options struct {
 	approvalTimeout      time.Duration
 	writeApprovalTimeout time.Duration
 	maxToolSteps         int
+}
+
+// WriteApproval adalah muatan persetujuan tulis/edit untuk UI: diff
+// utuh (tidak dipotong) plus hash/ukuran isi lama dan baru, agar
+// persetujuan terikat isi persis yang dipratinjau.
+type WriteApproval struct {
+	Step       int
+	RelPath    string
+	Action     string // write_file | edit_file
+	Diff       string
+	IsNew      bool
+	BaseSHA256 string
+	NewSHA256  string
+	BaseBytes  int
+	NewBytes   int
 }
 
 func (o Options) withDefaults() Options {
@@ -381,11 +400,10 @@ func (r *runner) runProject() (Result, error) {
 	if err := projectctx.ValidateRoot(r.req.ProjectPath); err != nil {
 		return r.result(""), fmt.Errorf("folder proyek aktif tidak bisa diakses agent: %w", err)
 	}
-	for _, rel := range r.req.ApprovedSensitiveFiles {
-		if clean, err := projectctx.NormalizeRel(rel); err == nil {
-			r.approved[clean] = true
-		}
-	}
+	// ApprovedSensitiveFiles dari permintaan TIDAK dipercaya: bisa
+	// berasal dari state impor. Persetujuan baca sensitif selalu
+	// diminta per chat lewat ApproveSensitive (terikat target+hash).
+	_ = r.req.ApprovedSensitiveFiles
 	r.mode = ContextModeTools
 	msgs := append([]wireMessage{{Role: "system", Content: r.projectSystemPrompt(false)}},
 		buildWireMessages(r.req)...)
@@ -502,11 +520,20 @@ func (r *runner) buildFallbackContext() (string, error) {
 			sb.WriteString("[...konteks proyek dipotong: batas ukuran suntikan tercapai; file @path berikutnya dilewati...]\n")
 			break
 		}
-		if projectctx.IsSensitive(rel) && !r.approved[rel] {
-			fmt.Fprintf(&sb, "- @%s: file sensitif dilewati karena belum ada izin pengguna; isinya tidak disuntikkan.\n", rel)
-			continue
+		ti, ierr := projectctx.InspectTarget(r.req.ProjectPath, rel)
+		if ierr == nil && ti.Sensitive && !r.approved[rel] {
+			if !r.askSensitive(0, rel, ti) {
+				fmt.Fprintf(&sb, "- @%s: file sensitif dilewati karena belum ada izin pengguna; isinya tidak disuntikkan.\n", rel)
+				continue
+			}
 		}
-		content, err := projectctx.ReadFile(r.req.ProjectPath, rel, r.approved[rel])
+		var content string
+		var err error
+		if ierr == nil && ti.Sensitive {
+			content, err = projectctx.ReadFileApproved(r.req.ProjectPath, rel, ti.ResolvedRel, ti.SHA256)
+		} else {
+			content, err = projectctx.ReadFile(r.req.ProjectPath, rel, false)
+		}
 		if err != nil {
 			fmt.Fprintf(&sb, "- @%s: tidak bisa dibaca (%s).\n", rel, err.Error())
 			continue
@@ -722,9 +749,25 @@ func (r *runner) capToolResult(text string) string {
 	return text
 }
 
-// toolReadFile membaca file, meminta izin dulu untuk file sensitif yang
-// belum disetujui. Isi file sensitif tidak pernah masuk hasil tool tanpa
-// izin itu.
+// askSensitive meminta izin baca file sensitif terikat target+hash dan
+// mencatat persetujuan untuk chat ini. Tanpa callback: selalu menolak.
+func (r *runner) askSensitive(step int, clean string, ti projectctx.TargetInfo) bool {
+	if r.opts.ApproveSensitive == nil {
+		return false
+	}
+	r.progress(step, "sensitive_request", clean)
+	approved, _ := waitApproval(r.ctx, r.opts.approvalTimeout, func(ctx context.Context) bool {
+		return r.opts.ApproveSensitive(ctx, step, clean, ti.ResolvedRel, ti.SHA256)
+	})
+	if approved {
+		r.approved[clean] = true
+	}
+	return approved
+}
+
+// toolReadFile membaca file, meminta izin dulu untuk file yang TARGET
+// sebenarnya sensitif (termasuk alias symlink/hardlink ke .env).
+// Persetujuan terikat target teresolusi + hash isi (anti-TOCTOU).
 func (r *runner) toolReadFile(step int, rawPath string) string {
 	clean, err := projectctx.NormalizeRel(rawPath)
 	if err != nil {
@@ -732,23 +775,28 @@ func (r *runner) toolReadFile(step int, rawPath string) string {
 		return "Error: " + err.Error()
 	}
 	r.progress(step, "read_file", clean)
-	if projectctx.IsSensitive(clean) && !r.approved[clean] {
-		if r.opts.ApproveSensitive == nil {
-			return fmt.Sprintf("File sensitif %s tidak dibaca: izin pengguna tidak tersedia di jalur ini. Lanjutkan tanpa file itu dan jangan menebak isinya.", clean)
+	ti, ierr := projectctx.InspectTarget(r.req.ProjectPath, clean)
+	if ierr != nil {
+		if projectctx.IsSensitive(clean) {
+			return fmt.Sprintf("File sensitif %s tidak dibaca (%s). Lanjutkan tanpa file itu dan jangan menebak isinya.", clean, ierr.Error())
 		}
-		r.progress(step, "sensitive_request", clean)
-		approved, timedOut := waitApproval(r.ctx, r.opts.approvalTimeout, func(ctx context.Context) bool {
-			return r.opts.ApproveSensitive(ctx, step, clean)
-		})
-		if !approved {
-			if timedOut {
-				return fmt.Sprintf("Pengguna tidak memberi keputusan dalam %s; file sensitif %s TIDAK dibaca. Lanjutkan tanpa file itu dan jangan menebak isinya.", formatDuration(r.opts.approvalTimeout), clean)
-			}
-			return fmt.Sprintf("Pengguna menolak akses ke file sensitif %s; file itu TIDAK dibaca. Lanjutkan tanpa file itu dan jangan menebak isinya.", clean)
-		}
-		r.approved[clean] = true
+		return "Error: " + ierr.Error()
 	}
-	content, err := projectctx.ReadFile(r.req.ProjectPath, clean, r.approved[clean])
+	if ti.Sensitive {
+		if r.opts.ApproveSensitive == nil {
+			return fmt.Sprintf("File sensitif %s (target %s) tidak dibaca: izin pengguna tidak tersedia di jalur ini. Lanjutkan tanpa file itu dan jangan menebak isinya.", clean, ti.ResolvedRel)
+		}
+		if !r.askSensitive(step, clean, ti) {
+			return fmt.Sprintf("Pengguna menolak akses atau tidak memberi keputusan untuk file sensitif %s (target %s); file itu TIDAK dibaca. Lanjutkan tanpa file itu dan jangan menebak isinya.", clean, ti.ResolvedRel)
+		}
+		content, err := projectctx.ReadFileApproved(r.req.ProjectPath, clean, ti.ResolvedRel, ti.SHA256)
+		if err != nil {
+			return "Error: " + err.Error()
+		}
+		r.addRead(clean)
+		return r.capToolResult(fmt.Sprintf("Isi file %s:\n%s", clean, content))
+	}
+	content, err := projectctx.ReadFile(r.req.ProjectPath, clean, false)
 	if err != nil {
 		return "Error: " + err.Error()
 	}
@@ -773,7 +821,11 @@ func (r *runner) toolWrite(step int, action, rawPath string, plan projectctx.Wri
 		return fmt.Sprintf("Penulisan %s tidak diterapkan: izin pengguna tidak tersedia di jalur ini. File tidak berubah.", plan.Rel)
 	}
 	approved, timedOut := waitApproval(r.ctx, r.opts.writeApprovalTimeout, func(ctx context.Context) bool {
-		return r.opts.ApproveWrite(ctx, step, plan.Rel, action, plan.Diff, plan.IsNew)
+		return r.opts.ApproveWrite(ctx, WriteApproval{
+			Step: step, RelPath: plan.Rel, Action: action, Diff: plan.Diff,
+			IsNew: plan.IsNew, BaseSHA256: plan.BaseSHA256, NewSHA256: plan.NewSHA256,
+			BaseBytes: plan.BaseBytes, NewBytes: plan.NewBytes,
+		})
 	})
 	if !approved {
 		if timedOut {

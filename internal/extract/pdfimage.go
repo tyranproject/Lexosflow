@@ -11,7 +11,7 @@ package extract
 // render halaman Windows.Data.Pdf di Windows (ocr_windows.go).
 //
 // Batas anti decode-bomb: dimensi <= 10000 px/sisi, total piksel
-// <= 40 MP, data ter-dekompresi dibatasi, PNG hasil <= 16 MB.
+// <= 40 MP, data ter-dekompresi dibatasi, PNG hasil <= 8 MB.
 
 import (
 	"bytes"
@@ -34,7 +34,7 @@ import (
 const (
 	maxOCRPixels    = 40_000_000
 	maxDecodedBytes = 64 << 20
-	maxPNGBytes     = 16 << 20
+	maxPNGBytes     = 8 << 20
 )
 
 var errUnsupportedImage = errors.New("format gambar PDF tidak didukung dekode lokal")

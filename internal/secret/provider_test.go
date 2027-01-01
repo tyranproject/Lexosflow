@@ -94,7 +94,7 @@ func TestMigrateLegacySecret(t *testing.T) {
 	}
 }
 
-func TestProviderKeyFallbackLegacy(t *testing.T) {
+func TestProviderKeyLegacyHanyaProfilAsal(t *testing.T) {
 	s, err := New(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -103,24 +103,54 @@ func TestProviderKeyFallbackLegacy(t *testing.T) {
 	if key, err := s.ProviderKey("p-a"); err != nil || key != "" {
 		t.Fatalf("kosong = %q, %v", key, err)
 	}
-	// Hanya legacy: profil apa pun fallback ke legacy; id kosong juga.
+	// Hanya legacy, belum ada migrasi: TIDAK ada profil yang menerima
+	// key legacy (tujuan provider-nya tidak diketahui).
 	if err := s.Set(LegacyProviderName, "sk-legacy"); err != nil {
 		t.Fatal(err)
 	}
-	if key, _ := s.ProviderKey("p-a"); key != "sk-legacy" {
-		t.Fatalf("fallback legacy = %q", key)
+	for _, id := range []string{"p-a", "p-b", ""} {
+		if key, _ := s.ProviderKey(id); key != "" {
+			t.Fatalf("ProviderKey(%q) sebelum migrasi = %q, mau kosong", id, key)
+		}
 	}
-	if key, _ := s.ProviderKey(""); key != "sk-legacy" {
-		t.Fatalf("id kosong = %q", key)
-	}
-	// Key per profil menang atas legacy, profil lain tetap fallback.
-	if err := s.Set("provider:p-a", "sk-a"); err != nil {
+	// Migrasi untuk p-a mencatat p-a sebagai asal; key tersalin ke p-a.
+	if err := s.MigrateLegacyProviderSecret("p-a"); err != nil {
 		t.Fatal(err)
 	}
-	if key, _ := s.ProviderKey("p-a"); key != "sk-a" {
-		t.Fatalf("key profil = %q", key)
+	if origin, _ := s.LegacyOriginProfile(); origin != "p-a" {
+		t.Fatalf("asal migrasi = %q, mau p-a", origin)
 	}
-	if key, _ := s.ProviderKey("p-b"); key != "sk-legacy" {
-		t.Fatalf("profil lain fallback = %q", key)
+	if key, _ := s.ProviderKey("p-a"); key != "sk-legacy" {
+		t.Fatalf("key profil asal = %q", key)
+	}
+	// Profil lain: migrasi no-op, key legacy tidak disalin/diberikan.
+	if err := s.MigrateLegacyProviderSecret("p-b"); err != nil {
+		t.Fatal(err)
+	}
+	if has, _ := s.Has("provider:p-b"); has {
+		t.Fatal("key legacy tersalin ke profil bukan asal")
+	}
+	if key, _ := s.ProviderKey("p-b"); key != "" {
+		t.Fatalf("profil bukan asal menerima key legacy: %q", key)
+	}
+	if has, _ := s.HasProviderKey("p-b"); has {
+		t.Fatal("HasProviderKey p-b harus false")
+	}
+	if has, _ := s.HasProviderKey("p-a"); !has {
+		t.Fatal("HasProviderKey p-a harus true")
+	}
+	// Key sendiri p-b menang dan tidak mengganggu asal.
+	if err := s.Set("provider:p-b", "sk-b"); err != nil {
+		t.Fatal(err)
+	}
+	if key, _ := s.ProviderKey("p-b"); key != "sk-b" {
+		t.Fatalf("key sendiri p-b = %q", key)
+	}
+	// Profil asal menghapus key salinannya: fallback legacy hanya untuknya.
+	if err := s.Delete("provider:p-a"); err != nil {
+		t.Fatal(err)
+	}
+	if key, _ := s.ProviderKey("p-a"); key != "sk-legacy" {
+		t.Fatalf("fallback legacy profil asal = %q", key)
 	}
 }

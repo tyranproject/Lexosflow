@@ -231,7 +231,7 @@ func TestProjectSensitifDitolakTidakMengirimIsi(t *testing.T) {
 	asked := ""
 	res, err := NewClient().CompleteWithProject(context.Background(),
 		requestProyek(srv.URL+"/v1", root, "baca .env"), "sk-test", Options{
-			ApproveSensitive: func(_ context.Context, _ int, rel string) bool {
+			ApproveSensitive: func(_ context.Context, _ int, rel, resolved, sha string) bool {
 				asked = rel
 				return false // pengguna menolak
 			},
@@ -257,7 +257,7 @@ func TestProjectSensitifDitolakTidakMengirimIsi(t *testing.T) {
 	}
 }
 
-func TestProjectSensitifDisetujuiDiUITerbaca(t *testing.T) {
+func TestProjectSensitifApprovedListTidakDipercaya(t *testing.T) {
 	root := buatProyekChat(t)
 	mock := &mockProvider{queue: []func(http.ResponseWriter, string){
 		toolCallReply("read_file", map[string]any{"path": ".env"}),
@@ -267,13 +267,22 @@ func TestProjectSensitifDisetujuiDiUITerbaca(t *testing.T) {
 	defer srv.Close()
 
 	req := requestProyek(srv.URL+"/v1", root, "baca .env")
+	// Daftar dari permintaan (bisa dari state impor) TIDAK dipercaya:
+	// izin tetap diminta lewat callback, terikat target+hash.
 	req.ApprovedSensitiveFiles = []string{".env"}
+	asked := false
 	res, err := NewClient().CompleteWithProject(context.Background(), req, "sk-test", Options{
-		ApproveSensitive: func(context.Context, int, string) bool {
-			t.Error("izin tidak boleh diminta lagi untuk file yang sudah disetujui di UI")
-			return false
+		ApproveSensitive: func(_ context.Context, _ int, rel, resolved, sha string) bool {
+			asked = true
+			if rel != ".env" || resolved != ".env" || sha == "" {
+				t.Errorf("izin sensitif rel=%q resolved=%q sha=%q", rel, resolved, sha)
+			}
+			return true
 		},
 	})
+	if !asked {
+		t.Fatal("izin sensitif harus tetap diminta walau ApprovedSensitiveFiles terisi")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +315,8 @@ func TestProjectWriteEditSetelahIzin(t *testing.T) {
 	var asks []writeAsk
 	res, err := NewClient().CompleteWithProject(context.Background(),
 		requestProyek(srv.URL+"/v1", root, "ubah main.go dan buat catatan"), "sk-test", Options{
-			ApproveWrite: func(_ context.Context, _ int, rel, action, diff string, isNew bool) bool {
+			ApproveWrite: func(_ context.Context, wa WriteApproval) bool {
+				rel, action, diff, isNew := wa.RelPath, wa.Action, wa.Diff, wa.IsNew
 				asks = append(asks, writeAsk{rel, action, diff, isNew})
 				return true
 			},
@@ -351,7 +361,7 @@ func TestProjectWriteDitolakTidakMengubahFile(t *testing.T) {
 
 	res, err := NewClient().CompleteWithProject(context.Background(),
 		requestProyek(srv.URL+"/v1", root, "timpa main.go"), "sk-test", Options{
-			ApproveWrite: func(context.Context, int, string, string, string, bool) bool {
+			ApproveWrite: func(context.Context, WriteApproval) bool {
 				return false // pengguna menolak
 			},
 		})
@@ -382,7 +392,7 @@ func TestProjectWriteSensitifDanKeluarProyekDitolakTanpaIzin(t *testing.T) {
 
 	res, err := NewClient().CompleteWithProject(context.Background(),
 		requestProyek(srv.URL+"/v1", root, "tulis .env dan file luar"), "sk-test", Options{
-			ApproveWrite: func(context.Context, int, string, string, string, bool) bool {
+			ApproveWrite: func(context.Context, WriteApproval) bool {
 				t.Error("izin tulis tidak boleh diminta untuk file sensitif / path keluar proyek")
 				return true
 			},
@@ -423,7 +433,7 @@ func TestProjectEditOldTextHilangGagalTanpaMengubah(t *testing.T) {
 
 	_, err := NewClient().CompleteWithProject(context.Background(),
 		requestProyek(srv.URL+"/v1", root, "edit main.go"), "sk-test", Options{
-			ApproveWrite: func(context.Context, int, string, string, string, bool) bool {
+			ApproveWrite: func(context.Context, WriteApproval) bool {
 				t.Error("izin tidak boleh diminta bila oldText tidak ditemukan")
 				return true
 			},
@@ -491,7 +501,7 @@ func TestProjectCancelMenghentikanLoopDanPenantianIzin(t *testing.T) {
 	start := time.Now()
 	_, err := NewClient().CompleteWithProject(ctx,
 		requestProyek(srv.URL+"/v1", root, "baca .env"), "sk-test", Options{
-			ApproveSensitive: func(actx context.Context, _ int, _ string) bool {
+			ApproveSensitive: func(actx context.Context, _ int, _, _, _ string) bool {
 				cancel() // tombol Stop saat menunggu izin
 				<-actx.Done()
 				return false

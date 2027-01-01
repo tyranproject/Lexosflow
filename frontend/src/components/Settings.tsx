@@ -4,7 +4,7 @@ import { useApp } from '../ctx';
 import { bridge, type McpAudit } from '../bridge';
 import {
   normalizeState, emptyState, uid, activeProvider, appearanceOf, defaultAppearance,
-  isValidBgImage,
+  isValidBgImage, isLocalProvider,
   type ProviderProfile, type Appearance, type BgPreset,
 } from '../state';
 import { t as translate } from '../i18n';
@@ -131,6 +131,19 @@ const STR_ID = {
   deleteKeyDetail: (name: string) => `API key profil ${name} dihapus dari secret store. Bila profil ini aktif, Chat built-in kembali ke mode lokal sampai key baru disimpan.`,
   keyDeleted: 'API key dihapus.',
   testing: 'Menguji…', testConnection: 'Tes koneksi',
+  saveKeyBeforeTest: 'Ada API key yang belum disimpan. Klik Simpan key dulu, baru Tes koneksi / Refresh — pengujian tidak menyimpan key diam-diam.',
+  fieldInvalid: (msg: string) => `Tidak disimpan: ${msg}`,
+  nameInvalid: 'nama profil wajib diisi (maks 80 karakter).',
+  baseURLInvalid: 'Base URL harus URL http/https yang valid tanpa kredensial di dalamnya.',
+  modelInvalid: 'nama model maks 256 karakter.',
+  templateInvalid: 'template harness wajib diisi (maks 500 karakter).',
+  portInvalid: 'port MCP harus bilangan 1024–65535.',
+  localNoKey: (name: string) => `${name} adalah provider lokal — API key tidak diperlukan (isi hanya bila server lokalmu memintanya).`,
+  mcpConfigChanged: 'Pengaturan MCP berubah sejak server berjalan; perubahan berlaku setelah MCP dimulai ulang.',
+  restartMcp: 'Mulai ulang MCP',
+  showToken: 'Tampilkan token', hideToken: 'Sembunyikan token',
+  backupCancelled: 'Cadangan dibatalkan; impor/reset tidak dijalankan.',
+  importedWithBackup: (path: string) => `Workspace diimpor. Cadangan state sebelumnya: ${path}`,
   keySavedBeforeTest: ' API key baru sudah disimpan ke secret store sebelum pengujian.',
   keySavedNote: ' API key baru sudah disimpan ke secret store.',
   fetchingModels: 'Mengambil daftar model…',
@@ -207,7 +220,7 @@ const STR_ID = {
   wsDownloaded: (path: string) => `Workspace diunduh (tanpa secret): ${path}`,
   wsInvalid: 'format workspace tidak valid (butuh projects + perProject)',
   importTitle: 'Impor workspace?',
-  importDetail: (n: number) => `Mengganti state saat ini dengan ${n} proyek dari file. Secret tidak ikut terimpor.`,
+  importDetail: (n: number) => `Mengganti state saat ini dengan ${n} proyek dari file. Secret tidak ikut terimpor.\n\nSebelum diganti, Lexosflow meminta Anda menyimpan file cadangan state saat ini; bila cadangan dibatalkan, impor tidak dijalankan.`,
   wsImported: 'Workspace diimpor.',
   importFailed: (msg: string) => `Impor gagal: ${msg}`,
   resetTitle: 'Reset workspace?',
@@ -266,6 +279,19 @@ const STR_EN: typeof STR_ID = {
   deleteKeyDetail: (name) => `The API key for profile ${name} will be removed from the secret store. If this profile is active, built-in Chat returns to local mode until a new key is saved.`,
   keyDeleted: 'API key deleted.',
   testing: 'Testing…', testConnection: 'Test connection',
+  saveKeyBeforeTest: 'There is an unsaved API key. Click Save key first, then Test connection / Refresh — testing never saves a key silently.',
+  fieldInvalid: (msg) => `Not saved: ${msg}`,
+  nameInvalid: 'profile name is required (max 80 characters).',
+  baseURLInvalid: 'Base URL must be a valid http/https URL without credentials in it.',
+  modelInvalid: 'model name is max 256 characters.',
+  templateInvalid: 'harness template is required (max 500 characters).',
+  portInvalid: 'MCP port must be a number from 1024–65535.',
+  localNoKey: (name) => `${name} is a local provider — no API key required (enter one only if your local server asks for it).`,
+  mcpConfigChanged: 'MCP settings changed since the server started; changes apply after MCP is restarted.',
+  restartMcp: 'Restart MCP',
+  showToken: 'Show token', hideToken: 'Hide token',
+  backupCancelled: 'Backup cancelled; import/reset was not run.',
+  importedWithBackup: (path) => `Workspace imported. Previous state backup: ${path}`, 
   keySavedBeforeTest: ' The new API key was saved to the secret store before testing.',
   keySavedNote: ' The new API key was saved to the secret store.',
   fetchingModels: 'Fetching model list…',
@@ -342,7 +368,7 @@ const STR_EN: typeof STR_ID = {
   wsDownloaded: (path) => `Workspace downloaded (no secrets): ${path}`,
   wsInvalid: 'invalid workspace format (needs projects + perProject)',
   importTitle: 'Import workspace?',
-  importDetail: (n) => `Replace the current state with ${n} projects from the file. Secrets are not imported.`,
+  importDetail: (n) => `Replace the current state with ${n} projects from the file. Secrets are not imported.\n\nBefore replacing, Lexosflow asks you to save a backup file of the current state; if the backup is cancelled, the import does not run.`,
   wsImported: 'Workspace imported.',
   importFailed: (msg) => `Import failed: ${msg}`,
   resetTitle: 'Reset workspace?',
@@ -379,6 +405,10 @@ export default function Settings() {
   const [mcpToken, setMcpToken] = useState('');
   const [audit, setAudit] = useState<McpAudit[]>([]);
   const [blocklistText, setBlocklistText] = useState(s.mcp.blocklist.join('\n'));
+  const blocklistDirtyRef = useRef(false);
+  useEffect(() => {
+    if (!blocklistDirtyRef.current) setBlocklistText(s.mcp.blocklist.join('\n'));
+  }, [s.mcp.blocklist]);
   const [updateResult, setUpdateResult] = useState('');
   const [updateAvailable, setUpdateAvailable] = useState(false);
   const [presetMsg, setPresetMsg] = useState('');
@@ -388,6 +418,15 @@ export default function Settings() {
   const [bgBusy, setBgBusy] = useState(false);
   const bgBusyRef = useRef(false);
   const [feedbackCat, setFeedbackCat] = useState<'bug' | 'feature' | 'question'>('bug');
+  const [profileDraft, setProfileDraft] = useState<{ id: string; name: string; baseURL: string; model: string } | null>(null);
+  const profileDraftDirtyRef = useRef(false);
+  const [fieldError, setFieldError] = useState('');
+  const [templateDraft, setTemplateDraft] = useState<Record<string, string>>({});
+  const [portDraft, setPortDraft] = useState('');
+  const portDraftDirtyRef = useRef(false);
+  const [showToken, setShowToken] = useState(false);
+  const [mcpRunningCfg, setMcpRunningCfg] = useState<{ allowed: string; blocklist: string } | null>(null);
+  const modelListRef = useRef<HTMLDivElement>(null);
   const [feedbackText, setFeedbackText] = useState('');
   const [includeDiag, setIncludeDiag] = useState(true);
   const migratedRef = useRef(false);
@@ -404,6 +443,21 @@ export default function Settings() {
   const selectedHasKey = !!hasKeys[selected.id];
   const selectedModels = sanitizeModels(selected.models);
   const profileIdsKey = profiles.map((p) => p.id).join(',');
+  /* Draft profil: ketikan TIDAK langsung autosave. Nilai baru disimpan
+     saat blur/Enter setelah validasi; nilai tidak valid ditolak dan
+     dikembalikan ke nilai tersimpan. Draft disinkronkan dari profil
+     terpilih selama pengguna tidak sedang mengedit. */
+  useEffect(() => {
+    if (!profileDraftDirtyRef.current) {
+      setProfileDraft({ id: selected.id, name: selected.name, baseURL: selected.baseURL, model: selected.model });
+    }
+  }, [selected.id, selected.name, selected.baseURL, selected.model]);
+  useEffect(() => {
+    if (!portDraftDirtyRef.current) setPortDraft(String(s.mcp.port));
+  }, [s.mcp.port]);
+  const draft = profileDraft && profileDraft.id === selected.id
+    ? profileDraft
+    : { id: selected.id, name: selected.name, baseURL: selected.baseURL, model: selected.model };
   /* Tampilan latar efektif (state lama tanpa appearance -> default). */
   const appearance = appearanceOf(s);
 
@@ -516,7 +570,44 @@ export default function Settings() {
     }
   });
 
+  const commitProfileField = (field: 'name' | 'baseURL' | 'model') => {
+    profileDraftDirtyRef.current = false;
+    const raw = draft[field];
+    let clean = raw.trim();
+    let invalid = '';
+    if (field === 'name' && (!clean || clean.length > 80)) invalid = L.nameInvalid;
+    if (field === 'model' && clean.length > 256) invalid = L.modelInvalid;
+    if (field === 'baseURL' && clean) {
+      try {
+        const u = new URL(clean);
+        if (!['http:', 'https:'].includes(u.protocol) || u.username || u.password) invalid = L.baseURLInvalid;
+        else clean = clean.replace(/\/+$/, '');
+      } catch { invalid = L.baseURLInvalid; }
+    }
+    if (invalid) {
+      setFieldError(L.fieldInvalid(invalid));
+      setProfileDraft({ ...draft, [field]: selected[field] });
+      return;
+    }
+    setFieldError('');
+    setProfileDraft({ ...draft, [field]: clean });
+    if (clean !== selected[field]) mutateProfile(selected.id, (p) => { p[field] = clean; });
+  };
+  const profileFieldProps = (field: 'name' | 'baseURL' | 'model') => ({
+    value: draft[field],
+    onChange: (e: React.ChangeEvent<HTMLInputElement>) => {
+      profileDraftDirtyRef.current = true;
+      setProfileDraft({ ...draft, [field]: e.target.value });
+    },
+    onBlur: () => commitProfileField(field),
+    onKeyDown: (e: React.KeyboardEvent<HTMLInputElement>) => {
+      if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur();
+    },
+  });
+
   const selectProfile = (id: string) => {
+    profileDraftDirtyRef.current = false;
+    setFieldError('');
     setSelectedId(id);
     setModelListOpen(false);
     setApiKey('');
@@ -620,12 +711,12 @@ export default function Settings() {
   };
   const test = async () => {
     const profile = selected;
+    // Tes TIDAK menyimpan key yang baru diketik: simpan eksplisit dulu.
+    if (apiKey.trim()) { setTestResult(L.saveKeyBeforeTest); return; }
     setTestResult(L.testing);
     try {
-      const keySaved = await saveTypedKey();
       const r = await bridge.testConnection(profile.baseURL, profile.model, profile.id);
-      const note = keySaved ? L.keySavedBeforeTest : '';
-      setTestResult(`${r.ok ? '✓' : '✗'} ${profile.name.trim() || providerFallback}: ${r.message}${note}`);
+      setTestResult(`${r.ok ? '✓' : '✗'} ${profile.name.trim() || providerFallback}: ${r.message}`);
       if (r.models?.length) {
         const models = sanitizeModels(r.models);
         if (models.length) mutateProfile(profile.id, (p) => { p.models = models; });
@@ -634,11 +725,11 @@ export default function Settings() {
   };
   const refreshModels = async () => {
     const profile = selected;
+    if (apiKey.trim()) { setModelMsg(L.saveKeyBeforeTest); return; }
     setRefreshingModels(true);
     setModelMsg(L.fetchingModels);
     try {
-      const keySaved = await saveTypedKey();
-      const note = keySaved ? L.keySavedNote : '';
+      const note = '';
       const r = await bridge.listModels(profile.baseURL, profile.id);
       if (r.ok) {
         const models = sanitizeModels(r.models);
@@ -668,13 +759,18 @@ export default function Settings() {
     try {
       const r = await bridge.mcpStart({ port: s.mcp.port, allowedProjects: allowed, developerMode: s.mcp.developerMode, blocklist: blocklistText.split('\n').map((x) => x.trim()).filter(Boolean) });
       setMcpToken(r.token);
+      setShowToken(false);
+      setMcpRunningCfg({
+        allowed: [...s.mcp.allowedProjectIds].sort().join(','),
+        blocklist: blocklistText.split('\n').map((x) => x.trim()).filter(Boolean).join('\n'),
+      });
       notify(L.mcpStarted(r.url));
       await refreshMcp();
     } catch (e) { notify(L.mcpStartFailed((e as Error).message)); }
   };
   const stopMcp = async () => {
     try {
-      await bridge.mcpStop(); setMcpToken(''); await refreshMcp(); notify(L.mcpStoppedMsg);
+      await bridge.mcpStop(); setMcpToken(''); setMcpRunningCfg(null); await refreshMcp(); notify(L.mcpStoppedMsg);
     } catch (e) { notify(L.mcpStopFailed((e as Error).message)); await refreshMcp(); }
   };
   const copyToken = async () => {
@@ -696,6 +792,13 @@ export default function Settings() {
       notify(L.wsDownloaded(path));
     }
   };
+  /** Cadangan state saat ini ke file pilihan pengguna; null = dibatalkan. */
+  const backupWorkspace = async (): Promise<string | null> => {
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    const path = await bridge.saveTextFile(
+      `lexosflow-workspace-backup-${stamp}.json`, JSON.stringify(state, null, 2));
+    return path || null;
+  };
   const importWs = async (file?: File) => {
     try {
       const text = file ? await file.text() : await bridge.importState();
@@ -703,14 +806,18 @@ export default function Settings() {
       const parsed = normalizeState(JSON.parse(text) as unknown);
       if (!parsed) throw new Error(L.wsInvalid);
       if (!(await approve(L.importTitle, L.importDetail(parsed.projects.length)))) return;
+      const backup = await backupWorkspace();
+      if (!backup) { notify(L.backupCancelled); return; }
       replaceState(parsed);
-      notify(L.wsImported);
+      notify(L.importedWithBackup(backup));
     } catch (e) { notify(L.importFailed((e as Error).message)); }
   };
   const reset = async () => {
     if (!(await approve(L.resetTitle, L.resetDetail))) return;
+    const backup = await backupWorkspace();
+    if (!backup) { notify(L.backupCancelled); return; }
     replaceState(emptyState());
-    notify(L.wsReset);
+    notify(`${L.wsReset} ${L.importedWithBackup(backup)}`);
   };
   const sendFeedback = async () => {
     const catLabel = feedbackCat === 'bug' ? L.catBug : feedbackCat === 'feature' ? L.catFeature : L.catQuestion;
@@ -840,12 +947,10 @@ export default function Settings() {
         {presetMsg && <p className="hint">{presetMsg}</p>}
         <div className="grid-2">
           <Field label={L.profileName}>
-            <input value={selected.name} placeholder={L.profileNamePh}
-              onChange={(e) => mutateProfile(selected.id, (p) => { p.name = e.target.value; })} />
+            <input placeholder={L.profileNamePh} {...profileFieldProps('name')} />
           </Field>
           <Field label={L.baseURL}>
-            <input value={selected.baseURL}
-              onChange={(e) => mutateProfile(selected.id, (p) => { p.baseURL = e.target.value; })} />
+            <input {...profileFieldProps('baseURL')} />
           </Field>
           <Field label={L.model} hint={modelMsg || L.modelHint}>
             {/* BUKAN <datalist>: browser memfilter opsi datalist mengikuti
@@ -857,10 +962,19 @@ export default function Settings() {
                 if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setModelListOpen(false);
               }}>
               <div className="row" style={{ margin: 0 }}>
-                <input className="grow" value={selected.model} aria-label={L.model}
+                <input className="grow" aria-label={L.model}
                   autoComplete="off" spellCheck={false}
-                  onChange={(e) => mutateProfile(selected.id, (p) => { p.model = e.target.value; })}
-                  onKeyDown={(e) => { if (e.key === 'Escape') setModelListOpen(false); }} />
+                  {...profileFieldProps('model')}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Escape') setModelListOpen(false);
+                    if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur();
+                    if (e.key === 'ArrowDown') {
+                      e.preventDefault();
+                      setModelListOpen(true);
+                      requestAnimationFrame(() => modelListRef.current
+                        ?.querySelector<HTMLButtonElement>('[role="option"]')?.focus());
+                    }
+                  }} />
                 <button type="button" className="btn btn-small"
                   aria-haspopup="listbox" aria-expanded={modelListOpen}
                   aria-label={modelListOpen ? L.hideModels : L.showAllModels}
@@ -877,7 +991,20 @@ export default function Settings() {
                 </button>
               </div>
               {modelListOpen && (
-                <div role="listbox" aria-label={L.modelListLabel(selectedModels.length)}
+                <div ref={modelListRef} role="listbox" aria-label={L.modelListLabel(selectedModels.length)}
+                  onKeyDown={(e) => {
+                    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return;
+                    const items = [...e.currentTarget.querySelectorAll<HTMLButtonElement>('[role="option"]')];
+                    if (!items.length) return;
+                    e.preventDefault();
+                    const idx = items.indexOf(document.activeElement as HTMLButtonElement);
+                    const next = e.key === 'Home' ? items[0]
+                      : e.key === 'End' ? items[items.length - 1]
+                      : e.key === 'ArrowDown' ? items[Math.min(items.length - 1, idx + 1)]
+                      : items[Math.max(0, idx - 1)];
+                    next?.focus();
+                    next?.scrollIntoView({ block: 'nearest' });
+                  }}
                   style={{
                     position: 'absolute', top: 'calc(100% + 6px)', left: 0, right: 0, zIndex: 30,
                     maxHeight: 260, overflowY: 'auto', padding: 6, borderRadius: 12,
@@ -899,6 +1026,8 @@ export default function Settings() {
                             fontWeight: isCurrent ? 600 : undefined,
                           }}
                           onClick={() => {
+                            profileDraftDirtyRef.current = false;
+                            setProfileDraft({ ...draft, model: m });
                             mutateProfile(selected.id, (p) => { p.model = m; });
                             setModelListOpen(false);
                           }}>
@@ -912,6 +1041,7 @@ export default function Settings() {
             </div>
           </Field>
         </div>
+        {fieldError && <p className="hint" role="alert">{fieldError}</p>}
         <Field label={tt('settings.apiKey')} hint={L.apiKeyHint}>
           <div className="row">
             <input type="password" className="grow" placeholder={selectedHasKey ? L.keySavedPh : 'sk-…'} value={apiKey} onChange={(e) => setApiKey(e.target.value)} />
@@ -920,7 +1050,11 @@ export default function Settings() {
           </div>
         </Field>
         <div className="row-wrap">
-          <Badge tone={selectedHasKey ? 'ok' : 'warn'}>{selectedHasKey ? L.keySavedFor(selectedLabel) : L.noKeyFor(selectedLabel)}</Badge>
+          <Badge tone={selectedHasKey || isLocalProvider(selected) ? 'ok' : 'warn'}>
+            {selectedHasKey ? L.keySavedFor(selectedLabel)
+              : isLocalProvider(selected) ? L.localNoKey(selectedLabel)
+              : L.noKeyFor(selectedLabel)}
+          </Badge>
           <button className="btn btn-small" onClick={() => void test()}><PlugZap size={14} /> {L.testConnection}</button>
           <button className="btn btn-small btn-accent" disabled={selected.id === s.activeProviderId}
             title={selected.id === s.activeProviderId ? L.alreadyActive : undefined}
@@ -944,8 +1078,19 @@ export default function Settings() {
         {(['claude', 'opencode', 'pi'] as const).map((h) => (
           <div key={h} className="row">
             <span className="harness-name">{h}</span>
-            <input className="grow mono" value={s.templates[h]} aria-label={L.templateLabel(h)}
-              onChange={(e) => set((d) => { d.settings.templates[h] = e.target.value; })} />
+            <input className="grow mono" aria-label={L.templateLabel(h)}
+              value={templateDraft[h] ?? s.templates[h]}
+              onChange={(e) => setTemplateDraft((d) => ({ ...d, [h]: e.target.value }))}
+              onBlur={(e) => {
+                const v = e.target.value.trim();
+                setTemplateDraft((d) => { const next = { ...d }; delete next[h]; return next; });
+                if (!v || v.length > 500) { setFieldError(L.fieldInvalid(L.templateInvalid)); return; }
+                setFieldError('');
+                if (v !== s.templates[h]) set((d) => { d.settings.templates[h] = v; });
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur();
+              }} />
             <button className="btn btn-small" onClick={() => void detect(h)}>{L.detect}</button>
             <span className="hint">{cli[h] ?? ''}</span>
           </div>
@@ -1103,7 +1248,24 @@ export default function Settings() {
         <h3>{tt('settings.mcpServer')}</h3>
         <p className="hint">{L.mcpHint}</p>
         <div className="grid-2">
-          <Field label={L.port}><input type="number" value={s.mcp.port} onChange={(e) => set((d) => { d.settings.mcp.port = Number(e.target.value) || 8765; })} /></Field>
+          <Field label={L.port}>
+            <input type="number" min={1024} max={65535} value={portDraft} aria-label={L.port}
+              onChange={(e) => { portDraftDirtyRef.current = true; setPortDraft(e.target.value); }}
+              onBlur={() => {
+                portDraftDirtyRef.current = false;
+                const n = Number(portDraft);
+                if (!Number.isInteger(n) || n < 1024 || n > 65535) {
+                  setFieldError(L.fieldInvalid(L.portInvalid));
+                  setPortDraft(String(s.mcp.port));
+                  return;
+                }
+                setFieldError('');
+                if (n !== s.mcp.port) set((d) => { d.settings.mcp.port = n; });
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.nativeEvent.isComposing) e.currentTarget.blur();
+              }} />
+          </Field>
           <Field label={L.devMode}>
             <Toggle label={L.devMode} checked={s.mcp.developerMode} onChange={(v) => set((d) => { d.settings.mcp.developerMode = v; })} />
           </Field>
@@ -1124,7 +1286,12 @@ export default function Settings() {
           </div>
         </Field>
         <Field label={L.blocklist}>
-          <textarea rows={2} value={blocklistText} onChange={(e) => { setBlocklistText(e.target.value); set((d) => { d.settings.mcp.blocklist = e.target.value.split('\n').map((x) => x.trim()).filter(Boolean); }); }} />
+          <textarea rows={2} value={blocklistText}
+            onChange={(e) => { blocklistDirtyRef.current = true; setBlocklistText(e.target.value); }}
+            onBlur={(e) => {
+              blocklistDirtyRef.current = false;
+              set((d) => { d.settings.mcp.blocklist = e.target.value.split('\n').map((x) => x.trim()).filter(Boolean); });
+            }} />
         </Field>
         <div className="row-wrap">
           {mcpStatus?.running
@@ -1137,10 +1304,28 @@ export default function Settings() {
                 {mcpStatus === null ? L.loadingStatus : mcpStatus.running ? L.mcpRunning(mcpStatus.port, mcpStatus.developerMode) : L.mcpStopped}
               </Badge>}
         </div>
+        {mcpStatus?.running && (s.mcp.port !== mcpStatus.port
+          || s.mcp.developerMode !== mcpStatus.developerMode
+          || (mcpRunningCfg !== null && (mcpRunningCfg.allowed !== [...s.mcp.allowedProjectIds].sort().join(',')
+            || mcpRunningCfg.blocklist !== s.mcp.blocklist.join('\n')))) && (
+          <div className="banner banner-warn">
+            <span className="grow">{L.mcpConfigChanged}</span>
+            <button className="btn btn-small btn-accent" onClick={async () => {
+              try { await bridge.mcpStop(); } catch { /* start di bawah melaporkan kegagalan */ }
+              setMcpToken('');
+              await startMcp();
+            }}>{L.restartMcp}</button>
+          </div>
+        )}
+        {fieldError && section === 'mcp' && <p className="hint" role="alert">{fieldError}</p>}
         {mcpToken && (
           <Field label={L.tokenOnce}>
-            <div className="row"><input className="grow mono" readOnly value={mcpToken} />
-              <button className="btn btn-small" onClick={() => void copyToken()}>{L.copy}</button></div>
+            <div className="row">
+              <input className="grow mono" readOnly type={showToken ? 'text' : 'password'} value={mcpToken} aria-label={L.tokenOnce} />
+              <button className="btn btn-small" aria-pressed={showToken}
+                onClick={() => setShowToken(!showToken)}>{showToken ? L.hideToken : L.showToken}</button>
+              <button className="btn btn-small" onClick={() => void copyToken()}>{L.copy}</button>
+            </div>
           </Field>
         )}
         <h4>{L.auditLog}</h4>

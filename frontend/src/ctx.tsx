@@ -8,7 +8,7 @@ export interface AppCtx {
   per: PerProject | null;
   view: View;
   navigate: (v: View) => void;
-  /** Ubah state secara immutable lewat mutator draft sederhana (structuredClone). */
+  /** Ubah state secara immutable lewat mutator draft copy-on-write (produceState). */
   update: (fn: (draft: AppState) => void) => void;
   replaceState: (s: AppState) => void;
   /** State paling baru (bukan snapshot render) — untuk loop async seperti queue Board. */
@@ -24,9 +24,9 @@ export interface AppCtx {
   hasKey: boolean;
   refreshHasKey: () => Promise<void>;
   appInfo: AppInfo | null;
-  /** Minta Files membuka file ini (rel) saat view files aktif. */
-  openFileRequest: { rel: string; nonce: number } | null;
-  requestOpenFile: (rel: string) => void;
+  /** Minta Files membuka file ini (rel, opsional lompat ke baris) saat view files aktif. */
+  openFileRequest: { rel: string; line?: number; nonce: number } | null;
+  requestOpenFile: (rel: string, line?: number) => void;
   /** Konteks file dari editor (Ctrl+Shift+L) untuk Chat. */
   chatContext: { rel: string; content: string } | null;
   setChatContext: (c: { rel: string; content: string } | null) => void;

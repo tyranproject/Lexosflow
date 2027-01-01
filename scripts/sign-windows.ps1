@@ -28,9 +28,16 @@
     4. Tandatangani Lexosflow-Setup-<versi>.exe dengan skrip ini.
   Menandatangani installer saja tidak menandatangani exe di dalamnya.
 
+.PARAMETER Stage
+  Tahap rilis: 'App' menandatangani build\bin\Lexosflow.exe saja,
+  'Installer' menandatangani build\bin\Lexosflow-Setup-*.exe saja.
+  Wajib memilih -Stage atau -Files: skrip SENGAJA tidak punya bawaan
+  "tandatangani semuanya", karena menandatangani exe dan installer
+  dalam satu jalan hampir selalu berarti exe di dalam installer masih
+  unsigned (installer dibangun dari exe sebelum ditandatangani).
+
 .PARAMETER Files
-  File .exe yang ditandatangani. Bawaan: build\bin\Lexosflow.exe dan
-  build\bin\Lexosflow-Setup-*.exe yang ada.
+  File .exe tertentu yang ditandatangani (alternatif -Stage).
 
 .PARAMETER PfxPath
   Path file .pfx. Bawaan dari env LEXOSFLOW_SIGN_PFX.
@@ -47,13 +54,17 @@
 
 .EXAMPLE
   $env:LEXOSFLOW_SIGN_PFX = 'C:\sertifikat\lexosflow.pfx'
-  .\scripts\sign-windows.ps1 -Files .\build\bin\Lexosflow.exe
+  .\scripts\sign-windows.ps1 -Stage App
+  .\BUAT-INSTALLER-WINDOWS.bat
+  .\scripts\sign-windows.ps1 -Stage Installer
 
 .EXAMPLE
-  .\scripts\sign-windows.ps1 -CertThumbprint 'AB12CD...' -Files .\build\bin\Lexosflow-Setup-2.6.0.exe
+  .\scripts\sign-windows.ps1 -CertThumbprint 'AB12CD...' -Stage App
 #>
 [CmdletBinding()]
 param(
+    [ValidateSet('App', 'Installer')]
+    [string]$Stage,
     [string[]]$Files,
     [string]$PfxPath = $env:LEXOSFLOW_SIGN_PFX,
     [string]$CertThumbprint = $env:LEXOSFLOW_SIGN_THUMBPRINT,
@@ -99,15 +110,31 @@ if ($usePfx -and -not (Test-Path -LiteralPath $PfxPath)) {
 }
 
 # --- file target ----------------------------------------------------------
+# Urutan rilis yang benar (docs/SIGNING.md):
+#   1. -Stage App        (tandatangani Lexosflow.exe)
+#   2. bangun installer  (NSIS menyematkan exe yang sudah signed)
+#   3. -Stage Installer  (tandatangani Lexosflow-Setup-<versi>.exe)
+# Tanpa -Stage/-Files skrip berhenti: bawaan lama yang menandatangani
+# exe+installer sekaligus membuat exe di dalam installer tetap unsigned.
+if ($Stage -and $Files -and $Files.Count -gt 0) {
+    Fail "Pilih satu: -Stage App|Installer ATAU -Files <path>, bukan keduanya."
+}
 if (-not $Files -or $Files.Count -eq 0) {
+    if (-not $Stage) {
+        Fail "Tentukan tahapnya: -Stage App (tandatangani Lexosflow.exe dulu), bangun installer, lalu -Stage Installer. Atau beri -Files <path>. Lihat docs/SIGNING.md."
+    }
     $binDir = Join-Path $repoRoot 'build\bin'
-    $Files = @()
-    $exe = Join-Path $binDir 'Lexosflow.exe'
-    if (Test-Path -LiteralPath $exe) { $Files += $exe }
-    $Files += @(Get-ChildItem -Path (Join-Path $binDir 'Lexosflow-Setup-*.exe') -ErrorAction SilentlyContinue |
-        ForEach-Object { $_.FullName })
-    if ($Files.Count -eq 0) {
-        Fail "Tidak ada file untuk ditandatangani di build\bin. Bangun dulu Lexosflow.exe / installer, atau beri -Files <path>."
+    if ($Stage -eq 'App') {
+        $Files = @(Join-Path $binDir 'Lexosflow.exe')
+    } else {
+        $Files = @(Get-ChildItem -Path (Join-Path $binDir 'Lexosflow-Setup-*.exe') -ErrorAction SilentlyContinue |
+            ForEach-Object { $_.FullName })
+        if ($Files.Count -eq 0) {
+            Fail "Tidak ada Lexosflow-Setup-*.exe di build\bin. Pastikan Lexosflow.exe sudah ditandatangani (-Stage App), lalu bangun installer dengan BUAT-INSTALLER-WINDOWS.bat."
+        }
+        if ($Files.Count -gt 1) {
+            Fail "Ada $($Files.Count) installer di build\bin ($($Files -join ', ')). Hapus yang lama atau tentukan satu dengan -Files agar tidak salah menandatangani versi lama."
+        }
     }
 }
 foreach ($file in $Files) {

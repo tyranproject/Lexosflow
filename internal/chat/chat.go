@@ -20,9 +20,12 @@
 // Keamanan (v2.1.0):
 //   - Base URL wajib https, kecuali host lokal (localhost/127.0.0.1/::1,
 //     mis. Ollama). Userinfo (user:pass@host), query, dan fragment ditolak.
-//   - Saat redirect lintas host (atau turun https -> http), header
-//     Authorization DAN x-api-key dibuang; klien Go bawaan hanya membuang
-//     Authorization, jadi x-api-key harus dibuang manual.
+//   - Redirect provider ditolak bila lintas host, berubah skema
+//     (termasuk turun https -> http), memuat userinfo, atau permintaan
+//     asalnya ber-body (POST chat/embedding/gambar: body berisi pesan,
+//     isi proyek, dan gambar tidak pernah diteruskan ke tujuan redirect,
+//     bahkan host yang sama). Redirect GET tanpa body hanya boleh
+//     sesama host+skema, maks 5 kali.
 //   - Ukuran pesan, jumlah pesan, dan temperature dibatasi di backend.
 //   - Complete menghormati context: membatalkan context menghentikan
 //     permintaan provider sungguhan (tombol Stop chat).
@@ -38,8 +41,10 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -58,8 +63,8 @@ type Request struct {
 	BaseURL string `json:"baseURL"`
 	Model   string `json:"model"`
 	// ProviderID opsional (v2.3.0): id profil provider; backend (app.go)
-	// memakainya memilih API key secret "provider:<id>" dengan fallback
-	// legacy "provider". Paket ini sendiri tidak membaca secret store.
+	// memakainya memilih API key secret "provider:<id>" (key legacy
+	// hanya untuk profil asal migrasi). Paket ini tidak membaca secret.
 	ProviderID  string    `json:"providerId,omitempty"`
 	Messages    []Message `json:"messages"`
 	Temperature *float64  `json:"temperature,omitempty"`
@@ -77,8 +82,11 @@ type Request struct {
 	// ProjectName opsional (v2.4.0): nama proyek untuk prompt/event;
 	// path absolut tidak dikirim ke provider.
 	ProjectName string `json:"projectName,omitempty"`
-	// ApprovedSensitiveFiles opsional (v2.4.0): path relatif file sensitif
-	// yang sudah disetujui pengguna di UI untuk dibaca agent.
+	// ApprovedSensitiveFiles dipertahankan untuk kompatibilitas kontrak,
+	// tetapi TIDAK dipercaya backend (audit 2027-01-01): daftar ini bisa
+	// berasal dari state impor, jadi persetujuan baca file sensitif
+	// selalu diminta ulang lewat callback ApproveSensitive per chat,
+	// terikat target teresolusi + hash isi.
 	ApprovedSensitiveFiles []string `json:"approvedSensitiveFiles,omitempty"`
 }
 
@@ -159,9 +167,16 @@ func NewClient() *Client {
 	return &Client{HTTP: &http.Client{Timeout: 10 * time.Minute}}
 }
 
-// httpClient mengembalikan salinan klien dengan kebijakan redirect aman:
-// maks 5 redirect, dan header auth dibuang saat host berubah atau skema
-// turun dari https ke http.
+// httpClient mengembalikan salinan klien dengan kebijakan redirect
+// provider yang ketat (audit 2027-01-01 P0): body permintaan (pesan,
+// isi file proyek, gambar, memory embedding) dan API key tidak pernah
+// diteruskan mengikuti redirect. Aturan:
+//   - Permintaan ber-body (POST): redirect apa pun ditolak.
+//   - Lintas host (termasuk beda port) ditolak.
+//   - Perubahan skema apa pun ditolak (https->http downgrade maupun
+//     http->https); tujuan harus skema+host persis asal.
+//   - Userinfo pada URL tujuan ditolak.
+//   - Maks 5 redirect (hanya GET /models yang bisa mengalaminya).
 func (c *Client) httpClient() *http.Client {
 	base := c.HTTP
 	if base == nil {
@@ -172,11 +187,18 @@ func (c *Client) httpClient() *http.Client {
 		if len(via) >= maxRedirects {
 			return fmt.Errorf("terlalu banyak redirect dari provider (maks %d)", maxRedirects)
 		}
-		orig := via[0].URL
-		if !strings.EqualFold(req.URL.Host, orig.Host) ||
-			(orig.Scheme == "https" && req.URL.Scheme != "https") {
-			req.Header.Del("Authorization")
-			req.Header.Del("x-api-key")
+		orig := via[0]
+		if orig.Body != nil && orig.ContentLength != 0 {
+			return errors.New("redirect provider ditolak: permintaan ber-body (isi chat/proyek) tidak diteruskan mengikuti redirect; periksa Base URL provider")
+		}
+		if req.URL.User != nil {
+			return errors.New("redirect provider ditolak: URL tujuan memuat userinfo")
+		}
+		if req.URL.Scheme != orig.URL.Scheme {
+			return fmt.Errorf("redirect provider ditolak: skema berubah %s -> %s", orig.URL.Scheme, req.URL.Scheme)
+		}
+		if !strings.EqualFold(req.URL.Host, orig.URL.Host) {
+			return fmt.Errorf("redirect provider ditolak: host berubah %s -> %s", orig.URL.Host, req.URL.Host)
 		}
 		return nil
 	}
@@ -186,7 +208,28 @@ func (c *Client) httpClient() *http.Client {
 // isLocalHost melaporkan apakah host adalah mesin sendiri.
 func isLocalHost(host string) bool {
 	host = strings.ToLower(strings.TrimSpace(host))
-	return host == "localhost" || host == "127.0.0.1" || host == "::1"
+	host = strings.TrimSuffix(host, ".")
+	if host == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// ProviderReady melaporkan apakah provider siap dipanggil backend:
+// provider lokal (loopback, mis. Ollama/LM Studio) siap TANPA API key;
+// provider jauh wajib punya key. Inilah logika hasKey yang benar untuk
+// frontend: hasKey mentah dari secret store membuat provider lokal
+// tidak pernah dipanggil dan jawaban template lokal menyamar sebagai
+// jawaban model (audit 2027-01-01 P0).
+func ProviderReady(baseURL, apiKey string) bool {
+	if strings.TrimSpace(apiKey) != "" {
+		_, err := validateBaseURL(baseURL)
+		return err == nil
+	}
+	return IsLocalBaseURL(baseURL)
 }
 
 // validateBaseURL memeriksa base URL provider dan mengembalikan bentuk
@@ -241,7 +284,12 @@ func isLocalBase(base string) bool {
 }
 
 // validateRequest membatasi ukuran/jumlah pesan dan temperature.
+var chatIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,128}$`)
+
 func validateRequest(req Request) error {
+	if req.ID != "" && !chatIDRe.MatchString(req.ID) {
+		return fmt.Errorf("id chat tidak valid: %q", req.ID)
+	}
 	if strings.TrimSpace(req.Model) == "" {
 		return errors.New("model kosong")
 	}

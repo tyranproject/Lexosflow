@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -32,6 +33,101 @@ const (
 )
 
 var hiddenDirs = map[string]bool{"node_modules": true, ".git": true}
+
+var windowsAbsRe = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
+
+// ResolvedRel mengembalikan path relatif target sebenarnya setelah
+// symlink dievaluasi (untuk pemeriksaan sensitif alias oleh MCP), dan
+// apakah target ada. Target yang belum ada: leluhur terdekat yang ada
+// dievaluasi lalu sisa path ditempelkan.
+func ResolvedRel(projectPath, rel string) (string, bool, error) {
+	target, err := Guard(projectPath, rel)
+	if err != nil {
+		return "", false, err
+	}
+	root, _ := filepath.Abs(projectPath)
+	evalRoot := root
+	if r, err := filepath.EvalSymlinks(root); err == nil {
+		evalRoot = r
+	}
+	_, statErr := os.Lstat(target)
+	exists := statErr == nil
+	ancestor := target
+	for {
+		if _, err := os.Lstat(ancestor); err == nil {
+			break
+		}
+		parent := filepath.Dir(ancestor)
+		if parent == ancestor {
+			break
+		}
+		ancestor = parent
+	}
+	evalAncestor, err := filepath.EvalSymlinks(ancestor)
+	if err != nil {
+		return "", exists, err
+	}
+	rest, err := filepath.Rel(ancestor, target)
+	if err != nil {
+		return "", exists, err
+	}
+	evalTarget := filepath.Clean(filepath.Join(evalAncestor, rest))
+	relOut, err := filepath.Rel(evalRoot, evalTarget)
+	if err != nil {
+		return "", exists, err
+	}
+	return filepath.ToSlash(relOut), exists, nil
+}
+
+// WriteFileAtomic menulis file secara atomik (temp + rename) dan
+// menolak target symlink: penulisan tidak pernah menembus tautan ke
+// file lain (jalur MCP; WriteFile biasa untuk editor UI pengguna).
+func WriteFileAtomic(projectPath, rel, content string) error {
+	if len(content) > MaxWriteBytes {
+		return fmt.Errorf("isi file terlalu besar: %d byte (maks %d)", len(content), MaxWriteBytes)
+	}
+	target, err := Guard(projectPath, rel)
+	if err != nil {
+		return err
+	}
+	if target == filepath.Clean(mustAbs(projectPath)) {
+		return errors.New("tidak bisa menulis ke folder proyek itu sendiri")
+	}
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return fmt.Errorf("path adalah symlink dan tidak boleh ditulis menembusnya: %s", rel)
+		}
+		if info.IsDir() {
+			return errors.New("path adalah folder, bukan file")
+		}
+	}
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	// Periksa ulang folder induk setelah dibuat (symlink balapan).
+	if _, err := Guard(projectPath, rel); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, ".lexosflow-mcp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if _, err := tmp.WriteString(content); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, target)
+}
 
 // Entry adalah satu baris listing direktori.
 type Entry struct {
@@ -69,7 +165,8 @@ func Guard(projectPath, rel string) (string, error) {
 	if rel == "" {
 		rel = "."
 	}
-	if filepath.IsAbs(rel) {
+	if filepath.IsAbs(rel) || windowsAbsRe.MatchString(rel) ||
+		strings.HasPrefix(rel, "\\\\") {
 		return "", fmt.Errorf("path harus relatif terhadap proyek: %q", rel)
 	}
 	target := filepath.Clean(filepath.Join(root, rel))

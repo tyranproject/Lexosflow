@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { Plus, X, Eraser, OctagonX, RotateCcw } from 'lucide-react';
+import { Plus, X, Eraser, OctagonX, RotateCcw, Search, ChevronUp, ChevronDown } from 'lucide-react';
 import { Terminal as XTerm, type ITheme } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
@@ -40,6 +40,14 @@ const STR_ID = {
   termLabel: (title: string) => `Terminal ${title}`,
   startFailed: (msg: string) => `[Lexosflow] Gagal memulai shell: ${msg}`,
   writeFailed: (msg: string) => `[Lexosflow] Input gagal dikirim: ${msg}`,
+  startFolder: 'folder awal',
+  startFolderNote: '(cd di shell tidak dilacak label ini)',
+  killTitle: 'Hentikan shell tab ini?',
+  killDetail: (title: string) => `${title} beserta proses anaknya akan dihentikan. Tab tetap terbuka dan bisa dimulai ulang.`,
+  search: 'Cari di terminal', searchPh: 'Cari teks di scrollback…',
+  searchNext: 'Hasil berikutnya', searchPrev: 'Hasil sebelumnya', searchClose: 'Tutup pencarian',
+  searchNone: 'tidak ditemukan', searchCount: (i: number, n: number) => `${i}/${n}`,
+  linkCopied: 'Tautan disalin (browser eksternal tidak terbuka).',
 };
 const STR_EN: typeof STR_ID = {
   noProject: 'No active project yet',
@@ -62,6 +70,14 @@ const STR_EN: typeof STR_ID = {
   termLabel: (title) => `Terminal ${title}`,
   startFailed: (msg) => `[Lexosflow] Failed to start shell: ${msg}`,
   writeFailed: (msg) => `[Lexosflow] Failed to send input: ${msg}`,
+  startFolder: 'start folder',
+  startFolderNote: '(cd inside the shell is not tracked by this label)',
+  killTitle: 'Stop this tab’s shell?',
+  killDetail: (title) => `${title} and its child processes will be stopped. The tab stays open and can be restarted.`,
+  search: 'Search in terminal', searchPh: 'Search scrollback text…',
+  searchNext: 'Next result', searchPrev: 'Previous result', searchClose: 'Close search',
+  searchNone: 'not found', searchCount: (i, n) => `${i}/${n}`,
+  linkCopied: 'Link copied (external browser did not open).',
 };
 type Strings = typeof STR_ID;
 
@@ -151,7 +167,32 @@ async function startSession(
       patchTab(projectPath, tab.id, (t) => ({ ...t, exited: ev.exit }));
     }
   });
+  // Web-links: URL http/https di output bisa diklik. Di Wails window.open
+  // membuka browser sistem; bila gagal, tautan disalin ke clipboard.
   session.disposables.push(
+    term.registerLinkProvider({
+      provideLinks(lineNumber, callback) {
+        const line = term.buffer.active.getLine(lineNumber - 1)?.translateToString(true) ?? '';
+        const links = [];
+        const re = /https?:\/\/[^\s<>"')\]]+/g;
+        let m: RegExpExecArray | null;
+        while ((m = re.exec(line)) !== null) {
+          const url = m[0].replace(/[.,;:]+$/, '');
+          links.push({
+            range: {
+              start: { x: m.index + 1, y: lineNumber },
+              end: { x: m.index + url.length, y: lineNumber },
+            },
+            text: url,
+            activate: () => {
+              const opened = window.open(url, '_blank', 'noopener,noreferrer');
+              if (!opened) void navigator.clipboard?.writeText(url).catch(() => undefined);
+            },
+          });
+        }
+        callback(links.length ? links : undefined);
+      },
+    }),
     term.onData((data) => {
       void bridge.writePTY(sessionId, data).catch((e: Error) => {
         term.writeln(`\r\n\x1b[31m${L.writeFailed(e.message)}\x1b[0m`);
@@ -178,6 +219,23 @@ async function startSession(
   }
 }
 
+/* Proyek dihapus dari daftar: shell yatimnya dihentikan, bukan dibiarkan
+   berjalan tanpa pemilik. App mengirim event ini saat proyek dihapus. */
+let projectRemovedHooked = false;
+function hookProjectRemoved() {
+  if (projectRemovedHooked) return;
+  projectRemovedHooked = true;
+  window.addEventListener('lexosflow:project-removed', (e) => {
+    const path = (e as CustomEvent<{ path?: string }>).detail?.path;
+    if (!path) return;
+    const pt = projectTerms.get(path);
+    if (!pt) return;
+    projectTerms.delete(path);
+    for (const tab of pt.tabs) void disposeSession(tab.id, true);
+    notifyTerms();
+  });
+}
+
 async function disposeSession(tabId: string, kill: boolean): Promise<void> {
   const session = sessions.get(tabId);
   if (!session) return;
@@ -190,12 +248,18 @@ async function disposeSession(tabId: string, kill: boolean): Promise<void> {
 }
 
 export default function Terminal() {
-  const { state, project, per, appInfo, notify, approve } = useApp();
+  const { state, project, per, appInfo, notify, approve, view } = useApp();
   const L = state.settings.language === 'en' ? STR_EN : STR_ID;
   const theme = state.settings.theme;
   const shells = appInfo?.shells?.length ? appInfo.shells : [{ id: 'bash', label: 'bash', available: true }];
   const [, setTick] = useState(0);
   const hostWrapRef = useRef<HTMLDivElement>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQ, setSearchQ] = useState('');
+  const [searchInfo, setSearchInfo] = useState<{ idx: number; count: number } | null>(null);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+  const searchIdxRef = useRef(-1);
+  useEffect(() => { hookProjectRemoved(); }, []);
 
   useEffect(() => {
     const fn = () => setTick((n) => n + 1);
@@ -216,6 +280,9 @@ export default function Terminal() {
   }, [project?.path, active?.id]);
 
   // Pasang host sesi aktif ke DOM; fit + resize backend mengikuti ukuran.
+  // Keep-alive: saat view Terminal tersembunyi, JANGAN mencuri fokus dan
+  // jangan fit ke ukuran 0 (mengecilkan PTY proyek lain/menu lain).
+  const terminalVisible = view === 'terminal';
   useEffect(() => {
     const wrap = hostWrapRef.current;
     if (!wrap || !active) return;
@@ -225,7 +292,9 @@ export default function Terminal() {
       wrap.replaceChildren(session.host);
       if (!session.host.querySelector('.xterm')) session.term.open(session.host);
     }
+    if (!terminalVisible) return;
     const doFit = () => {
+      if (wrap.clientWidth === 0 || wrap.clientHeight === 0) return;
       try { session.fit.fit(); } catch { /* ukuran belum siap */ }
     };
     doFit();
@@ -274,6 +343,7 @@ export default function Terminal() {
   const killActive = async () => {
     const session = sessions.get(active.id);
     if (!session || active.exited !== null) return;
+    if (!(await approve(L.killTitle, L.killDetail(active.title)))) return;
     try { await bridge.killPTY(session.sessionId); }
     catch (e) { notify(L.killFailed((e as Error).message)); }
     // Event exit dari backend menandai tab selesai; tombol Mulai ulang muncul.
@@ -296,13 +366,49 @@ export default function Terminal() {
     await restartActive(shell);
   };
 
+  /* Pencarian scrollback manual di buffer xterm (tanpa addon baru):
+     hasil dipilih + digulir ke barisnya. Baris wrap dihitung per baris
+     tampilan, jadi frasa yang terpotong wrap bisa tidak ketemu. */
+  const doSearch = (dir: 1 | -1) => {
+    const session = sessions.get(active.id);
+    const q = searchQ.trim().toLowerCase();
+    if (!session || !q) { setSearchInfo(null); return; }
+    const buffer = session.term.buffer.active;
+    const matches: { row: number; col: number }[] = [];
+    for (let row = 0; row < buffer.length; row++) {
+      const text = buffer.getLine(row)?.translateToString(true) ?? '';
+      const lower = text.toLowerCase();
+      let at = lower.indexOf(q);
+      while (at >= 0) {
+        matches.push({ row, col: at });
+        at = lower.indexOf(q, at + 1);
+      }
+    }
+    if (!matches.length) { searchIdxRef.current = -1; setSearchInfo({ idx: 0, count: 0 }); return; }
+    const next = dir === 1
+      ? (searchIdxRef.current + 1) % matches.length
+      : (searchIdxRef.current - 1 + matches.length) % matches.length;
+    searchIdxRef.current = next;
+    const m = matches[next];
+    session.term.scrollToLine(Math.max(0, m.row - 2));
+    session.term.select(m.col, m.row, q.length);
+    setSearchInfo({ idx: next + 1, count: matches.length });
+  };
+
   return (
-    <div className="terminal-wrap">
+    <div className="terminal-wrap" onKeyDown={(e) => {
+      if (terminalVisible && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setSearchOpen(true);
+        requestAnimationFrame(() => searchInputRef.current?.focus());
+      }
+    }}>
       <div className="toolbar">
         <strong>Terminal</strong>
         <span className="hint">
           {active.mode === 'fallback' ? L.fallbackBadge : L.hint}
-          {' · cwd: '}<span className="mono">{projectPath}</span>
+          {` · ${L.startFolder}: `}<span className="mono">{projectPath}</span>
+          {` ${L.startFolderNote}`}
           {bridge.isPreview() ? L.simulation : ''}
           {active.exited !== null ? ` · ${L.exited(active.exited)}` : ''}
         </span>
@@ -312,6 +418,13 @@ export default function Terminal() {
           {shells.map((s) => <option key={s.id} value={s.id} disabled={!s.available}>{s.label}{s.available ? '' : L.unavailable}</option>)}
         </select>
         <button className="btn btn-small" onClick={addTab}><Plus size={14} /> Tab</button>
+        <button className="btn btn-small" aria-pressed={searchOpen}
+          onClick={() => {
+            setSearchOpen(!searchOpen);
+            if (!searchOpen) requestAnimationFrame(() => searchInputRef.current?.focus());
+          }}>
+          <Search size={14} /> {L.search}
+        </button>
         <button className="btn btn-small" onClick={() => sessions.get(active.id)?.term.clear()}>
           <Eraser size={14} /> {L.clear}
         </button>
@@ -325,17 +438,33 @@ export default function Terminal() {
           </button>
         )}
       </div>
+      {searchOpen && (
+        <div className="toolbar" role="search">
+          <input ref={searchInputRef} className="inline-input" style={{ width: 260 }}
+            aria-label={L.search} placeholder={L.searchPh} value={searchQ}
+            onChange={(e) => { setSearchQ(e.target.value); searchIdxRef.current = -1; setSearchInfo(null); }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) { e.preventDefault(); doSearch(e.shiftKey ? -1 : 1); }
+              if (e.key === 'Escape') { setSearchOpen(false); sessions.get(active.id)?.term.focus(); }
+            }} />
+          <button className="icon-btn" aria-label={L.searchPrev} title={L.searchPrev} onClick={() => doSearch(-1)}><ChevronUp size={15} /></button>
+          <button className="icon-btn" aria-label={L.searchNext} title={L.searchNext} onClick={() => doSearch(1)}><ChevronDown size={15} /></button>
+          <span className="hint" role="status">
+            {searchInfo ? (searchInfo.count ? L.searchCount(searchInfo.idx, searchInfo.count) : L.searchNone) : ''}
+          </span>
+          <button className="icon-btn" aria-label={L.searchClose} title={L.searchClose}
+            onClick={() => { setSearchOpen(false); sessions.get(active.id)?.term.focus(); }}><X size={15} /></button>
+        </div>
+      )}
       <div className="editor-tabs">
         {pt.tabs.map((t) => (
           <span key={t.id} className={`editor-tab${t.id === pt.activeId ? ' active' : ''}`}
-            role="button" tabIndex={0} aria-label={L.openTab(t.title, t.exited === null)}
-            onKeyDown={(e) => {
-              if (e.target === e.currentTarget && (e.key === 'Enter' || e.key === ' ')) {
-                e.preventDefault(); pt.activeId = t.id; notifyTerms();
-              }
-            }}
             onClick={() => { pt.activeId = t.id; notifyTerms(); }}>
-            {t.title}{t.exited === null ? ' ●' : ''}{t.mode === 'fallback' ? ' (fallback)' : ''}
+            <button type="button" className="link-btn" aria-label={L.openTab(t.title, t.exited === null)}
+              aria-current={t.id === pt.activeId ? 'true' : undefined}
+              onClick={(e) => { e.stopPropagation(); pt.activeId = t.id; notifyTerms(); }}>
+              {t.title}{t.exited === null ? ' ●' : ''}{t.mode === 'fallback' ? ' (fallback)' : ''}
+            </button>
             <button className="icon-btn" aria-label={L.closeTab(t.title)}
               onClick={(e) => { e.stopPropagation(); void closeTab(t); }}><X size={12} /></button>
           </span>

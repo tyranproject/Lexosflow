@@ -10,6 +10,7 @@ if errorlevel 1 (
   echo [X] NSIS ^(makensis^) belum terpasang.
   echo     Unduh NSIS dari https://nsis.sourceforge.io/Download lalu pasang,
   echo     pastikan folder NSIS ada di PATH, kemudian jalankan file ini lagi.
+  echo     Lihat Troubleshooting di README.md.
   pause
   exit /b 1
 )
@@ -20,15 +21,26 @@ if not exist build\bin\Lexosflow.exe (
   pause
   exit /b 1
 )
-echo Mengompilasi installer...
-makensis installer\Lexosflow.nsi
+if not exist docs\THIRD_PARTY_NOTICES.md (
+  echo [X] docs\THIRD_PARTY_NOTICES.md belum ada ^(atribusi lisensi pihak ketiga^).
+  echo     Hasilkan dengan: node scripts\generate-third-party-notices.mjs
+  pause
+  exit /b 1
+)
+rem EstimatedSize installer dihitung dari ukuran exe nyata (+ ruang
+rem LICENSE/NOTICE/notices/uninstaller), bukan angka basi di skrip NSIS.
+for %%F in (build\bin\Lexosflow.exe) do set /a LEXO_SIZE_KB=%%~zF/1024+257
+echo Mengompilasi installer ^(EstimatedSize %LEXO_SIZE_KB% KB^)...
+makensis /DESTIMATED_SIZE_KB=%LEXO_SIZE_KB% installer\Lexosflow.nsi
 if errorlevel 1 (
   echo [X] Kompilasi installer gagal. Baca pesan error di atas.
+  echo     Lihat Troubleshooting di README.md.
   pause
   exit /b 1
 )
 echo.
-echo [OK] Selesai: build\bin\Lexosflow-Setup-2.6.1.exe
+echo [OK] Selesai: build\bin\Lexosflow-Setup-2.7.0.exe
 echo Catatan: installer ini belum ditandatangani digital, Windows SmartScreen mungkin memberi peringatan.
+certutil -hashfile build\bin\Lexosflow-Setup-2.7.0.exe SHA256
 start "" explorer "build\bin"
 pause

@@ -138,6 +138,10 @@ export function PickFolder() {
   return window['go']['main']['App']['PickFolder']();
 }
 
+export function ProviderReady(arg1, arg2) {
+  return window['go']['main']['App']['ProviderReady'](arg1, arg2);
+}
+
 export function ReadFile(arg1, arg2) {
   return window['go']['main']['App']['ReadFile'](arg1, arg2);
 }

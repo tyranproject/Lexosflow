@@ -118,18 +118,37 @@ terpasang di komputermu; setiap menjalankannya meminta persetujuanmu.
 
 ## Bangun dari sumber
 
-Syarat: **Go 1.23.x** (Wails v2.12.0 belum kompatibel dengan Go jauh lebih
-baru), **Node.js LTS**, WebView2 Runtime.
+Syarat toolchain (dicek otomatis oleh file `.bat`):
+
+- **Go 1.23.x** — Wails v2.12.0 belum kompatibel dengan Go jauh lebih baru.
+- **Node.js 20 atau lebih baru** (LTS 20/22 disarankan) + npm 10+.
+- WebView2 Runtime untuk menjalankan hasilnya; NSIS hanya untuk installer.
+
+`frontend/dist` **tidak di-commit** (ada di `.gitignore`): ia hasil build
+frontend yang ditanam ke exe. Clone segar karena itu wajib membangun
+frontend dulu. **Jangan** membangun dengan `go build` sendirian pada
+clone segar — tanpa dist lengkap hasilnya exe berlayar kosong.
+`scripts/check-frontend-dist.mjs` memeriksa kelengkapan dist dan gagal
+dengan pesan jelas bila belum siap.
 
 ```powershell
 go install github.com/wailsapp/wails/v2/cmd/wails@v2.12.0
-cd frontend; npm install; cd ..
-wails dev                                  # pengembangan
-wails build -platform windows/amd64 -clean # hasil: build\bin\Lexosflow.exe
+$env:NODE_OPTIONS = '--max-old-space-size=4096'  # build Monaco rawan OOM
+cd frontend; npm ci; npm run build; cd ..
+node scripts/check-frontend-dist.mjs
+wails build -platform windows/amd64 -clean -s   # hasil: build\bin\Lexosflow.exe
+wails dev                                       # pengembangan
 ```
 
-Atau klik dua kali `MULAI-DI-WINDOWS.bat` / `BUAT-EXE-WINDOWS.bat`.
-Installer dibangun dengan NSIS: `BUAT-INSTALLER-WINDOWS.bat`.
+`npm ci` (bukan `npm install`) memasang dependency persis
+`package-lock.json`. `wails build` tanpa `-s` juga benar: ia menjalankan
+`npm ci` + build frontend sendiri sesuai `wails.json`.
+
+Atau klik dua kali `MULAI-DI-WINDOWS.bat` / `BUAT-EXE-WINDOWS.bat`
+(keduanya mengecek versi Go/Node, memasang Wails CLI bila belum ada,
+menjalankan `npm ci`, dan memverifikasi dist). Installer dibangun
+dengan NSIS: `BUAT-INSTALLER-WINDOWS.bat` (menghitung `EstimatedSize`
+dari ukuran exe nyata dan mencetak SHA-256).
 
 ```powershell
 go vet ./...
@@ -137,10 +156,55 @@ go test ./...
 cd frontend; npm run build
 ```
 
+CI GitHub Actions (`.github/workflows/build-windows.yml`) menjalankan
+urutan yang sama pada clone segar Windows — `npm ci` + `NODE_OPTIONS`,
+cek dist, `go vet`/`go test`, `wails build`, installer NSIS, dan
+`SHA256SUMS.txt` — lalu mengunggah exe + installer sebagai artefak.
+
 Stack: Go + Wails v2 + WebView2, frontend React + TypeScript + Vite yang
 dibundel lokal. State workspace berupa JSON atomik di folder data aplikasi.
+
+## Troubleshooting
+
+- **`go build` menghasilkan exe berlayar kosong** — frontend belum
+  dibangun. Jalankan `cd frontend; npm ci; npm run build; cd ..`, lalu
+  `node scripts/check-frontend-dist.mjs`, baru `wails build ...`.
+  Jangan commit `frontend/dist`.
+- **Versi Go ditolak file `.bat`** — terpasang bukan Go 1.23.x. Pasang
+  Go 1.23.x dari https://go.dev/dl/ (Wails v2.12.0 belum cocok dengan
+  Go yang jauh lebih baru), buka terminal baru, coba lagi.
+- **Node.js ditolak / `npm ci` gagal** — butuh Node.js 20+ (LTS 20/22)
+  dari https://nodejs.org/. `npm ci` menghapus `node_modules` dan
+  memasang persis lockfile; bila gagal karena jaringan, ulangi setelah
+  koneksi stabil. Jangan mengganti dengan `npm install` untuk rilis —
+  hasilnya bisa beda dari lockfile/CI.
+- **Build frontend kehabisan memori (OOM / "heap out of memory")** —
+  set `$env:NODE_OPTIONS = '--max-old-space-size=4096'` di PowerShell
+  (file `.bat` dan CI sudah melakukannya), tutup aplikasi berat lain,
+  lalu ulangi.
+- **Perintah `wails` tidak dikenal setelah terpasang** — tutup terminal,
+  buka yang baru, dan pastikan `%USERPROFILE%\go\bin` ada di PATH.
+- **`makensis` tidak dikenal** — pasang NSIS dari
+  https://nsis.sourceforge.io/Download dan tambahkan folder NSIS ke
+  PATH, atau bangun installer lewat CI.
+- **SmartScreen memperingatkan saat exe/installer dijalankan** — rilis
+  belum ditandatangani digital. Unduh hanya dari Releases resmi,
+  cocokkan SHA-256 dengan catatan rilis, lalu **More info → Run
+  anyway**. Lihat [docs/SIGNING.md](docs/SIGNING.md).
+- **Aplikasi tidak terbuka / meminta WebView2** — pasang Microsoft Edge
+  WebView2 Runtime dari
+  https://developer.microsoft.com/en-us/microsoft-edge/webview2/
+  (installer Lexosflow memeriksanya dan menawarkan tautan resmi ini).
+- **Ikon shortcut masih ikon lama setelah upgrade** — cache ikon
+  Windows. Hapus shortcut lama, buat ulang dari
+  `%LocalAppData%\Programs\Lexosflow\Lexosflow.exe`, atau restart
+  Windows Explorer.
 
 ## Lisensi
 
 [Apache License 2.0](LICENSE). Copyright 2026 Argih (tyranproject).
-Lihat juga [NOTICE](NOTICE).
+Lihat juga [NOTICE](NOTICE) dan atribusi komponen pihak ketiga di
+[docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md) (ikut
+terpasang oleh installer; dihasilkan ulang dengan
+`node scripts/generate-third-party-notices.mjs` setelah `npm ci` dan
+`go mod download` bila dependensi berubah).

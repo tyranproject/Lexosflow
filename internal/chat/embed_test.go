@@ -174,7 +174,7 @@ func TestEmbedTextsBadResponses(t *testing.T) {
 	}
 }
 
-func TestEmbedTextsRedirectStripsAuth(t *testing.T) {
+func TestEmbedTextsRedirectDitolak(t *testing.T) {
 	var targetAuth, targetAPIKey string
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		targetAuth = r.Header.Get("Authorization")
@@ -189,8 +189,8 @@ func TestEmbedTextsRedirectStripsAuth(t *testing.T) {
 	_, err := EmbedTexts(context.Background(),
 		embedReqJSON(source.URL, "p", "m", "x"),
 		func(string) (string, error) { return "sk-rahasia", nil })
-	if err != nil {
-		t.Fatal(err)
+	if err == nil || !strings.Contains(err.Error(), "redirect provider ditolak") {
+		t.Fatalf("embedding redirect ber-body harus ditolak, dapat %v", err)
 	}
 	if targetAuth != "" || targetAPIKey != "" {
 		t.Fatalf("auth bocor saat redirect lintas host: %q %q", targetAuth, targetAPIKey)

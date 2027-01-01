@@ -38,23 +38,31 @@ menandatangani exe di dalamnya:
 
 # 2. Tandatangani exe-nya dulu
 $env:LEXOSFLOW_SIGN_PFX = 'C:\sertifikat\lexosflow.pfx'
-.\scripts\sign-windows.ps1 -Files .\build\bin\Lexosflow.exe
+.\scripts\sign-windows.ps1 -Stage App
 
 # 3. Bangun installer (NSIS menyematkan exe yang sudah signed)
 .\BUAT-INSTALLER-WINDOWS.bat
 
 # 4. Tandatangani installer-nya
-.\scripts\sign-windows.ps1 -Files .\build\bin\Lexosflow-Setup-<versi>.exe
+.\scripts\sign-windows.ps1 -Stage Installer
 ```
 
 Alternatif sertifikat di Certificate Store:
 
 ```powershell
-.\scripts\sign-windows.ps1 -CertThumbprint '<thumbprint>' -Files .\build\bin\Lexosflow.exe
+.\scripts\sign-windows.ps1 -CertThumbprint '<thumbprint>' -Stage App
 ```
 
 Tanpa sertifikat, skrip berhenti dengan pesan jelas dan tidak mengubah
-file apa pun — itu perilaku yang disengaja, bukan error.
+file apa pun — itu perilaku yang disengaja, bukan error. Skrip juga
+sengaja tidak punya bawaan "tandatangani exe + installer sekaligus":
+tanpa `-Stage App|Installer` (atau `-Files <path>` eksplisit) ia
+berhenti, karena jalan pintas itu membuat exe di dalam installer tetap
+unsigned.
+
+File sertifikat (`.pfx`, `.p12`, `.pem`, `.key`, dan `.env*`) sudah
+masuk `.gitignore`; tetap simpan PFX di luar folder repo dan jangan
+pernah menaruh password-nya di argumen, env, atau file.
 
 Catatan memilih sertifikat (ringkas, periksa harga/kebijakan terbaru
 sendiri): sertifikat OV butuh validasi organisasi/individu dan

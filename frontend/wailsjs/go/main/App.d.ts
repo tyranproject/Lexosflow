@@ -69,6 +69,8 @@ export function PickFile():Promise<string>;
 
 export function PickFolder():Promise<string>;
 
+export function ProviderReady(arg1:string,arg2:string):Promise<boolean>;
+
 export function ReadFile(arg1:string,arg2:string):Promise<string>;
 
 export function ResizePTY(arg1:string,arg2:number,arg3:number):Promise<void>;

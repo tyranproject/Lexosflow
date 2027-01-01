@@ -5,19 +5,26 @@
 // "mcp:approval" ke frontend, keputusan lewat MCPDecide, tunggu maks 120 dtk).
 // Semua panggilan tool dicatat di audit log (maks 200 entri).
 //
-// Keamanan (v2.1.0): blocklist bawaan (.env*, *.pem, *.key, id_rsa*) selalu
-// aktif di samping blocklist pengguna, termasuk menyaring hasil
-// search_code/list_files; detail approval write/edit/delete menyertakan
-// pratinjau isi/diff terbatas ±2.000 karakter agar persetujuan tidak buta;
-// percobaan auth gagal tidak membanjiri audit log utama (diringkas maks
-// satu entri per menit); save_memory memakai UpdateState (load-modify-save
-// di bawah lock store) agar tidak menimpa save frontend.
+// Keamanan: blocklist bawaan adalah daftar sensitif yang sama persis
+// dengan Agent (projectctx.IsSensitive) dinilai dari TARGET sebenarnya
+// setelah symlink dievaluasi, plus hardlink alias diblokir, di samping
+// blocklist pengguna; hasil search_code/list_files disaring dengan
+// penilaian target yang sama. Persetujuan write/edit/delete/
+// run_command/save_memory menyertakan pratinjau UTUH (tidak dipotong)
+// dan terikat hash SHA-256 isi/keadaan saat persetujuan diminta:
+// keadaan yang berubah sesudah persetujuan (TOCTOU) membatalkan
+// eksekusi. Ada batas laju permintaan/auth/write, batas konkurensi,
+// timeout HTTP dan per perintah, dan run_command dihentikan pohon
+// prosesnya saat timeout. Percobaan auth gagal tidak membanjiri audit
+// log utama (diringkas maks satu entri per menit); save_memory memakai
+// UpdateState (load-modify-save di bawah lock store).
 package mcp
 
 import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -28,15 +35,16 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"lexosflow/internal/files"
 	"lexosflow/internal/gitx"
+	"lexosflow/internal/projectctx"
 )
 
 // Config adalah konfigurasi MCPStart dari frontend.
@@ -70,17 +78,25 @@ type AuditEntry struct {
 }
 
 // Version adalah versi aplikasi yang dilaporkan di serverInfo MCP.
-const Version = "2.6.1"
+const Version = "2.7.0"
 
 const (
 	maxAudit         = 200
 	approvalWait     = 120 * time.Second
 	maxBodyBytes     = 4 << 20
 	maxCommandOutput = 64 << 10
-	// approvalPreviewChars membatasi pratinjau isi pada detail approval.
-	approvalPreviewChars = 2000
 	// authAuditInterval membatasi entri audit percobaan auth gagal.
 	authAuditInterval = time.Minute
+
+	// Batas laju & konkurensi (per menit, jendela geser).
+	defaultMaxRequestsPerMinute  = 120
+	defaultMaxWritesPerMinute    = 30
+	defaultMaxAuthFailsPerMinute = 30
+	maxConcurrentTools           = 8
+	defaultCommandTimeout        = 60 * time.Second
+	// Batas manifest delete_file agar pratinjau utuh + hash tetap wajar.
+	maxDeleteFiles      = 10000
+	maxDeleteTotalBytes = 64 << 20
 )
 
 // Server adalah server MCP; satu instance per aplikasi.
@@ -106,7 +122,17 @@ type Server struct {
 	// (jalur utama save_memory, mencegah lost-update terhadap frontend).
 	UpdateState func(fn func(current string) (string, error)) error
 
-	approvalTimeout time.Duration // dapat diperkecil di test
+	approvalTimeout       time.Duration // dapat diperkecil di test
+	commandTimeout        time.Duration // dapat diperkecil di test
+	maxRequestsPerMinute  int
+	maxWritesPerMinute    int
+	maxAuthFailsPerMinute int
+
+	// Pembatas laju jendela geser (dilindungi mu) dan semafor konkurensi.
+	requestTimes  []time.Time
+	writeTimes    []time.Time
+	authFailTimes []time.Time
+	sem           chan struct{}
 
 	// Pembatas banjir audit auth gagal (dilindungi mu).
 	authFailPending int
@@ -115,7 +141,50 @@ type Server struct {
 
 // NewServer membuat Server kosong (belum berjalan).
 func NewServer() *Server {
-	return &Server{pending: map[string]chan bool{}, approvalTimeout: approvalWait}
+	return &Server{
+		pending: map[string]chan bool{}, approvalTimeout: approvalWait,
+		commandTimeout:        defaultCommandTimeout,
+		maxRequestsPerMinute:  defaultMaxRequestsPerMinute,
+		maxWritesPerMinute:    defaultMaxWritesPerMinute,
+		maxAuthFailsPerMinute: defaultMaxAuthFailsPerMinute,
+		sem:                   make(chan struct{}, maxConcurrentTools),
+	}
+}
+
+// canonicalPath menormalkan path proyek dan mengevaluasi symlink-nya
+// bila ada, agar proyek yang diizinkan tidak bisa diakses lewat alias
+// yang berbeda maupun sebaliknya.
+func canonicalPath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return filepath.Clean(path)
+	}
+	abs = filepath.Clean(abs)
+	if evaluated, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(evaluated)
+	}
+	return abs
+}
+
+// allowRate mencatat satu kejadian pada jendela geser 1 menit dan
+// melaporkan apakah masih di bawah limit. Pemanggil memegang s.mu.
+func allowRate(times *[]time.Time, limit int, now time.Time) bool {
+	if limit <= 0 {
+		return true
+	}
+	cutoff := now.Add(-time.Minute)
+	kept := (*times)[:0]
+	for _, t := range *times {
+		if t.After(cutoff) {
+			kept = append(kept, t)
+		}
+	}
+	*times = kept
+	if len(kept) >= limit {
+		return false
+	}
+	*times = append(*times, now)
+	return true
 }
 
 func randomHex(n int) (string, error) {
@@ -141,11 +210,7 @@ func (s *Server) Start(cfg Config) (*StartResult, error) {
 		if strings.TrimSpace(p) == "" {
 			continue
 		}
-		abs, err := filepath.Abs(p)
-		if err != nil {
-			return nil, err
-		}
-		allowed = append(allowed, filepath.Clean(abs))
+		allowed = append(allowed, canonicalPath(p))
 	}
 	cfg.AllowedProjects = allowed
 	token, err := randomHex(32)
@@ -159,7 +224,14 @@ func (s *Server) Start(cfg Config) (*StartResult, error) {
 	s.cfg = cfg
 	s.token = token
 	s.listener = ln
-	s.httpSrv = &http.Server{Handler: s, ReadHeaderTimeout: 10 * time.Second}
+	// Timeout HTTP lengkap: header 10 dtk, baca body 30 dtk, tulis
+	// respons 240 dtk (persetujuan maks 120 dtk + perintah 60 dtk +
+	// margin), idle 60 dtk, header maks 16 KB.
+	s.httpSrv = &http.Server{
+		Handler: s, ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout: 30 * time.Second, WriteTimeout: 240 * time.Second,
+		IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10,
+	}
 	go func() { _ = s.httpSrv.Serve(ln) }()
 	port := ln.Addr().(*net.TCPAddr).Port
 	return &StartResult{Port: port, Token: token, URL: fmt.Sprintf("http://127.0.0.1:%d/mcp", port)}, nil
@@ -301,7 +373,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	auth := r.Header.Get("Authorization")
 	got := strings.TrimPrefix(auth, "Bearer ")
 	if token == "" || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+		s.mu.Lock()
+		allowed := allowRate(&s.authFailTimes, s.maxAuthFailsPerMinute, time.Now())
+		s.mu.Unlock()
 		s.addAuthAudit(r.RemoteAddr)
+		if !allowed {
+			http.Error(w, "too many requests", http.StatusTooManyRequests)
+			return
+		}
 		w.Header().Set("WWW-Authenticate", "Bearer")
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
@@ -340,6 +419,28 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if params.Arguments == nil {
 			params.Arguments = map[string]any{}
+		}
+		// Batas laju: semua tools/call, dan lebih ketat untuk write.
+		s.mu.Lock()
+		rateOK := allowRate(&s.requestTimes, s.maxRequestsPerMinute, time.Now())
+		if rateOK && writeTools[params.Name] {
+			rateOK = allowRate(&s.writeTimes, s.maxWritesPerMinute, time.Now())
+		}
+		s.mu.Unlock()
+		if !rateOK {
+			s.addAudit(params.Name, "ditolak batas laju MCP", false)
+			w.Header().Set("Retry-After", "60")
+			writeRPC(w, req.ID, nil, &rpcError{-32000, "batas laju MCP tercapai; tunggu sebentar lalu coba lagi"})
+			return
+		}
+		// Batas konkurensi: penantian persetujuan tidak boleh menumpuk
+		// tanpa batas.
+		select {
+		case s.sem <- struct{}{}:
+			defer func() { <-s.sem }()
+		default:
+			writeRPC(w, req.ID, nil, &rpcError{-32000, "server MCP sibuk: terlalu banyak panggilan bersamaan"})
+			return
 		}
 		text, isErr := s.callTool(params.Name, params.Arguments)
 		result := map[string]any{
@@ -442,11 +543,7 @@ func (s *Server) loadStateView() (*stateView, string, error) {
 }
 
 func (s *Server) isAllowed(projectPath string) bool {
-	abs, err := filepath.Abs(projectPath)
-	if err != nil {
-		return false
-	}
-	abs = filepath.Clean(abs)
+	abs := canonicalPath(projectPath)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, allowed := range s.cfg.AllowedProjects {
@@ -488,44 +585,72 @@ func (s *Server) resolveProject(args map[string]any) (string, error) {
 	if !s.isAllowed(path) {
 		return "", fmt.Errorf("proyek tidak diizinkan untuk MCP: %s", path)
 	}
-	abs, _ := filepath.Abs(path)
-	return filepath.Clean(abs), nil
+	return canonicalPath(path), nil
 }
 
-// defaultBlocklist adalah pola file sensitif yang selalu diblokir MCP,
-// apa pun blocklist pengguna: file environment dan kunci privat tidak
-// boleh dibaca/ditulis/dihapus lewat token MCP.
-var defaultBlocklist = []string{".env*", "*.pem", "*.key", "id_rsa*"}
-
-// blockedPath melaporkan pola blocklist yang cocok dengan path proyek
-// (relatif), atau "" bila aman. Pola bawaan dicocokkan per komponen path
-// (nama file/folder mana pun, case-insensitive); blocklist pengguna
-// dicocokkan sebagai substring seperti sebelumnya.
+// blockedPath melaporkan alasan blocklist untuk path proyek relatif,
+// atau "" bila aman. Penilaian memakai daftar sensitif yang SAMA dengan
+// Agent (projectctx.IsSensitive) ditambah blocklist pengguna.
 func (s *Server) blockedPath(rel string) string {
-	if rel == "" {
+	if rel == "" || rel == "." {
 		return ""
 	}
-	slash := strings.ReplaceAll(rel, "\\", "/")
-	for _, comp := range strings.Split(slash, "/") {
-		lower := strings.ToLower(comp)
-		for _, pattern := range defaultBlocklist {
-			if ok, _ := path.Match(pattern, lower); ok {
-				return pattern
-			}
-		}
+	if projectctx.IsSensitive(rel) {
+		return "sensitif:" + rel
 	}
 	return s.blocked(rel)
 }
 
+// blockedTarget seperti blockedPath tetapi menilai TARGET sebenarnya
+// setelah symlink dievaluasi, dan memblokir hardlink alias: link.txt
+// -> .env dan hardlink biasa.txt == .env sama-sama ditolak walau
+// namanya polos.
+func (s *Server) blockedTarget(project, rel string) string {
+	if hit := s.blockedPath(rel); hit != "" {
+		return hit
+	}
+	if rel == "" || rel == "." {
+		return ""
+	}
+	resolved, exists, err := files.ResolvedRel(project, rel)
+	if err != nil || resolved == ".." || strings.HasPrefix(resolved, "../") {
+		return "path-tidak-valid:" + rel
+	}
+	if projectctx.IsSensitive(resolved) {
+		return "sensitif:" + resolved
+	}
+	if hit := s.blocked(resolved); hit != "" {
+		return hit
+	}
+	if exists {
+		if target, gerr := files.Guard(project, rel); gerr == nil &&
+			projectctx.IsHardlinkedPath(target) {
+			return "hardlink:" + rel
+		}
+	}
+	return ""
+}
+
+// sensitiveCommandNeedles adalah penyebutan file sensitif yang dilarang
+// di run_command, selaras daftar sensitif Agent.
+var sensitiveCommandNeedles = []string{
+	".env", ".envrc", ".npmrc", ".netrc", ".pypirc", ".pem", ".key",
+	".p12", ".pfx", ".keystore", ".jks", ".tfvars", ".tfstate",
+	"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "credential",
+	"secret", "password", "passwd", ".aws", ".ssh", ".gnupg", ".kube",
+	"kubeconfig", ".htpasswd", ".pgpass", ".git-credentials",
+	"api_key", "apikey", "access_token", "service-account",
+}
+
 // blockedCommand memeriksa perintah shell terhadap blocklist: substring
-// pengguna, plus penyebutan file sensitif bawaan (.env, .pem, .key,
-// id_rsa) agar `cat .env` tidak melewati blocklist path.
+// pengguna, plus penyebutan file sensitif agar `cat .env` tidak
+// melewati blocklist path.
 func (s *Server) blockedCommand(command string) string {
 	if hit := s.blocked(command); hit != "" {
 		return hit
 	}
 	lower := strings.ToLower(command)
-	for _, needle := range []string{".env", ".pem", ".key", "id_rsa"} {
+	for _, needle := range sensitiveCommandNeedles {
 		if strings.Contains(lower, needle) {
 			return needle
 		}
@@ -550,7 +675,7 @@ func (s *Server) blocked(text string) string {
 
 // requestApproval membuat pending approval, memancarkan event ke frontend,
 // dan menunggu keputusan maks approvalTimeout.
-func (s *Server) requestApproval(tool, detail string) error {
+func (s *Server) requestApproval(tool, detail, digest string) error {
 	id, err := randomHex(8)
 	if err != nil {
 		return err
@@ -560,7 +685,10 @@ func (s *Server) requestApproval(tool, detail string) error {
 	s.pending[id] = ch
 	s.mu.Unlock()
 	if s.OnApproval != nil {
-		payload, _ := json.Marshal(map[string]any{"id": id, "tool": tool, "detail": detail})
+		payload, _ := json.Marshal(map[string]any{
+			"id": id, "tool": tool, "detail": detail, "digest": digest,
+			"detailBytes": len(detail), "previewTruncated": false,
+		})
 		s.OnApproval(string(payload))
 	}
 	timeout := s.approvalTimeout
@@ -594,81 +722,324 @@ func (s *Server) callTool(name string, args map[string]any) (string, bool) {
 	return text, false
 }
 
-// truncatePreview memotong teks pratinjau approval pada max karakter
-// (rune) dan menandai pemotongan beserta total aslinya, agar muatan tidak
-// bisa bersembunyi di balik potongan diam-diam.
-func truncatePreview(s string, max int) string {
-	runes := []rune(s)
-	if len(runes) <= max {
-		return s
-	}
-	return string(runes[:max]) + fmt.Sprintf("\n[... pratinjau terpotong: menampilkan %d dari %d karakter]", max, len(runes))
+// approvalPlan adalah snapshot keadaan + pratinjau UTUH untuk satu
+// write tool. digest mengikat persetujuan ke isi persis saat diminta;
+// verify() menghitung ulang snapshot sesudah persetujuan dan membatalkan
+// eksekusi bila keadaan berubah (anti-TOCTOU).
+type approvalPlan struct {
+	name    string
+	args    map[string]any
+	project string
+	rel     string
+	detail  string
+	digest  string
+	// editNewContent adalah hasil edit dari snapshot yang disetujui.
+	editNewContent string
+	snapshot       func() (detail, digest string, err error)
 }
 
-// approvalDetail membangun detail persetujuan yang memperlihatkan isi:
-// write_file pratinjau isi baru, edit_file pratinjau teks lama -> baru,
-// delete_file isi/ukuran target saat ini, run_command perintah utuh,
-// save_memory isi memory. Total pratinjau dibatasi ±approvalPreviewChars.
-// File yang kena blocklist tidak pernah dipratinjau isinya.
-func (s *Server) approvalDetail(name string, args map[string]any) string {
-	rel := argStr(args, "path", "rel")
+func (plan *approvalPlan) verify() error {
+	_, digest, err := plan.snapshot()
+	if err != nil {
+		return fmt.Errorf("keadaan berubah sejak persetujuan diminta (%v); eksekusi dibatalkan, minta persetujuan ulang", err)
+	}
+	if digest != plan.digest {
+		return errors.New("isi/keadaan berubah sejak persetujuan diminta; eksekusi dibatalkan, minta persetujuan ulang")
+	}
+	return nil
+}
+
+func digestOf(parts ...string) string {
+	h := sha256.New()
+	for _, part := range parts {
+		fmt.Fprintf(h, "%d:", len(part))
+		h.Write([]byte(part))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func hashBytes(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func readCappedFile(path string, max int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > max {
+		return nil, fmt.Errorf("file terlalu besar: lebih dari %d byte", max)
+	}
+	return data, nil
+}
+
+func isTextBytes(data []byte) bool {
+	for _, b := range data {
+		if b == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// prepareApproval memvalidasi write tool, memeriksa blocklist target,
+// dan menyusun snapshot+pratinjau utuh+digest sebelum persetujuan.
+func (s *Server) prepareApproval(name string, args map[string]any) (*approvalPlan, error) {
+	plan := &approvalPlan{name: name, args: args, rel: argStr(args, "path", "rel")}
 	switch name {
-	case "write_file":
-		content := argStr(args, "content")
-		return fmt.Sprintf("write_file %s (%d byte)\n--- isi baru ---\n%s",
-			rel, len(content), truncatePreview(content, approvalPreviewChars))
-	case "edit_file":
-		half := approvalPreviewChars / 2
-		return fmt.Sprintf("edit_file %s\n--- teks lama ---\n%s\n--- teks baru ---\n%s",
-			rel,
-			truncatePreview(argStr(args, "oldText"), half),
-			truncatePreview(argStr(args, "newText"), half))
-	case "delete_file":
-		head := "delete_file " + rel
-		if s.blockedPath(rel) != "" {
-			return head + "\n(target kena blocklist; isi tidak ditampilkan)"
+	case "write_file", "edit_file", "delete_file":
+		project, err := s.resolveProject(args)
+		if err != nil {
+			return nil, err
+		}
+		plan.project = project
+		if plan.rel == "" {
+			return nil, errors.New("path wajib diisi")
+		}
+		if hit := s.blockedTarget(project, plan.rel); hit != "" {
+			return nil, fmt.Errorf("ditolak blocklist MCP: %q", hit)
+		}
+	case "run_command":
+		if hit := s.blockedCommand(argStr(args, "command")); hit != "" {
+			return nil, fmt.Errorf("ditolak blocklist MCP: %q", hit)
 		}
 		project, err := s.resolveProject(args)
 		if err != nil {
-			return head + "\n(proyek tidak teratasi: " + err.Error() + ")"
+			return nil, err
 		}
-		target, err := files.Guard(project, rel)
+		plan.project = project
+	case "save_memory":
+		project, err := s.resolveProject(args)
 		if err != nil {
-			return head + "\n(path tidak valid: " + err.Error() + ")"
+			return nil, err
 		}
-		info, err := os.Stat(target)
-		if err != nil {
-			return head + "\n(target tidak ditemukan saat ini)"
+		plan.project = project
+	}
+	switch name {
+	case "write_file":
+		plan.snapshot = func() (string, string, error) { return s.snapshotWrite(plan) }
+	case "edit_file":
+		plan.snapshot = func() (string, string, error) { return s.snapshotEdit(plan) }
+	case "delete_file":
+		plan.snapshot = func() (string, string, error) {
+			target, err := files.Guard(plan.project, plan.rel)
+			if err != nil {
+				return "", "", err
+			}
+			return s.snapshotDelete(plan.project, plan.rel, target)
+		}
+	case "run_command":
+		plan.snapshot = func() (string, string, error) {
+			command := argStr(args, "command")
+			if strings.TrimSpace(command) == "" {
+				return "", "", errors.New("command kosong")
+			}
+			detail := fmt.Sprintf("run_command di %s:\n%s", plan.project, command)
+			return detail, digestOf(name, plan.project, command), nil
+		}
+	case "save_memory":
+		plan.snapshot = func() (string, string, error) {
+			content := argStr(args, "content")
+			if strings.TrimSpace(content) == "" {
+				return "", "", errors.New("content memory kosong")
+			}
+			detail := fmt.Sprintf("save_memory ke %s:\n%s", plan.project, content)
+			return detail, digestOf(name, plan.project, argStr(args, "kind"), content), nil
+		}
+	default:
+		return nil, fmt.Errorf("tool MCP tidak dikenal: %q", name)
+	}
+	detail, digest, err := plan.snapshot()
+	if err != nil {
+		return nil, err
+	}
+	plan.detail = detail + "\n--- SHA-256 persetujuan: " + digest + " ---"
+	plan.digest = digest
+	return plan, nil
+}
+
+func (s *Server) snapshotWrite(plan *approvalPlan) (string, string, error) {
+	content := argStr(plan.args, "content")
+	target, err := files.Guard(plan.project, plan.rel)
+	if err != nil {
+		return "", "", err
+	}
+	currentDesc := "(file belum ada; akan dibuat baru)"
+	currentHash := "absent"
+	if info, err := os.Lstat(target); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return "", "", fmt.Errorf("path adalah symlink dan tidak boleh ditulis menembusnya: %s", plan.rel)
 		}
 		if info.IsDir() {
-			count := 0
-			var total int64
-			_ = filepath.WalkDir(target, func(_ string, d os.DirEntry, err error) error {
-				if err == nil && !d.IsDir() {
-					count++
-					if fi, ferr := d.Info(); ferr == nil {
-						total += fi.Size()
-					}
-				}
-				if count > 10000 {
-					return errors.New("cukup dihitung")
-				}
-				return nil
-			})
-			return fmt.Sprintf("%s\n(folder berisi %d file, total %d byte; seluruh folder akan dihapus)", head, count, total)
+			return "", "", errors.New("path adalah folder, bukan file")
 		}
-		if content, err := files.ReadFile(project, rel); err == nil {
-			return fmt.Sprintf("%s (%d byte)\n--- isi saat ini ---\n%s",
-				head, info.Size(), truncatePreview(content.Content, approvalPreviewChars))
+		data, err := readCappedFile(target, files.MaxWriteBytes)
+		if err != nil {
+			return "", "", err
 		}
-		return fmt.Sprintf("%s (%d byte; isi biner/terlalu besar untuk dipratinjau)", head, info.Size())
-	case "run_command":
-		return "run_command: " + truncatePreview(argStr(args, "command"), approvalPreviewChars)
-	case "save_memory":
-		return "save_memory:\n" + truncatePreview(argStr(args, "content"), approvalPreviewChars)
-	default:
-		return toolDetail(name, args)
+		currentHash = hashBytes(data)
+		if isTextBytes(data) {
+			currentDesc = fmt.Sprintf("--- isi saat ini (%d byte, sha256 %s) ---\n%s", len(data), currentHash, data)
+		} else {
+			currentDesc = fmt.Sprintf("(isi saat ini biner, %d byte, sha256 %s)", len(data), currentHash)
+		}
+	} else if !os.IsNotExist(err) {
+		return "", "", err
 	}
+	detail := fmt.Sprintf("write_file %s (%d byte baru)\n%s\n--- isi baru utuh ---\n%s",
+		plan.rel, len(content), currentDesc, content)
+	return detail, digestOf(plan.name, plan.project, plan.rel, currentHash, hashBytes([]byte(content))), nil
+}
+
+func (s *Server) snapshotEdit(plan *approvalPlan) (string, string, error) {
+	oldText, newText := argStr(plan.args, "oldText"), argStr(plan.args, "newText")
+	if oldText == "" {
+		return "", "", errors.New("oldText kosong")
+	}
+	target, err := files.Guard(plan.project, plan.rel)
+	if err != nil {
+		return "", "", err
+	}
+	if info, err := os.Lstat(target); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return "", "", fmt.Errorf("path adalah symlink dan tidak boleh ditulis menembusnya: %s", plan.rel)
+	}
+	data, err := readCappedFile(target, files.MaxWriteBytes)
+	if err != nil {
+		return "", "", err
+	}
+	current := string(data)
+	if n := strings.Count(current, oldText); n != 1 {
+		return "", "", fmt.Errorf("oldText ditemukan %d kali (wajib tepat 1)", n)
+	}
+	plan.editNewContent = strings.Replace(current, oldText, newText, 1)
+	detail := fmt.Sprintf("edit_file %s (isi saat ini %d byte, sha256 %s)\n--- teks lama utuh ---\n%s\n--- teks baru utuh ---\n%s",
+		plan.rel, len(data), hashBytes(data), oldText, newText)
+	return detail, digestOf(plan.name, plan.project, plan.rel, hashBytes(data),
+		hashBytes([]byte(oldText)), hashBytes([]byte(newText))), nil
+}
+
+// snapshotDelete menyusun manifest utuh target delete (daftar entri,
+// ukuran, hash isi tiap file) dan menolak target yang memuat file
+// sensitif/hardlink/symlink keluar, atau terlalu besar untuk
+// dipratinjau+dihash utuh.
+func (s *Server) snapshotDelete(project, rel, target string) (string, string, error) {
+	info, err := os.Lstat(target)
+	if err != nil {
+		return "", "", fmt.Errorf("target delete tidak ditemukan: %s", rel)
+	}
+	var lines []string
+	var total int64
+	count := 0
+	addFile := func(entryRel, path string, size int64) error {
+		count++
+		total += size
+		if count > maxDeleteFiles || total > maxDeleteTotalBytes {
+			return fmt.Errorf("target delete terlalu besar untuk persetujuan utuh (maks %d file / %d byte); hapus manual di aplikasi", maxDeleteFiles, maxDeleteTotalBytes)
+		}
+		data, err := readCappedFile(path, maxDeleteTotalBytes)
+		if err != nil {
+			return err
+		}
+		lines = append(lines, fmt.Sprintf("%s (%d byte, sha256 %s)", entryRel, len(data), hashBytes(data)))
+		return nil
+	}
+	if !info.IsDir() {
+		if info.Mode()&os.ModeSymlink != 0 {
+			link, err := os.Readlink(target)
+			if err != nil {
+				return "", "", err
+			}
+			detail := fmt.Sprintf("delete_file %s (symlink -> %s)", rel, link)
+			return detail, digestOf("delete_file", project, rel, "symlink", link), nil
+		}
+		data, err := readCappedFile(target, maxDeleteTotalBytes)
+		if err != nil {
+			return "", "", err
+		}
+		detail := fmt.Sprintf("delete_file %s (%d byte, sha256 %s)", rel, len(data), hashBytes(data))
+		if isTextBytes(data) {
+			detail += "\n--- isi saat ini utuh ---\n" + string(data)
+		} else {
+			detail += "\n(isi biner; persetujuan terikat hash di atas)"
+		}
+		return detail, digestOf("delete_file", project, rel, hashBytes(data)), nil
+	}
+	err = filepath.WalkDir(target, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		entryRel, err := filepath.Rel(target, path)
+		if err != nil {
+			return err
+		}
+		entryRel = filepath.ToSlash(entryRel)
+		if entryRel == "." {
+			return nil
+		}
+		projectRel := rel + "/" + entryRel
+		if hit := s.blockedTarget(project, projectRel); hit != "" {
+			return fmt.Errorf("ditolak blocklist MCP: %q di dalam folder yang akan dihapus", hit)
+		}
+		if d.IsDir() {
+			lines = append(lines, entryRel+"/ (folder)")
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			link, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			count++
+			lines = append(lines, fmt.Sprintf("%s (symlink -> %s)", entryRel, link))
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return err
+		}
+		return addFile(entryRel, path, fi.Size())
+	})
+	if err != nil {
+		return "", "", err
+	}
+	sort.Strings(lines)
+	detail := fmt.Sprintf("delete_file %s (folder berisi %d file, total %d byte; seluruh folder akan dihapus)\n--- manifest utuh ---\n%s",
+		rel, count, total, strings.Join(lines, "\n"))
+	return detail, digestOf("delete_file", project, rel, strings.Join(lines, "\n")), nil
+}
+
+// deleteVerified menghapus target sesudah persetujuan dengan cara
+// rename atomik ke nama sementara, verifikasi manifest di lokasi baru,
+// baru hapus; bila berubah, target dikembalikan ke nama asal.
+func (s *Server) deleteVerified(plan *approvalPlan) error {
+	target, err := files.Guard(plan.project, plan.rel)
+	if err != nil {
+		return err
+	}
+	suffix, err := randomHex(6)
+	if err != nil {
+		return err
+	}
+	tmp := filepath.Join(filepath.Dir(target), ".lexosflow-delete-"+suffix)
+	if err := os.Rename(target, tmp); err != nil {
+		return err
+	}
+	_, digest, err := s.snapshotDelete(plan.project, plan.rel, tmp)
+	if err != nil || digest != plan.digest {
+		_ = os.Rename(tmp, target) // kembalikan; jangan hapus yang berubah
+		if err != nil {
+			return fmt.Errorf("keadaan berubah sejak persetujuan (%v); delete dibatalkan", err)
+		}
+		return errors.New("isi berubah sejak persetujuan; delete dibatalkan, minta persetujuan ulang")
+	}
+	return os.RemoveAll(tmp)
 }
 
 func toolDetail(name string, args map[string]any) string {
@@ -695,6 +1066,7 @@ func toolDetail(name string, args map[string]any) string {
 }
 
 func (s *Server) execute(name string, args map[string]any) (string, error) {
+	var plan *approvalPlan
 	if writeTools[name] {
 		s.mu.Lock()
 		dev := s.cfg.DeveloperMode
@@ -702,19 +1074,22 @@ func (s *Server) execute(name string, args map[string]any) (string, error) {
 		if !dev {
 			return "", errors.New("write tool MCP nonaktif: aktifkan developer mode di Settings → MCP Server")
 		}
-		// Blocklist diperiksa pada path/perintah saja, bukan isi file:
-		// menulis teks yang menyebut ".env" tidak boleh ikut terblokir,
-		// tetapi menulis file .env itu sendiri selalu ditolak.
-		if hit := s.blockedPath(argStr(args, "path", "rel")); hit != "" {
-			return "", fmt.Errorf("ditolak blocklist MCP: %q", hit)
-		}
-		if hit := s.blockedCommand(argStr(args, "command")); hit != "" {
-			return "", fmt.Errorf("ditolak blocklist MCP: %q", hit)
-		}
-		if err := s.requestApproval(name, s.approvalDetail(name, args)); err != nil {
+		// Snapshot + pratinjau utuh + digest sebelum persetujuan;
+		// blocklist target (symlink/hardlink/sensitif) di dalam prepare.
+		// Isi file yang menyebut ".env" tidak ikut terblokir.
+		var err error
+		plan, err = s.prepareApproval(name, args)
+		if err != nil {
 			return "", err
 		}
-	} else if name != "search_memories" && name != "list_projects" && name != "list_tasks" {
+		if err := s.requestApproval(name, plan.detail, plan.digest); err != nil {
+			return "", err
+		}
+		// Anti-TOCTOU: keadaan harus persis seperti yang disetujui.
+		if err := plan.verify(); err != nil {
+			return "", err
+		}
+	} else if name != "search_memories" && name != "list_projects" && name != "list_tasks" && name != "git_status" {
 		if hit := s.blockedPath(argStr(args, "path", "rel")); hit != "" {
 			return "", fmt.Errorf("ditolak blocklist MCP: %q", hit)
 		}
@@ -791,6 +1166,9 @@ func (s *Server) execute(name string, args map[string]any) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if hit := s.blockedTarget(project, argStr(args, "path", "rel")); hit != "" {
+			return "", fmt.Errorf("ditolak blocklist MCP: %q", hit)
+		}
 		content, err := files.ReadFile(project, argStr(args, "path", "rel"))
 		if err != nil {
 			return "", err
@@ -802,14 +1180,17 @@ func (s *Server) execute(name string, args map[string]any) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if hit := s.blockedTarget(project, argStr(args, "path", "rel")); hit != "" {
+			return "", fmt.Errorf("ditolak blocklist MCP: %q", hit)
+		}
 		entries, err := files.ListDir(project, argStr(args, "path", "rel"))
 		if err != nil {
 			return "", err
 		}
-		// Sembunyikan file sensitif (blocklist) dari daftar MCP.
+		// Sembunyikan file sensitif/aliasnya dari daftar MCP.
 		visible := entries[:0]
 		for _, e := range entries {
-			if s.blockedPath(e.Rel) == "" {
+			if s.blockedTarget(project, e.Rel) == "" {
 				visible = append(visible, e)
 			}
 		}
@@ -828,10 +1209,10 @@ func (s *Server) execute(name string, args map[string]any) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		// Isi file sensitif (blocklist) tidak boleh bocor lewat pencarian.
+		// Isi file sensitif/aliasnya tidak boleh bocor lewat pencarian.
 		visible := hits[:0]
 		for _, h := range hits {
-			if s.blockedPath(h.Rel) == "" {
+			if s.blockedTarget(project, h.Rel) == "" {
 				visible = append(visible, h)
 			}
 		}
@@ -878,55 +1259,27 @@ func (s *Server) execute(name string, args map[string]any) (string, error) {
 		return jsonText(out), nil
 
 	case "write_file":
-		project, err := s.resolveProject(args)
-		if err != nil {
+		if err := files.WriteFileAtomic(plan.project, plan.rel, argStr(args, "content")); err != nil {
 			return "", err
 		}
-		rel := argStr(args, "path", "rel")
-		if err := files.WriteFile(project, rel, argStr(args, "content")); err != nil {
-			return "", err
-		}
-		return "OK: " + rel, nil
+		return "OK: " + plan.rel, nil
 
 	case "edit_file":
-		project, err := s.resolveProject(args)
-		if err != nil {
+		// Isi hasil edit berasal dari snapshot yang disetujui dan
+		// sudah diverifikasi hash-nya; tulis atomik anti-symlink.
+		if err := files.WriteFileAtomic(plan.project, plan.rel, plan.editNewContent); err != nil {
 			return "", err
 		}
-		rel := argStr(args, "path", "rel")
-		oldText, newText := argStr(args, "oldText"), argStr(args, "newText")
-		if oldText == "" {
-			return "", errors.New("oldText kosong")
-		}
-		current, err := files.ReadFile(project, rel)
-		if err != nil {
-			return "", err
-		}
-		if n := strings.Count(current.Content, oldText); n != 1 {
-			return "", fmt.Errorf("oldText ditemukan %d kali (wajib tepat 1)", n)
-		}
-		if err := files.WriteFile(project, rel, strings.Replace(current.Content, oldText, newText, 1)); err != nil {
-			return "", err
-		}
-		return "OK: " + rel, nil
+		return "OK: " + plan.rel, nil
 
 	case "delete_file":
-		project, err := s.resolveProject(args)
-		if err != nil {
+		if err := s.deleteVerified(plan); err != nil {
 			return "", err
 		}
-		rel := argStr(args, "path", "rel")
-		if err := files.FileOp("delete", project, rel, ""); err != nil {
-			return "", err
-		}
-		return "OK: dihapus " + rel, nil
+		return "OK: dihapus " + plan.rel, nil
 
 	case "run_command":
-		project, err := s.resolveProject(args)
-		if err != nil {
-			return "", err
-		}
-		return runShellCommand(project, argStr(args, "command"))
+		return s.runShellCommand(plan.project, argStr(args, "command"))
 
 	case "save_memory":
 		return s.saveMemory(args)
@@ -936,11 +1289,15 @@ func (s *Server) execute(name string, args map[string]any) (string, error) {
 	}
 }
 
-func runShellCommand(cwd, command string) (string, error) {
+func (s *Server) runShellCommand(cwd, command string) (string, error) {
 	if strings.TrimSpace(command) == "" {
 		return "", errors.New("command kosong")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	timeout := s.commandTimeout
+	if timeout <= 0 {
+		timeout = defaultCommandTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	var cmd *exec.Cmd
 	if runtime.GOOS == "windows" {
@@ -954,13 +1311,17 @@ func runShellCommand(cwd, command string) (string, error) {
 	}
 	cmd.Dir = cwd
 	cmd.Env = os.Environ()
+	setProcGroup(cmd)
+	// Timeout membunuh seluruh pohon proses, bukan hanya shell induk.
+	cmd.Cancel = func() error { return killTree(cmd) }
+	cmd.WaitDelay = 5 * time.Second
 	var buf bytes.Buffer
 	cmd.Stdout = &limitedWriter{w: &buf, max: maxCommandOutput}
 	cmd.Stderr = cmd.Stdout
 	err := cmd.Run()
 	out := buf.String()
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return out, errors.New("command timeout setelah 60 detik")
+		return out, fmt.Errorf("command timeout setelah %s; pohon proses dihentikan", timeout)
 	}
 	if err != nil {
 		return out + "\n[exit: " + err.Error() + "]", nil
