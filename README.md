@@ -106,11 +106,12 @@ terpasang di komputermu; setiap menjalankannya meminta persetujuanmu.
   di menu Memory dinyalakan (teks memory dikirim ke provider aktif), dan
   hanya bila provider mendukung endpoint `/embeddings`; bila tidak,
   pencarian jatuh kembali ke kata kunci dan dilabeli apa adanya.
-- PDF hasil scan tanpa lapisan teks di-OCR di Windows dari gambar JPEG
-  tertanamnya (Windows.Media.Ocr, maks 20 halaman). Gambar tertanam
-  non-JPEG (mis. FlateDecode/CCITT/JBIG2), PDF yang sebagian halamannya
-  pindai, dan sistem non-Windows tidak ter-OCR; aplikasi menyatakannya
-  beserta saran tindak lanjut.
+- PDF hasil scan di-OCR di Windows (Windows.Media.Ocr, maks 20
+  halaman): gambar JPEG, FlateDecode, CCITT, LZW, ASCII85/Hex, dan
+  RunLength didekode lokal; JBIG2/JPEG2000 di-render per halaman
+  dengan Windows.Data.Pdf. PDF sebagian teks sebagian pindai
+  mengembalikan keduanya. Di sistem non-Windows OCR tidak tersedia;
+  aplikasi menyatakannya beserta saran tindak lanjut.
 - Belum ditandatangani digital (lihat [docs/SIGNING.md](docs/SIGNING.md));
   butuh WebView2 Runtime — installer memeriksanya dan menawarkan unduh
   resmi Microsoft bila belum ada, tidak membundelnya.

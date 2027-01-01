@@ -1,19 +1,19 @@
 package extract
 
-// OCR PDF hasil pindai (v2.6.0).
+// OCR PDF hasil pindai (v2.6.0, diperluas v2.6.1).
 //
-// Jalur nyata yang dipakai: PDF tanpa lapisan teks dicari gambar
-// tertanamnya. Gambar JPEG (filter DCTDecode, format umum hasil
-// pemindai) diekstrak apa adanya, lalu di-OCR dengan Windows.Media.Ocr
-// lewat PowerShell WinRT (ocr_windows.go) — mesin OCR bawaan Windows,
-// tanpa dependency dan tanpa mengirim file ke mana pun. Di luar
-// Windows, atau bila gambarnya bukan JPEG, hasilnya ok=false dengan
-// pesan spesifik + saran; tidak ada teks karangan.
+// PDF tanpa lapisan teks dicari gambar tertanamnya. JPEG (DCTDecode)
+// dipakai apa adanya; FlateDecode/CCITTFaxDecode/LZW/ASCII85/ASCIIHex/
+// RunLength didekode lokal di Go menjadi PNG (pdfimage.go). JBIG2/JPX
+// dan format lain yang tidak terdekode jatuh ke render halaman
+// Windows.Data.Pdf di Windows. OCR-nya Windows.Media.Ocr lewat
+// PowerShell WinRT (ocr_windows.go), semua lokal. Di luar Windows
+// hasilnya ok=false dengan pesan spesifik; tidak ada teks karangan.
 //
-// Batas: maks 20 gambar/halaman, maks 8 MB per gambar, total 32 MB,
-// dimensi maks 10000 px (batas Windows.Media.Ocr). PDF yang sebagian
-// halamannya punya teks dan sebagian pindai hanya mengembalikan teks
-// yang ada; OCR hanya berjalan bila tidak ada teks sama sekali.
+// Batas: maks 20 gambar/halaman, maks 8 MB per gambar sumber, total
+// 32 MB, dimensi maks 10000 px, piksel maks 40 MP. PDF sebagian teks
+// sebagian pindai: teks yang ada dikembalikan plus OCR gambar besar
+// tertanamnya, dilabeli.
 
 import (
 	"bytes"
@@ -30,31 +30,33 @@ const (
 	maxOCRDimension  = 10000 // Windows.Media.Ocr OcrEngine.MaxImageDimension
 )
 
-// pdfImage adalah satu gambar JPEG tertanam dari PDF hasil pindai.
+// pdfImage adalah satu gambar halaman siap OCR (JPEG atau PNG).
 type pdfImage struct {
-	jpeg          []byte
-	width, height int // 0 bila kamus PDF tidak menyebutkannya
+	data          []byte
+	ext           string // "jpg" atau "png"
+	width, height int
 }
 
-// ocrRunner menjalankan OCR atas gambar JPEG; implementasi platform ada
-// di ocr_windows.go / ocr_other.go. Variabel agar test bisa menggantinya
-// (produksi selalu memakai implementasi platform).
-var ocrRunner = ocrJPEGImages
+// ocrRunner menjalankan OCR atas gambar; implementasi platform ada di
+// ocr_windows.go / ocr_other.go. Variabel agar test bisa menggantinya.
+var ocrRunner = ocrImages
+
+// ocrRenderRunner me-render halaman PDF (Windows.Data.Pdf) lalu OCR;
+// hanya Windows. Variabel agar test bisa menggantinya.
+var ocrRenderRunner = ocrRenderPDFPages
 
 var (
 	rePDFSubtypeImage = regexp.MustCompile(`/Subtype\s*/Image\b`)
-	rePDFDCTDecode    = regexp.MustCompile(`/DCTDecode\b`)
 	rePDFImageMask    = regexp.MustCompile(`/ImageMask\s+true\b`)
 	rePDFWidth        = regexp.MustCompile(`/Width\s+(\d+)`)
 	rePDFHeight       = regexp.MustCompile(`/Height\s+(\d+)`)
 	rePDFLength       = regexp.MustCompile(`/Length\s+(\d+)(\s+\d+\s+R)?`)
 )
 
-// extractEmbeddedJPEGs memindai stream PDF dan mengambil gambar
-// /Subtype /Image berfilter DCTDecode (JPEG). Mengembalikan gambar
-// yang bisa di-OCR (dalam batas), jumlah gambar non-JPEG yang
-// ditemukan, dan apakah ada gambar yang dilewati karena batas.
-func extractEmbeddedJPEGs(data []byte) (images []pdfImage, otherImages int, skipped int) {
+// extractEmbeddedImages memindai stream PDF, mengambil gambar
+// /Subtype /Image, dan mendekodenya siap OCR. unsupported = gambar
+// yang formatnya tidak terdekode lokal (JBIG2/JPX/dll).
+func extractEmbeddedImages(data []byte) (images []pdfImage, unsupported int, skipped int) {
 	total := 0
 	rest := data
 	streams := 0
@@ -81,35 +83,25 @@ func extractEmbeddedJPEGs(data []byte) (images []pdfImage, otherImages int, skip
 		if !rePDFSubtypeImage.Match(dict) || rePDFImageMask.Match(dict) {
 			continue
 		}
-		if !rePDFDCTDecode.Match(dict) {
-			otherImages++
-			continue
-		}
-		// JPEG asli selalu diawali SOI FF D8; stream DCTDecode yang
-		// tidak diawali itu rusak/bukan JPEG yang bisa di-OCR.
-		if len(raw) < 2 || raw[0] != 0xFF || raw[1] != 0xD8 {
-			otherImages++
-			continue
-		}
-		width := pdfDictInt(rePDFWidth, dict)
-		height := pdfDictInt(rePDFHeight, dict)
-		if len(raw) > maxOCRImageBytes || total+len(raw) > maxOCRTotalBytes ||
-			width > maxOCRDimension || height > maxOCRDimension ||
-			len(images) >= maxOCRImages {
+		if len(images) >= maxOCRImages || total+len(raw) > maxOCRTotalBytes {
 			skipped++
 			continue
 		}
-		jpeg := make([]byte, len(raw))
-		copy(jpeg, raw)
-		images = append(images, pdfImage{jpeg: jpeg, width: width, height: height})
+		img, err := decodePDFImage(dict, raw)
+		if err != nil {
+			if err == errUnsupportedImage {
+				unsupported++
+			} else {
+				skipped++
+			}
+			continue
+		}
+		images = append(images, img)
 		total += len(raw)
 	}
-	return images, otherImages, skipped
+	return images, unsupported, skipped
 }
 
-// pdfDictBefore mengambil kamus objek tepat sebelum kata "stream":
-// dari "obj" terakhir sebelum stream (maks 8 KB ke belakang), agar
-// /Subtype//Filter milik objek lain tidak ikut terbaca.
 func pdfDictBefore(rest []byte, streamStart int) []byte {
 	from := streamStart - 8192
 	if from < 0 {
@@ -122,17 +114,11 @@ func pdfDictBefore(rest []byte, streamStart int) []byte {
 	return window
 }
 
-// pdfStreamBody mengambil isi stream: memakai /Length kamus bila ada
-// dan masuk akal (JPEG bisa saja memuat byte "endstream"), selain itu
-// mencari penanda endstream. Mengembalikan isi dan jumlah byte body
-// yang terpakai sampai sesudah endstream; consumed -1 bila rusak.
 func pdfStreamBody(dict, body []byte) (raw []byte, consumed int) {
 	end := bytes.Index(body, []byte("endstream"))
 	if m := rePDFLength.FindSubmatch(dict); m != nil && len(m[2]) == 0 {
 		if length, err := strconv.Atoi(string(m[1])); err == nil &&
 			length >= 0 && length <= len(body) {
-			// Pastikan sesudah /Length byte memang ada endstream
-			// (toleransi CRLF) sebelum mempercayainya.
 			tail := bytes.TrimLeft(body[length:], "\r\n")
 			if bytes.HasPrefix(tail, []byte("endstream")) {
 				return body[:length], len(body) - len(tail) + len("endstream")
@@ -157,26 +143,7 @@ func pdfDictInt(re *regexp.Regexp, dict []byte) int {
 	return n
 }
 
-// ocrScannedPDF dipanggil extractPDF bila tidak ada teks sama sekali:
-// coba OCR gambar tertanam, atau jelaskan dengan spesifik kenapa tidak
-// bisa. Tidak pernah mengarang teks.
-func ocrScannedPDF(data []byte) Result {
-	images, otherImages, skipped := extractEmbeddedJPEGs(data)
-	if len(images) == 0 {
-		if otherImages > 0 {
-			return Result{OK: false, Kind: "pdf", Message: fmt.Sprintf(
-				"Tidak ada teks yang bisa diekstrak dari PDF ini: isinya gambar hasil pindai, tetapi %d gambar tertanamnya bukan JPEG/DCTDecode (mis. FlateDecode/CCITT/JBIG2) sehingga jalur OCR Lexosflow belum bisa membacanya. Saran: OCR dulu PDF ini dengan aplikasi lain, lalu lampirkan PDF hasil OCR atau teksnya.",
-				otherImages)}
-		}
-		return Result{OK: false, Kind: "pdf", Message: "Tidak ada teks yang bisa diekstrak dari PDF ini (mungkin hasil pindai/gambar, atau font-nya tidak terbaca). Coba salin teksnya manual atau lampirkan file sumbernya."}
-	}
-
-	texts, err := ocrRunner(images)
-	if err != nil {
-		return Result{OK: false, Kind: "pdf", Message: fmt.Sprintf(
-			"PDF ini hasil pindai/gambar (%d gambar JPEG tertanam, tanpa lapisan teks), tetapi OCR gagal: %s Saran: OCR dulu PDF ini dengan aplikasi lain, lalu lampirkan PDF hasil OCR atau teksnya.",
-			len(images), err.Error())}
-	}
+func ocrTextsToResult(texts []string, imageCount, skipped int) Result {
 	var sb strings.Builder
 	pagesWithText := 0
 	for i, text := range texts {
@@ -193,10 +160,10 @@ func ocrScannedPDF(data []byte) Result {
 	if pagesWithText == 0 {
 		return Result{OK: false, Kind: "pdf", Message: fmt.Sprintf(
 			"OCR berjalan atas %d gambar halaman PDF ini, tetapi tidak menemukan teks yang terbaca (mungkin gambarnya buram, miring, atau bukan dokumen teks). Saran: pindai ulang dengan resolusi lebih tinggi, atau salin teksnya manual.",
-			len(images))}
+			imageCount)}
 	}
 	res := finish("pdf", sb.String())
-	note := fmt.Sprintf("Teks hasil OCR Windows (Windows.Media.Ocr) dari %d gambar halaman; akurasinya bergantung pada kualitas pindaian, periksa sebelum dipakai.", len(images))
+	note := fmt.Sprintf("Teks hasil OCR Windows (Windows.Media.Ocr) dari %d gambar halaman; akurasinya bergantung pada kualitas pindaian, periksa sebelum dipakai.", imageCount)
 	if skipped > 0 {
 		note += fmt.Sprintf(" %d gambar lain dilewati karena batas OCR (maks %d halaman, %d MB/gambar, dimensi %d px).",
 			skipped, maxOCRImages, maxOCRImageBytes>>20, maxOCRDimension)
@@ -207,4 +174,58 @@ func ocrScannedPDF(data []byte) Result {
 		res.Message = note
 	}
 	return res
+}
+
+// ocrScannedPDF dipanggil extractPDF bila tidak ada teks sama sekali.
+func ocrScannedPDF(data []byte) Result {
+	images, unsupported, skipped := extractEmbeddedImages(data)
+	if unsupported > 0 {
+		// JBIG2/JPX/dll: render halaman utuh di Windows.
+		if texts, err := ocrRenderRunner(data); err == nil && len(texts) > 0 {
+			return ocrTextsToResult(texts, len(texts), skipped)
+		} else if len(images) == 0 {
+			return Result{OK: false, Kind: "pdf", Message: fmt.Sprintf(
+				"Tidak ada teks yang bisa diekstrak dari PDF ini: isinya gambar hasil pindai berformat khusus (%d gambar JBIG2/JPEG2000 atau sejenisnya) dan render halaman untuk OCR gagal: %s Saran: OCR dulu PDF ini dengan aplikasi lain, lalu lampirkan PDF hasil OCR atau teksnya.",
+				unsupported, err.Error())}
+		}
+	}
+	if len(images) == 0 {
+		return Result{OK: false, Kind: "pdf", Message: "Tidak ada teks yang bisa diekstrak dari PDF ini (mungkin hasil pindai/gambar, atau font-nya tidak terbaca). Coba salin teksnya manual atau lampirkan file sumbernya."}
+	}
+	texts, err := ocrRunner(images)
+	if err != nil {
+		return Result{OK: false, Kind: "pdf", Message: fmt.Sprintf(
+			"PDF ini hasil pindai/gambar (%d gambar halaman tertanam, tanpa lapisan teks), tetapi OCR gagal: %s Saran: OCR dulu PDF ini dengan aplikasi lain, lalu lampirkan PDF hasil OCR atau teksnya.",
+			len(images), err.Error())}
+	}
+	return ocrTextsToResult(texts, len(images), skipped)
+}
+
+// ocrLargeEmbeddedImages untuk PDF sebagian teks sebagian pindai:
+// OCR hanya gambar besar (kemungkinan halaman pindai, bukan logo),
+// kembalikan teks berlabel atau "" bila tidak ada/gagal.
+func ocrLargeEmbeddedImages(data []byte) string {
+	images, _, _ := extractEmbeddedImages(data)
+	var large []pdfImage
+	for _, img := range images {
+		if img.width >= 600 && img.height >= 600 {
+			large = append(large, img)
+		}
+	}
+	if len(large) == 0 {
+		return ""
+	}
+	texts, err := ocrRunner(large)
+	if err != nil {
+		return ""
+	}
+	var sb strings.Builder
+	for i, text := range texts {
+		text = strings.TrimSpace(text)
+		if text == "" {
+			continue
+		}
+		fmt.Fprintf(&sb, "\n\n--- Gambar halaman %d (OCR) ---\n%s", i+1, text)
+	}
+	return sb.String()
 }

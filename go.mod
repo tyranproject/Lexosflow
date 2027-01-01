@@ -5,6 +5,7 @@ go 1.23
 require (
 	github.com/aymanbagabas/go-pty v0.2.2
 	github.com/wailsapp/wails/v2 v2.12.0
+	golang.org/x/image v0.23.0
 )
 
 require (

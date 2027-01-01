@@ -110,7 +110,7 @@ func (b *limitedBuffer) Write(p []byte) (int, error) {
 	return b.buf.Write(p)
 }
 
-func ocrJPEGImages(images []pdfImage) ([]string, error) {
+func ocrImages(images []pdfImage) ([]string, error) {
 	powershell, err := exec.LookPath("powershell.exe")
 	if err != nil {
 		powershell, err = exec.LookPath("pwsh.exe")
@@ -126,8 +126,8 @@ func ocrJPEGImages(images []pdfImage) ([]string, error) {
 
 	paths := make([]string, 0, len(images))
 	for i, image := range images {
-		path := filepath.Join(dir, fmt.Sprintf("halaman-%03d.jpg", i+1))
-		if err := os.WriteFile(path, image.jpeg, 0o600); err != nil {
+		path := filepath.Join(dir, fmt.Sprintf("halaman-%03d.%s", i+1, image.ext))
+		if err := os.WriteFile(path, image.data, 0o600); err != nil {
 			return nil, fmt.Errorf("gambar halaman %d tidak bisa ditulis untuk OCR: %s.", i+1, err)
 		}
 		paths = append(paths, path)
@@ -195,3 +195,123 @@ func encodePowerShellCommand(script string) string {
 	}
 	return base64.StdEncoding.EncodeToString(raw)
 }
+
+// ocrRenderPDFPages me-render halaman PDF dengan Windows.Data.Pdf
+// (menangani JBIG2/JPEG2000 dll yang tidak terdekode Go), menyimpan
+// PNG per halaman, lalu OCR dengan skrip yang sama.
+func ocrRenderPDFPages(data []byte) ([]string, error) {
+	powershell, err := exec.LookPath("powershell.exe")
+	if err != nil {
+		powershell, err = exec.LookPath("pwsh.exe")
+		if err != nil {
+			return nil, errors.New("powershell.exe tidak ditemukan, jadi Windows.Data.Pdf tidak bisa dipanggil.")
+		}
+	}
+	dir, err := os.MkdirTemp("", "lexosflow-ocr-render-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(dir)
+	pdfPath := filepath.Join(dir, "dokumen.pdf")
+	if err := os.WriteFile(pdfPath, data, 0o600); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), ocrTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, powershell,
+		"-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+		"-EncodedCommand", encodePowerShellCommand(ocrRenderPowerShellScript),
+		pdfPath, dir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	stdout := &limitedBuffer{remaining: ocrMaxOutputByte}
+	stderr := &limitedBuffer{remaining: 16 << 10}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	runErr := cmd.Run()
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("render+OCR kehabisan waktu (%d menit) dan dihentikan.", int(ocrTimeout.Minutes()))
+	}
+	if runErr != nil {
+		errText := stderr.buf.String()
+		if strings.Contains(errText, "LEXOSFLOW_OCR_NO_ENGINE") {
+			return nil, errors.New("Windows.Media.Ocr tidak tersedia untuk bahasa profil Windows ini (paket bahasa OCR belum terpasang).")
+		}
+		snippet := strings.TrimSpace(errText)
+		if len(snippet) > 300 {
+			snippet = snippet[:300]
+		}
+		if snippet == "" {
+			return nil, fmt.Errorf("render halaman PDF Windows gagal (%s).", runErr)
+		}
+		return nil, fmt.Errorf("render halaman PDF Windows gagal: %s.", snippet)
+	}
+	if stdout.truncated {
+		return nil, errors.New("teks hasil OCR terlalu besar dan dipotong demi keamanan.")
+	}
+	parts := strings.Split(stdout.buf.String(), ocrPageMarker)
+	if len(parts) < 2 || strings.TrimSpace(parts[0]) != "" {
+		return nil, errors.New("keluaran render+OCR Windows tidak dikenali.")
+	}
+	texts := parts[1:]
+	for i := range texts {
+		texts[i] = strings.TrimSpace(texts[i])
+	}
+	return texts, nil
+}
+
+const ocrRenderPowerShellScript = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType = WindowsRuntime]
+$null = [Windows.Storage.Streams.IRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+$null = [Windows.Storage.Streams.InMemoryRandomAccessStream, Windows.Storage.Streams, ContentType = WindowsRuntime]
+$null = [Windows.Data.Pdf.PdfDocument, Windows.Data.Pdf, ContentType = WindowsRuntime]
+$null = [Windows.Data.Pdf.PdfPageRenderOptions, Windows.Data.Pdf, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType = WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrResult, Windows.Foundation, ContentType = WindowsRuntime]
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+  $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation` + "`1" + `'
+})[0]
+function Await($task, $type) {
+  $method = $asTaskGeneric.MakeGenericMethod($type)
+  $netTask = $method.Invoke($null, @($task))
+  $netTask.Wait(-1) | Out-Null
+  $netTask.Result
+}
+$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if ($null -eq $engine) {
+  [Console]::Error.WriteLine('LEXOSFLOW_OCR_NO_ENGINE')
+  exit 3
+}
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($args[0])) ([Windows.Storage.StorageFile])
+$doc = Await ([Windows.Data.Pdf.PdfDocument]::LoadFromFileAsync($file)) ([Windows.Data.Pdf.PdfDocument])
+$count = [Math]::Min([int]$doc.PageCount, 20)
+for ($i = 0; $i -lt $count; $i++) {
+  $page = $doc.GetPage([uint32]$i)
+  try {
+    $options = New-Object Windows.Data.Pdf.PdfPageRenderOptions
+    $options.DestinationWidth = [uint32]2480
+    $stream = New-Object Windows.Storage.Streams.InMemoryRandomAccessStream
+    try {
+      [System.WindowsRuntimeSystemExtensions]::AsTask($page.RenderToStreamAsync($stream, $options)).Wait()
+      $stream.Seek(0)
+      $decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+      $bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+      if ($bitmap.BitmapPixelFormat -ne [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8) {
+        $bitmap = [Windows.Graphics.Imaging.SoftwareBitmap]::Convert($bitmap, [Windows.Graphics.Imaging.BitmapPixelFormat]::Bgra8)
+      }
+      $result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+      [Console]::Out.WriteLine('===LEXOSFLOW-OCR-PAGE===')
+      [Console]::Out.WriteLine($result.Text)
+    } finally {
+      $stream.Dispose()
+    }
+  } finally {
+    $page.Dispose()
+  }
+}
+`

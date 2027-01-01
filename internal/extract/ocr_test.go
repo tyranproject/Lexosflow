@@ -48,20 +48,20 @@ func makeImagePDF(filter string, imageData []byte) []byte {
 
 func TestExtractEmbeddedJPEGs(t *testing.T) {
 	jpg := testJPEG(t)
-	images, other, skipped := extractEmbeddedJPEGs(makeImagePDF("DCTDecode", jpg))
+	images, other, skipped := extractEmbeddedImages(makeImagePDF("DCTDecode", jpg))
 	if len(images) != 1 || other != 0 || skipped != 0 {
 		t.Fatalf("jpeg: images=%d other=%d skipped=%d", len(images), other, skipped)
 	}
-	if !bytes.Equal(images[0].jpeg, jpg) || images[0].width != 16 || images[0].height != 16 {
-		t.Fatalf("gambar tidak utuh: %d byte %dx%d", len(images[0].jpeg), images[0].width, images[0].height)
+	if !bytes.Equal(images[0].data, jpg) || images[0].width != 16 || images[0].height != 16 {
+		t.Fatalf("gambar tidak utuh: %d byte %dx%d", len(images[0].data), images[0].width, images[0].height)
 	}
-	// Gambar FlateDecode bukan JPEG: dihitung sebagai other, bukan di-OCR.
-	images, other, _ = extractEmbeddedJPEGs(makeImagePDF("FlateDecode", []byte{1, 2, 3, 4}))
-	if len(images) != 0 || other != 1 {
-		t.Fatalf("flate: images=%d other=%d", len(images), other)
+	// FlateDecode rusak (bukan zlib): dilewati, bukan unsupported.
+	images, other, _ = extractEmbeddedImages(makeImagePDF("FlateDecode", []byte{1, 2, 3, 4}))
+	if len(images) != 0 || other != 0 {
+		t.Fatalf("flate rusak: images=%d other=%d", len(images), other)
 	}
 	// DCTDecode tetapi bukan JPEG (tanpa SOI): juga other.
-	images, other, _ = extractEmbeddedJPEGs(makeImagePDF("DCTDecode", []byte("bukan jpeg sama sekali")))
+	images, other, _ = extractEmbeddedImages(makeImagePDF("DCTDecode", []byte("bukan jpeg sama sekali")))
 	if len(images) != 0 || other != 1 {
 		t.Fatalf("dct rusak: images=%d other=%d", len(images), other)
 	}
@@ -77,7 +77,7 @@ func TestExtractEmbeddedJPEGsLimit(t *testing.T) {
 		pdf.Write(jpg)
 		pdf.WriteString("\nendstream\nendobj\n")
 	}
-	images, _, skipped := extractEmbeddedJPEGs(pdf.Bytes())
+	images, _, skipped := extractEmbeddedImages(pdf.Bytes())
 	if len(images) != maxOCRImages || skipped != 5 {
 		t.Fatalf("batas halaman: images=%d skipped=%d", len(images), skipped)
 	}
@@ -100,12 +100,12 @@ func TestExtractScannedPDFJPEG(t *testing.T) {
 	}
 }
 
-// PDF pindai gambar non-JPEG: pesan spesifik menyebut bukan JPEG.
-func TestExtractScannedPDFNonJPEG(t *testing.T) {
-	res := Extract("pindai.pdf", b64(makeImagePDF("CCITTFaxDecode", []byte{0, 1, 2, 3})))
-	if res.OK || !strings.Contains(res.Message, "bukan JPEG/DCTDecode") ||
+// PDF JBIG2: jatuh ke render halaman; di non-Windows pesan spesifik.
+func TestExtractScannedPDFJBIG2(t *testing.T) {
+	res := Extract("pindai.pdf", b64(makeImagePDF("JBIG2Decode", []byte{0, 1, 2, 3})))
+	if res.OK || !strings.Contains(res.Message, "JBIG2") ||
 		!strings.Contains(res.Message, "Saran:") {
-		t.Fatalf("pdf pindai non-jpeg = %+v", res)
+		t.Fatalf("pdf pindai jbig2 = %+v", res)
 	}
 }
 

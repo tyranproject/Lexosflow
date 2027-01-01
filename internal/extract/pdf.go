@@ -92,6 +92,19 @@ func extractPDF(data []byte) Result {
 		}
 	}
 	res := finish("pdf", sb.String())
+	if res.OK {
+		// Sebagian teks sebagian pindai: tambahkan OCR gambar besar.
+		if extra := ocrLargeEmbeddedImages(data); extra != "" {
+			res = finish("pdf", sb.String()+extra)
+			note := "Sebagian halaman PDF ini gambar pindai; teks gambar besar ditambahkan dari OCR Windows."
+			if res.Message != "" {
+				res.Message = note + " " + res.Message
+			} else {
+				res.Message = note
+			}
+		}
+		return res
+	}
 	if !res.OK {
 		// Tanpa lapisan teks sama sekali: coba OCR gambar tertanam
 		// (Windows.Media.Ocr di Windows; pesan jujur spesifik di
