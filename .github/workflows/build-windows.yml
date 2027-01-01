@@ -103,6 +103,7 @@ jobs:
           } else {
             choco install nsis -y --no-progress
             'C:\Program Files (x86)\NSIS' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          }
 
       - name: Bangun installer NSIS (EstimatedSize dari ukuran exe nyata)
         shell: pwsh
@@ -119,8 +120,9 @@ jobs:
           $lines = foreach ($f in $files) {
             $hash = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($f.Name)"
+          }
           $lines | Tee-Object -FilePath build\bin\SHA256SUMS.txt
-
+      
       - name: Unggah artefak
         uses: actions/upload-artifact@v4
         with:
