@@ -22,7 +22,7 @@
     "preview": "vite preview"
   },
   "type": "module",
-  "version": "2.7.0",
+  "version": "2.7.1",
   "author": "Argih (tyranproject)",
   "license": "Apache-2.0",
   "engines": {

@@ -704,10 +704,11 @@ export default function Files() {
       {(tree[rel] ?? []).map((e) => (
         <div key={e.rel}>
           <button className={`tree-item${selected === e.rel ? ' active' : ''}`} style={{ paddingLeft: 8 + depth * 16 }}
+            title={e.rel}
             onClick={() => e.isDir ? void toggleDir(e.rel) : void openFile(e.rel)}>
             {e.isDir ? (expanded.has(e.rel) ? <FolderOpen size={14} /> : <Folder size={14} />) : <File size={14} />}
-            <span>{e.name}</span>
-            {!e.isDir && <span className="hint">{e.size} B</span>}
+            <span className="tree-name">{e.name}</span>
+            {!e.isDir && <span className="hint tree-size">{e.size} B</span>}
           </button>
           {e.isDir && expanded.has(e.rel) && renderTree(e.rel, depth + 1)}
         </div>
@@ -877,14 +878,14 @@ export default function Files() {
   return (
     <div className="files-layout">
       <aside className="explorer">
-        <div className="row-between"><strong>{tr('Penjelajah', 'Explorer')}</strong>
-          <span>
+        <div className="row-between explorer-head"><strong>{tr('Penjelajah', 'Explorer')}</strong>
+          <span className="explorer-actions">
             <button className="icon-btn" title={tr('File Baru', 'New File')} aria-label={tr('File baru', 'New file')} onClick={() => void newFile()}><FilePlus size={15} /></button>
             <button className="icon-btn" title={tr('Folder Baru', 'New Folder')} aria-label={tr('Folder baru', 'New folder')} onClick={() => void newFolder()}><FolderPlus size={15} /></button>
             <button className="icon-btn" title={tr('Muat ulang', 'Reload')} aria-label={tr('Muat ulang penjelajah dan git', 'Reload explorer and git')} onClick={() => { void loadDir(''); void refreshGit(); }}><RefreshCw size={15} /></button>
           </span>
         </div>
-        <p className="hint mono">{project.path}{bridge.isPreview() ? ` ${sim}` : ''}</p>
+        <p className="hint mono explorer-path" title={project.path}>{project.path}{bridge.isPreview() ? ` ${sim}` : ''}</p>
         <div className="tree">{renderTree('', 0)}{!tree['']?.length && <p className="hint">{tr('Folder kosong / memuat…', 'Empty folder / loading…')}</p>}</div>
         <div className="explorer-ops">
           <button className="btn btn-small" disabled={!selected} onClick={() => void renameSel()}><Pencil size={13} /> {tr('Ubah Nama', 'Rename')}</button>
@@ -894,7 +895,7 @@ export default function Files() {
             .then(() => notify(tr('Folder dibuka di file manager.', 'Folder opened in the file manager.')))
             .catch((e: Error) => notify(tr(`Tampilkan gagal: ${e.message}`, `Reveal failed: ${e.message}`)))}><ExternalLink size={13} /> {tr('Tampilkan', 'Reveal')}</button>
         </div>
-        <p className="hint">{tr('Editor Monaco: highlight sintaks, minimap, saran kata & snippet (Ctrl+Space), Ctrl+S untuk menyimpan.', 'Monaco editor: syntax highlighting, minimap, word & snippet suggestions (Ctrl+Space), Ctrl+S to save.')}</p>
+        <p className="hint explorer-note">{tr('Editor Monaco: highlight sintaks, minimap, saran kata & snippet (Ctrl+Space), Ctrl+S untuk menyimpan.', 'Monaco editor: syntax highlighting, minimap, word & snippet suggestions (Ctrl+Space), Ctrl+S to save.')}</p>
       </aside>
 
       <section className="editor-area">
@@ -902,7 +903,7 @@ export default function Files() {
           {tabs.map((t) => (
             <span key={t.rel} className={`editor-tab${t.rel === activeRel ? ' active' : ''}`}
               onClick={() => setActiveRel(t.rel)}>
-              <button type="button" className="link-btn"
+              <button type="button" className="link-btn editor-tab-name" title={t.rel}
                 aria-label={tr(`Buka tab ${t.rel}${t.content !== t.saved ? ' (belum disimpan)' : ''}${t.diskChanged ? ' (berubah di disk)' : ''}`, `Open tab ${t.rel}${t.content !== t.saved ? ' (unsaved)' : ''}${t.diskChanged ? ' (changed on disk)' : ''}`)}
                 aria-current={t.rel === activeRel ? 'true' : undefined}
                 onClick={(e) => { e.stopPropagation(); setActiveRel(t.rel); }}>

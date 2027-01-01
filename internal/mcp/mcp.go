@@ -78,7 +78,7 @@ type AuditEntry struct {
 }
 
 // Version adalah versi aplikasi yang dilaporkan di serverInfo MCP.
-const Version = "2.7.0"
+const Version = "2.7.1"
 
 const (
 	maxAudit         = 200
