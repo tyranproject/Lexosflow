@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Checkout (clone segar, tanpa frontend/dist)
         uses: actions/checkout@v4
+        with:
+          ref: main
 
       - name: Pasang Go 1.23.x
         uses: actions/setup-go@v5
