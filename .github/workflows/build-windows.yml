@@ -84,12 +84,6 @@ jobs:
         shell: pwsh
         run: |
           node scripts/generate-third-party-notices.mjs
-          # Beri tahu (tanpa menggagalkan build) bila salinan ter-commit
-          # tertinggal; installer di bawah memakai hasil regenerasi ini.
-          git diff --stat -- docs/THIRD_PARTY_NOTICES.md
-          if (git diff --name-only -- docs/THIRD_PARTY_NOTICES.md) {
-            Write-Host "::warning::docs/THIRD_PARTY_NOTICES.md ter-commit belum mutakhir. Jalankan go mod download + node scripts/generate-third-party-notices.mjs lalu commit hasilnya."
-          }
 
       - name: Wails build windows/amd64
         shell: pwsh
@@ -109,7 +103,6 @@ jobs:
           } else {
             choco install nsis -y --no-progress
             'C:\Program Files (x86)\NSIS' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
-          }
 
       - name: Bangun installer NSIS (EstimatedSize dari ukuran exe nyata)
         shell: pwsh
@@ -126,7 +119,6 @@ jobs:
           $lines = foreach ($f in $files) {
             $hash = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
             "$hash  $($f.Name)"
-          }
           $lines | Tee-Object -FilePath build\bin\SHA256SUMS.txt
 
       - name: Unggah artefak
