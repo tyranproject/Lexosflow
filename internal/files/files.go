@@ -34,7 +34,7 @@ const (
 
 var hiddenDirs = map[string]bool{"node_modules": true, ".git": true}
 
-var windowsAbsRe = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
+var windowsAbsRe = regexp.MustCompile(`^[A-Za-z]:`) // absolut & drive-relative (C:foo)
 
 // ResolvedRel mengembalikan path relatif target sebenarnya setelah
 // symlink dievaluasi (untuk pemeriksaan sensitif alias oleh MCP), dan
@@ -165,8 +165,11 @@ func Guard(projectPath, rel string) (string, error) {
 	if rel == "" {
 		rel = "."
 	}
+	// Di Windows "/etc/passwd" dan "\etc\passwd" rooted tapi
+	// filepath.IsAbs=false dan Join memetakannya ke dalam root; tolak
+	// eksplisit agar path absolut-looking tidak pernah diterima.
 	if filepath.IsAbs(rel) || windowsAbsRe.MatchString(rel) ||
-		strings.HasPrefix(rel, "\\\\") {
+		strings.HasPrefix(rel, "/") || strings.HasPrefix(rel, "\\") {
 		return "", fmt.Errorf("path harus relatif terhadap proyek: %q", rel)
 	}
 	target := filepath.Clean(filepath.Join(root, rel))

@@ -3,6 +3,7 @@ package secret
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -41,7 +42,9 @@ func TestSecretRoundtripHasDelete(t *testing.T) {
 		t.Fatal("secret tersimpan plaintext di disk")
 	}
 	info, _ := os.Stat(filepath.Join(dir, "secrets", "provider.bin"))
-	if info.Mode().Perm() != 0o600 {
+	// Windows tidak mengenal perm Unix (Mode().Perm() selalu 666);
+	// perlindungan di sana ACL folder + DPAPI. Di Unix wajib 600.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("izin blob = %o, mau 600", info.Mode().Perm())
 	}
 	if err := s.Delete("provider"); err != nil {

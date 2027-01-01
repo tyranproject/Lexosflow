@@ -89,7 +89,7 @@ var sensitiveDirSegments = map[string]bool{
 	".password-store": true, ".terraform": true,
 }
 
-var windowsAbsRe = regexp.MustCompile(`^[A-Za-z]:[\\/]`)
+var windowsAbsRe = regexp.MustCompile(`^[A-Za-z]:`)
 
 // sensitiveExactNames adalah nama file persis yang selalu sensitif.
 var sensitiveExactNames = map[string]bool{
@@ -281,7 +281,7 @@ func NormalizeRel(rel string) (string, error) {
 		return "", fmt.Errorf("path file tidak valid: %q", rel)
 	}
 	if filepath.IsAbs(raw) || windowsAbsRe.MatchString(raw) ||
-		strings.HasPrefix(raw, "\\\\") || strings.HasPrefix(raw, "/") {
+		strings.HasPrefix(raw, "\\") || strings.HasPrefix(raw, "/") {
 		return "", fmt.Errorf("path harus relatif terhadap folder proyek, bukan absolut: %q", rel)
 	}
 	clean := path.Clean(strings.ReplaceAll(raw, "\\", "/"))

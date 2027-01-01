@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -43,7 +44,9 @@ func TestSaveLoadAtomicAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	// Windows tidak mengenal perm Unix (Mode().Perm() selalu 666);
+	// perlindungan di sana ACL folder + DPAPI. Di Unix wajib 600.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("izin state.json = %o, mau 600", info.Mode().Perm())
 	}
 	// State lama tidak rusak oleh Save yang gagal validasi.

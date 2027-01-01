@@ -9,7 +9,7 @@ import (
 
 func TestGuardRejectsTraversal(t *testing.T) {
 	root := t.TempDir()
-	for _, rel := range []string{"../keluar.txt", "a/../../keluar.txt", "/etc/passwd"} {
+	for _, rel := range []string{"../keluar.txt", "a/../../keluar.txt", "/etc/passwd", `\etc\passwd`, `C:\Windows\win.ini`, "C:relatif.txt", `\\server\share\x`} {
 		if _, err := Guard(root, rel); err == nil {
 			t.Fatalf("rel %q harus ditolak", rel)
 		}

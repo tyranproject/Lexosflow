@@ -542,12 +542,24 @@ func (s *Server) loadStateView() (*stateView, string, error) {
 	return &view, raw, nil
 }
 
+// samePath membandingkan dua path proyek secara kanonis: symlink dan
+// nama pendek 8.3 Windows (RUNNER~1) terevaluasi, huruf besar/kecil
+// diabaikan di Windows. Path mentah dari state tidak boleh dibandingkan
+// langsung dengan path kanonis hasil resolveProject.
+func samePath(a, b string) bool {
+	ca, cb := canonicalPath(a), canonicalPath(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
+}
+
 func (s *Server) isAllowed(projectPath string) bool {
-	abs := canonicalPath(projectPath)
 	s.mu.Lock()
-	defer s.mu.Unlock()
-	for _, allowed := range s.cfg.AllowedProjects {
-		if abs == allowed {
+	allowed := append([]string{}, s.cfg.AllowedProjects...)
+	s.mu.Unlock()
+	for _, a := range allowed {
+		if samePath(projectPath, a) {
 			return true
 		}
 	}
@@ -1106,7 +1118,7 @@ func (s *Server) execute(name string, args map[string]any) (string, error) {
 		for _, p := range view.Projects {
 			if s.isAllowed(p.Path) {
 				out = append(out, map[string]any{"id": p.ID, "name": p.Name, "path": p.Path})
-				seen[filepath.Clean(p.Path)] = true
+				seen[canonicalPath(p.Path)] = true
 			}
 		}
 		s.mu.Lock()
@@ -1138,7 +1150,7 @@ func (s *Server) execute(name string, args map[string]any) (string, error) {
 				return jsonText(out), nil
 			}
 			for _, p := range view.Projects {
-				if filepath.Clean(p.Path) == path {
+				if samePath(p.Path, path) {
 					id = p.ID
 					break
 				}
@@ -1403,7 +1415,7 @@ func (s *Server) saveMemory(args map[string]any) (string, error) {
 				if p == nil {
 					continue
 				}
-				if path, _ := p["path"].(string); filepath.Clean(path) == project {
+				if path, _ := p["path"].(string); samePath(path, project) {
 					projectID, _ = p["id"].(string)
 				}
 			}

@@ -3,6 +3,7 @@ package proc
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -99,17 +100,37 @@ func startTestPTY(t *testing.T, id string) *ptyCapture {
 // Shell persisten: echo, cd, dan env bertahan antarperintah dalam satu sesi.
 func TestPTYEchoCdEnvPersist(t *testing.T) {
 	dir := t.TempDir()
-	sub := dir + "/sub"
+	sub := filepath.Join(dir, "sub")
 	if err := os.Mkdir(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	shell := "bash"
+	if runtime.GOOS == "windows" {
+		shell = "powershell"
+	}
 	cap := newPTYCapture()
-	mode, err := StartPTY(cap.emit, "tes-persist", dir, "bash", 80, 24)
+	mode, err := StartPTY(cap.emit, "tes-persist", dir, shell, 80, 24)
 	if err != nil || mode != ModePTY {
 		t.Fatalf("StartPTY mode=%q err=%v", mode, err)
 	}
 	defer KillPTY("tes-persist")
 
+	if runtime.GOOS == "windows" {
+		// ConPTY + PowerShell: perintah dan penanda sama, sintaks PS.
+		// Path temp bisa berbentuk pendek 8.3, jadi yang dicari nama
+		// folder akhir, bukan path penuh.
+		for _, step := range []struct{ cmd, want string }{
+			{"Write-Output \"halo-pty-$(6*7)\"\r", "halo-pty-42"},
+			{"Set-Location sub; $env:LX_VAR='bertahan'; (Get-Location).Path\r", "sub"},
+			{"Write-Output \"cwd=$(Split-Path -Leaf (Get-Location).Path) var=$env:LX_VAR\"\r", "cwd=sub var=bertahan"},
+		} {
+			if err := WritePTY("tes-persist", step.cmd); err != nil {
+				t.Fatal(err)
+			}
+			cap.waitFor(t, step.want)
+		}
+		return
+	}
 	if err := WritePTY("tes-persist", "echo halo-pty-$((6*7))\r"); err != nil {
 		t.Fatal(err)
 	}
