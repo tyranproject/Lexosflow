@@ -28,10 +28,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - name: Checkout (clone segar, tanpa frontend/dist)
-        uses: actions/checkout@v4
-        with:
-          ref: main
+      - name: Ambil source (tarball, repo sha256)
+        shell: pwsh
+        run: |
+          Invoke-WebRequest -Uri "https://api.github.com/repos/${{ github.repository }}/tarball/main" -Headers @{Authorization="Bearer ${{ github.token }}"; "User-Agent"="lexosflow-ci"} -OutFile source.tar.gz
+          tar -xzf source.tar.gz
+          $dir = Get-ChildItem -Directory | Select-Object -First 1
+          Get-ChildItem $dir.FullName -Force | Move-Item -Destination . -Force
 
       - name: Pasang Go 1.23.x
         uses: actions/setup-go@v5
