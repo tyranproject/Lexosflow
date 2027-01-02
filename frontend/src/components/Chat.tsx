@@ -23,8 +23,126 @@ const FILE_MAX_BYTES = 10 * 1024 * 1024;
 const IMAGE_MAX_COUNT = 4;
 const IMAGE_MAX_BYTES = 5 * 1024 * 1024;
 const EXTRACT_TEXT_MAX = 200 * 1024; // batas konteks teks hasil ekstraksi/@file
+/** Penanda potong teks hasil ekstraksi backend (internal/extract). */
+const EXTRACT_TRUNCATED_MARKER = '[... teks dipotong pada ~200 KB pertama ...]';
 const EFFORTS: Effort[] = ['low', 'medium', 'high'];
 const RASTER_IMAGE = /^image\/(png|jpeg|gif|webp)$/;
+/* Batas dimensi gambar lampiran: gambar berdimensi raksasa (decompression
+   bomb) ditolak dari header-nya saja, sebelum decode/render apa pun. */
+const IMAGE_MAX_SIDE = 8192;
+const IMAGE_MAX_PIXELS = 16_777_216;
+const IMAGE_HEADER_SLICE = 1024 * 1024; // slice awal maks yang dibaca untuk header
+
+type ImageFormat = 'png' | 'jpeg' | 'gif' | 'webp';
+type ImageHeaderCheck =
+  | { ok: true; width: number; height: number }
+  | { ok: false; code: 'wrong_type' | 'corrupt' | 'dimensions' };
+
+/** Format gambar yang diklaim ekstensi nama berkas (null bila bukan gambar). */
+function imageFormatFromName(name: string): ImageFormat | null {
+  const ext = (name.split('.').pop() ?? '').toLowerCase();
+  if (ext === 'png') return 'png';
+  if (ext === 'jpg' || ext === 'jpeg') return 'jpeg';
+  if (ext === 'gif') return 'gif';
+  if (ext === 'webp') return 'webp';
+  return null;
+}
+/** Format gambar yang diklaim MIME type (null bila bukan raster didukung). */
+function imageFormatFromType(type: string): ImageFormat | null {
+  const m = RASTER_IMAGE.exec(type.toLowerCase());
+  return m ? (m[1] as ImageFormat) : null;
+}
+
+/**
+ * Validasi header gambar pratinjau browser SEBELUM FileReader/decode:
+ * hanya slice awal berkas yang dibaca, magic bytes harus cocok dengan
+ * format yang diklaim ekstensi/MIME, dan dimensi dari header (PNG IHDR,
+ * GIF header, JPEG SOF scan terbatas, WebP VP8/VP8L/VP8X) tidak boleh
+ * melebihi IMAGE_MAX_SIDE per sisi / IMAGE_MAX_PIXELS total. Gambar
+ * berbahaya tidak pernah di-render/di-decode.
+ */
+async function validateImageHeader(file: File, expected: ImageFormat[]): Promise<ImageHeaderCheck> {
+  let b: Uint8Array;
+  try {
+    b = new Uint8Array(await file.slice(0, IMAGE_HEADER_SLICE).arrayBuffer());
+  } catch {
+    return { ok: false, code: 'corrupt' };
+  }
+  const ascii = (off: number, len: number) =>
+    String.fromCharCode(...b.subarray(off, off + len));
+  const u16be = (off: number) => (b[off] << 8) | b[off + 1];
+  const u16le = (off: number) => b[off] | (b[off + 1] << 8);
+  const u32be = (off: number) => ((b[off] << 24) | (b[off + 1] << 16) | (b[off + 2] << 8) | b[off + 3]) >>> 0;
+  const u24le = (off: number) => b[off] | (b[off + 1] << 8) | (b[off + 2] << 16);
+
+  let format: ImageFormat | null = null;
+  let width = 0;
+  let height = 0;
+  if (b.length >= 8 && b[0] === 0x89 && ascii(1, 3) === 'PNG'
+    && b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a) {
+    format = 'png';
+    // IHDR wajib chunk pertama: panjang(4) + 'IHDR' + width/height BE.
+    if (b.length < 24 || ascii(12, 4) !== 'IHDR') return { ok: false, code: 'corrupt' };
+    width = u32be(16); height = u32be(20);
+  } else if (b.length >= 6 && (ascii(0, 6) === 'GIF87a' || ascii(0, 6) === 'GIF89a')) {
+    format = 'gif';
+    if (b.length < 10) return { ok: false, code: 'corrupt' };
+    width = u16le(6); height = u16le(8);
+  } else if (b.length >= 2 && b[0] === 0xff && b[1] === 0xd8) {
+    format = 'jpeg';
+    // Scan marker terbatas di slice awal sampai SOF (start of frame).
+    let off = 2;
+    let found = false;
+    while (off + 1 < b.length) {
+      if (b[off] !== 0xff) return { ok: false, code: 'corrupt' };
+      let marker = b[off + 1];
+      while (marker === 0xff && off + 2 < b.length) { off++; marker = b[off + 1]; } // padding
+      if (marker === 0xd9 || marker === 0xda) break; // EOI/SOS sebelum SOF
+      if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd8)) { off += 2; continue; } // standalone
+      if (off + 3 >= b.length) break;
+      const segLen = u16be(off + 2); // termasuk 2 byte panjang itu sendiri
+      if (segLen < 2) return { ok: false, code: 'corrupt' };
+      const isSof = marker >= 0xc0 && marker <= 0xcf
+        && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc;
+      if (isSof) {
+        if (off + 8 >= b.length) break;
+        height = u16be(off + 5); width = u16be(off + 7);
+        found = true;
+        break;
+      }
+      off += 2 + segLen;
+    }
+    if (!found) return { ok: false, code: 'corrupt' };
+  } else if (b.length >= 12 && ascii(0, 4) === 'RIFF' && ascii(8, 4) === 'WEBP') {
+    format = 'webp';
+    const chunk = ascii(12, 4);
+    if (chunk === 'VP8X') {
+      if (b.length < 30) return { ok: false, code: 'corrupt' };
+      width = u24le(24) + 1; height = u24le(27) + 1;
+    } else if (chunk === 'VP8L') {
+      if (b.length < 25 || b[20] !== 0x2f) return { ok: false, code: 'corrupt' };
+      const v = (b[21] | (b[22] << 8) | (b[23] << 16) | (b[24] << 24)) >>> 0;
+      width = (v & 0x3fff) + 1; height = ((v >> 14) & 0x3fff) + 1;
+    } else if (chunk === 'VP8 ') {
+      if (b.length < 30 || b[23] !== 0x9d || b[24] !== 0x01 || b[25] !== 0x2a) {
+        return { ok: false, code: 'corrupt' };
+      }
+      width = u16le(26) & 0x3fff; height = u16le(28) & 0x3fff;
+    } else {
+      return { ok: false, code: 'corrupt' };
+    }
+  }
+  // Magic tidak dikenal, atau tidak cocok dengan klaim ekstensi/MIME.
+  if (!format || (expected.length > 0 && !expected.includes(format))) {
+    return { ok: false, code: 'wrong_type' };
+  }
+  if (!width || !height) return { ok: false, code: 'corrupt' };
+  if (width > IMAGE_MAX_SIDE || height > IMAGE_MAX_SIDE
+    || width * height > IMAGE_MAX_PIXELS) {
+    return { ok: false, code: 'dimensions' };
+  }
+  return { ok: true, width, height };
+}
 
 interface ImageChip { id: string; name: string; dataUri: string; size: number }
 /** Lampiran yang isinya tidak terbaca model: hanya nama+ukuran yang dikirim. */
@@ -564,6 +682,10 @@ export default function Chat() {
   const [compactPreview, setCompactPreview] = useState<{ sessionId: string; oldCount: number; summary: string } | null>(null);
   const [compactUndo, setCompactUndo] = useState<{ sessionId: string; messages: Message[] } | null>(null);
   const [plusOpen, setPlusOpen] = useState(false);
+  /** Unggahan lampiran sedang berjalan (dialog native/pratinjau):
+   * tombol Plus/upload dinonaktifkan, guard ref anti dobel-klik. */
+  const [uploadBusy, setUploadBusy] = useState(false);
+  const uploadBusyRef = useRef(false);
   const [imageMode, setImageMode] = useState(false);
   const [composerMsg, setComposerMsg] = useState('');
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -588,6 +710,16 @@ export default function Chat() {
   const migratedRef = useRef(false);
 
   const session: Session | undefined = per?.sessions.find((s) => s.id === per.activeSessionId) ?? per?.sessions[0];
+  // Batal dialog file pratinjau tidak senyap (event 'cancel' input file;
+  // React belum mengetik onCancel untuk input). session?.id: input baru
+  // ter-render setelah proyek/sesi ada.
+  useEffect(() => {
+    const el = fileInputRef.current;
+    if (!el) return;
+    const onCancel = () => setComposerMsg(t(lang, 'composer.uploadCancelled'));
+    el.addEventListener('cancel', onCancel);
+    return () => el.removeEventListener('cancel', onCancel);
+  }, [lang, session?.id]);
   const rules = useMemo(() => (per ? houseRules(per.memories) : []), [per]);
   const usage = useMemo(() => session ? session.messages.reduce((n, m) => n + estimateTokens(m.content), 0) : 0, [session]);
   // Satu sumber kebenaran: profil provider aktif (cermin lama sebagai cadangan
@@ -815,77 +947,195 @@ export default function Chat() {
     reader.readAsDataURL(file);
   });
 
-  const onUploadFiles = async (files: FileList | null) => {
-    if (!files?.length) return;
-    const errors: string[] = [];
-    const notes: string[] = [];
-    const addedText: Attachment[] = [];
-    const addedImages: ImageChip[] = [];
-    const addedUnreadable: UnreadableChip[] = [];
-    let total = chips.length + imageChips.length + fileChips.length;
-    let imageTotal = imageChips.length;
-    const usedNames = new Set(chips.map((c) => c.rel));
-    const uniqueName = (name: string) => {
-      if (!usedNames.has(name)) { usedNames.add(name); return name; }
-      let n = 2;
-      while (usedNames.has(`${name} (${n})`)) n++;
-      const unique = `${name} (${n})`;
-      usedNames.add(unique);
-      return unique;
-    };
-    for (const file of [...files]) {
-      if (total >= FILE_MAX_COUNT) {
-        errors.push(t(lang, 'composer.maxFiles', { name: file.name }));
-        continue;
-      }
-      if (RASTER_IMAGE.test(file.type)) {
-        if (imageTotal >= IMAGE_MAX_COUNT) {
-          errors.push(t(lang, 'composer.maxImages', { name: file.name }));
-          continue;
-        }
-        if (file.size > IMAGE_MAX_BYTES) {
-          errors.push(t(lang, 'composer.imageTooBig', { name: file.name, size: fmtSize(file.size) }));
-          continue;
-        }
-        try {
-          addedImages.push({ id: uid(), name: file.name, dataUri: await readAsDataUrl(file), size: file.size });
-          total++; imageTotal++;
-        } catch (e) { errors.push((e as Error).message); }
-        continue;
-      }
-      if (file.size > FILE_MAX_BYTES) {
-        errors.push(t(lang, 'composer.fileTooBig', { name: file.name, size: fmtSize(file.size) }));
-        continue;
-      }
-      // Non-gambar: ekstrak isi lewat backend; gagal = chip jujur.
-      try {
-        const dataUrl = await readAsDataUrl(file);
-        const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
-        const r = await bridge.extractFile(file.name, base64);
-        if (r.ok && r.text.trim()) {
-          const truncated = r.text.length > EXTRACT_TEXT_MAX;
+  const setUploading = (v: boolean) => { uploadBusyRef.current = v; setUploadBusy(v); };
+  /** Pesan dwibahasa per kode error lampiran (backend/pratinjau). */
+  const attachErrorMsg = (code: string | undefined, name: string): string => {
+    const key = {
+      wrong_type: 'composer.attachErrorWrongType',
+      corrupt: 'composer.attachErrorCorrupt',
+      too_big: 'composer.attachErrorTooBig',
+      dimensions: 'composer.attachErrorDimensions',
+      read: 'composer.attachErrorRead',
+      busy: 'composer.attachErrorBusy',
+      preview: 'composer.attachErrorPreview',
+    }[code ?? ''] ?? 'composer.attachErrorUnknown';
+    return t(lang, key, { name: name || t(lang, 'composer.unnamedFile') });
+  };
+
+  /**
+   * Wails: lampiran dipilih lewat dialog native backend
+   * (bridge.pickAttachments) — hidden file input WebView TIDAK diklik,
+   * jadi berkas besar/berbahaya tidak membuat aplikasi force-close.
+   * Anti dobel-klik: guard ref + tombol Plus/upload nonaktif selama
+   * proses. Batal/gagal selalu berpesan; lampiran lama tidak hilang.
+   */
+  const pickAttachmentsNative = async () => {
+    if (uploadBusyRef.current) return;
+    const remaining = FILE_MAX_COUNT - (chips.length + imageChips.length + fileChips.length);
+    if (remaining <= 0) { setComposerMsg(t(lang, 'composer.attachmentsFull')); return; }
+    setUploading(true);
+    setComposerMsg(t(lang, 'composer.uploadProcessing'));
+    try {
+      const r = await bridge.pickAttachments(remaining);
+      if (r.cancelled) { setComposerMsg(t(lang, 'composer.uploadCancelled')); return; }
+      const errors: string[] = [];
+      const notes: string[] = [];
+      const addedText: Attachment[] = [];
+      const addedImages: ImageChip[] = [];
+      const addedUnreadable: UnreadableChip[] = [];
+      let imageTotal = imageChips.length;
+      const usedNames = new Set(chips.map((c) => c.rel));
+      const uniqueName = (name: string) => {
+        if (!usedNames.has(name)) { usedNames.add(name); return name; }
+        let n = 2;
+        while (usedNames.has(`${name} (${n})`)) n++;
+        const unique = `${name} (${n})`;
+        usedNames.add(unique);
+        return unique;
+      };
+      for (const item of r.items) {
+        const name = item.name || t(lang, 'composer.unnamedFile');
+        if (item.kind === 'image') {
+          if (imageTotal >= IMAGE_MAX_COUNT) {
+            errors.push(t(lang, 'composer.maxImages', { name }));
+            continue;
+          }
+          if (!item.dataUri) { errors.push(attachErrorMsg('corrupt', name)); continue; }
+          addedImages.push({ id: uid(), name, dataUri: item.dataUri, size: item.size || 0 });
+          imageTotal++;
+          if (item.resized) notes.push(t(lang, 'composer.imageResized', { name }));
+        } else if (item.kind === 'text') {
+          const text = item.text ?? '';
+          if (!text.trim()) {
+            addedUnreadable.push({ id: uid(), name, size: item.size || 0, note: item.note || '' });
+            continue;
+          }
+          const markedTruncated = text.includes(EXTRACT_TRUNCATED_MARKER);
+          const overLimit = !markedTruncated && text.length > EXTRACT_TEXT_MAX;
           addedText.push({
-            rel: uniqueName(file.name),
-            content: truncated ? r.text.slice(0, EXTRACT_TEXT_MAX) : r.text,
+            rel: uniqueName(name),
+            content: overLimit ? text.slice(0, EXTRACT_TEXT_MAX) : text,
           });
-          if (truncated) notes.push(t(lang, 'composer.extractedTruncated', { name: file.name }));
+          if (markedTruncated || overLimit) {
+            notes.push(t(lang, 'composer.extractedTruncated', { name }));
+          }
+        } else if (item.kind === 'unreadable') {
+          addedUnreadable.push({ id: uid(), name, size: item.size || 0, note: item.note || '' });
         } else {
-          addedUnreadable.push({ id: uid(), name: file.name, size: file.size, note: r.message || '' });
+          // kind 'error' (atau tak dikenal): pesan dwibahasa per code.
+          errors.push(attachErrorMsg(item.code, name));
         }
-      } catch (e) {
-        addedUnreadable.push({ id: uid(), name: file.name, size: file.size, note: (e as Error).message });
       }
-      total++;
+      if (addedText.length) setChips((c) => [...c, ...addedText]);
+      if (addedImages.length) setImageChips((c) => [...c, ...addedImages]);
+      if (addedUnreadable.length) setFileChips((c) => [...c, ...addedUnreadable]);
+      const added = addedText.length + addedImages.length + addedUnreadable.length;
+      setComposerMsg([
+        ...errors,
+        ...notes,
+        ...(r.skipped > 0 ? [t(lang, 'composer.uploadSkipped', { count: r.skipped })] : []),
+        ...(added && !errors.length ? [t(lang, 'composer.attachedSummary', { count: added })] : []),
+        ...(!added && !errors.length && !notes.length && !(r.skipped > 0)
+          ? [t(lang, 'composer.uploadNone')] : []),
+      ].join(' '));
+    } catch (e) {
+      // Kegagalan binding: pesan dwibahasa, lampiran lama dipertahankan
+      // (tidak ada state chip yang diubah pada jalur ini).
+      setComposerMsg(t(lang, 'composer.uploadFailed', { message: (e as Error).message }));
+    } finally {
+      setUploading(false);
     }
-    if (addedText.length) setChips((c) => [...c, ...addedText]);
-    if (addedImages.length) setImageChips((c) => [...c, ...addedImages]);
-    if (addedUnreadable.length) setFileChips((c) => [...c, ...addedUnreadable]);
-    const added = addedText.length + addedImages.length + addedUnreadable.length;
-    setComposerMsg([
-      ...errors,
-      ...notes,
-      ...(added && !errors.length ? [t(lang, 'composer.attachedSummary', { count: added })] : []),
-    ].join(' '));
+  };
+
+  /**
+   * Pratinjau browser: fallback hidden file input. Gambar divalidasi
+   * header-nya (magic + dimensi) sebelum FileReader; ekstensi/MIME
+   * gambar dengan magic tak cocok ditolak, tidak di-render/di-decode.
+   */
+  const onUploadFiles = async (files: FileList | null) => {
+    if (!files?.length || uploadBusyRef.current) return;
+    setUploading(true);
+    setComposerMsg(t(lang, 'composer.uploadProcessing'));
+    try {
+      const errors: string[] = [];
+      const notes: string[] = [];
+      const addedText: Attachment[] = [];
+      const addedImages: ImageChip[] = [];
+      const addedUnreadable: UnreadableChip[] = [];
+      let total = chips.length + imageChips.length + fileChips.length;
+      let imageTotal = imageChips.length;
+      const usedNames = new Set(chips.map((c) => c.rel));
+      const uniqueName = (name: string) => {
+        if (!usedNames.has(name)) { usedNames.add(name); return name; }
+        let n = 2;
+        while (usedNames.has(`${name} (${n})`)) n++;
+        const unique = `${name} (${n})`;
+        usedNames.add(unique);
+        return unique;
+      };
+      for (const file of [...files]) {
+        if (total >= FILE_MAX_COUNT) {
+          errors.push(t(lang, 'composer.maxFiles', { name: file.name }));
+          continue;
+        }
+        const claimed = [imageFormatFromName(file.name), imageFormatFromType(file.type)]
+          .filter((f): f is ImageFormat => !!f);
+        if (claimed.length) {
+          if (imageTotal >= IMAGE_MAX_COUNT) {
+            errors.push(t(lang, 'composer.maxImages', { name: file.name }));
+            continue;
+          }
+          if (file.size > IMAGE_MAX_BYTES) {
+            errors.push(t(lang, 'composer.imageTooBig', { name: file.name, size: fmtSize(file.size) }));
+            continue;
+          }
+          const check = await validateImageHeader(file, claimed);
+          if (!check.ok) {
+            errors.push(attachErrorMsg(check.code, file.name));
+            continue;
+          }
+          try {
+            addedImages.push({ id: uid(), name: file.name, dataUri: await readAsDataUrl(file), size: file.size });
+            total++; imageTotal++;
+          } catch (e) { errors.push((e as Error).message); }
+          continue;
+        }
+        if (file.size > FILE_MAX_BYTES) {
+          errors.push(t(lang, 'composer.fileTooBig', { name: file.name, size: fmtSize(file.size) }));
+          continue;
+        }
+        // Non-gambar: ekstrak isi lewat backend; gagal = chip jujur.
+        try {
+          const dataUrl = await readAsDataUrl(file);
+          const base64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+          const r = await bridge.extractFile(file.name, base64);
+          if (r.ok && r.text.trim()) {
+            const truncated = r.text.length > EXTRACT_TEXT_MAX;
+            addedText.push({
+              rel: uniqueName(file.name),
+              content: truncated ? r.text.slice(0, EXTRACT_TEXT_MAX) : r.text,
+            });
+            if (truncated) notes.push(t(lang, 'composer.extractedTruncated', { name: file.name }));
+          } else {
+            addedUnreadable.push({ id: uid(), name: file.name, size: file.size, note: r.message || '' });
+          }
+        } catch (e) {
+          addedUnreadable.push({ id: uid(), name: file.name, size: file.size, note: (e as Error).message });
+        }
+        total++;
+      }
+      if (addedText.length) setChips((c) => [...c, ...addedText]);
+      if (addedImages.length) setImageChips((c) => [...c, ...addedImages]);
+      if (addedUnreadable.length) setFileChips((c) => [...c, ...addedUnreadable]);
+      const added = addedText.length + addedImages.length + addedUnreadable.length;
+      setComposerMsg([
+        ...errors,
+        ...notes,
+        ...(added && !errors.length ? [t(lang, 'composer.attachedSummary', { count: added })] : []),
+      ].join(' '));
+    } finally {
+      setUploading(false);
+    }
   };
 
   const stop = async () => {
@@ -1629,7 +1879,8 @@ export default function Chat() {
             <div className="composer-bar">
               <div className="plus-wrap">
                 <button className="icon-btn composer-plus" aria-label={t(lang, 'composer.attachmentsAndImage')}
-                  aria-expanded={plusOpen} title={t(lang, 'composer.attachmentsTitle')}
+                  aria-expanded={plusOpen} aria-busy={uploadBusy} disabled={uploadBusy}
+                  title={uploadBusy ? t(lang, 'composer.uploadProcessing') : t(lang, 'composer.attachmentsTitle')}
                   onClick={() => setPlusOpen(!plusOpen)}>
                   <Plus size={19} />
                 </button>
@@ -1637,9 +1888,16 @@ export default function Chat() {
                   <>
                     <div className="menu-backdrop" onClick={() => setPlusOpen(false)} />
                     <div className="plus-menu" role="menu">
-                      <button role="menuitem" onClick={() => { setPlusOpen(false); fileInputRef.current?.click(); }}>
+                      <button role="menuitem" disabled={uploadBusy} onClick={() => {
+                        setPlusOpen(false);
+                        // Wails: dialog native backend, hidden file input
+                        // tidak diklik (anti force-close). Pratinjau
+                        // browser: fallback hidden file input.
+                        if (bridge.isWails()) void pickAttachmentsNative();
+                        else fileInputRef.current?.click();
+                      }}>
                         <FileUp size={16} />
-                        <span>{t(lang, 'composer.uploadFile')}<small>{t(lang, 'composer.uploadFileHint')}</small></span>
+                        <span>{uploadBusy ? t(lang, 'composer.uploadProcessing') : t(lang, 'composer.uploadFile')}<small>{t(lang, 'composer.uploadFileHint')}</small></span>
                       </button>
                       <button role="menuitem" onClick={() => { setPlusOpen(false); setImageMode(true); setComposerMsg(''); }}>
                         <WandSparkles size={16} />
@@ -1792,7 +2050,18 @@ export default function Chat() {
 
       {writeQueue[0] && (
         /* Tutup/Escape/backdrop = Tolak (onClose), bukan diabaikan. */
-        <Modal title={t(lang, 'chat.writeTitle')} onClose={() => void decideWrite(false)} wide>
+        <Modal title={t(lang, 'chat.writeTitle')} onClose={() => void decideWrite(false)} wide
+          footer={<>
+            <span className="modal-foot-note">
+              {t(lang, 'chat.writeWaitNote')}
+              {writeQueue.length > 1
+                ? ` ${t(lang, 'chat.writeQueue', { count: writeQueue.length - 1 })}` : ''}
+            </span>
+            <button className="btn" disabled={writeDeciding}
+              onClick={() => void decideWrite(false)}>{t(lang, 'chat.writeReject')}</button>
+            <button className="btn btn-accent" disabled={writeDeciding}
+              onClick={() => void decideWrite(true)}>{t(lang, 'chat.writeApprove')}</button>
+          </>}>
           <p>{t(lang, 'chat.writeBody', { project: writeQueue[0].projectName })}</p>
           <p className="write-path">
             <code>{writeQueue[0].relPath}</code>{' '}
@@ -1802,33 +2071,25 @@ export default function Chat() {
           </p>
           <p className="hint">{t(lang, 'chat.writeDiffLabel')}</p>
           <WriteDiff diff={writeQueue[0].diff} lang={lang} />
-          <p className="hint">{t(lang, 'chat.writeWaitNote')}</p>
-          {writeQueue.length > 1 && (
-            <p className="hint">{t(lang, 'chat.writeQueue', { count: writeQueue.length - 1 })}</p>
-          )}
-          <div className="row-end">
-            <button className="btn" disabled={writeDeciding}
-              onClick={() => void decideWrite(false)}>{t(lang, 'chat.writeReject')}</button>
-            <button className="btn btn-accent" disabled={writeDeciding}
-              onClick={() => void decideWrite(true)}>{t(lang, 'chat.writeApprove')}</button>
-          </div>
         </Modal>
       )}
 
       {sensitiveQueue[0] && (
         /* Tutup/Escape/backdrop = Tolak (onClose), bukan diabaikan. */
-        <Modal title={t(lang, 'chat.sensitiveTitle')} onClose={() => void decideSensitive(false)}>
-          <p>{t(lang, 'chat.sensitiveBody', { provider: sensitiveQueue[0].providerName })}</p>
-          <p className="sensitive-path"><code>{sensitiveQueue[0].relPath}</code></p>
-          {sensitiveQueue.length > 1 && (
-            <p className="hint">{t(lang, 'chat.sensitiveQueue', { count: sensitiveQueue.length - 1 })}</p>
-          )}
-          <div className="row-end">
+        <Modal title={t(lang, 'chat.sensitiveTitle')} onClose={() => void decideSensitive(false)}
+          footer={<>
+            {sensitiveQueue.length > 1 && (
+              <span className="modal-foot-note">
+                {t(lang, 'chat.sensitiveQueue', { count: sensitiveQueue.length - 1 })}
+              </span>
+            )}
             <button className="btn" disabled={sensitiveDeciding}
               onClick={() => void decideSensitive(false)}>{t(lang, 'chat.sensitiveReject')}</button>
             <button className="btn btn-accent" disabled={sensitiveDeciding}
               onClick={() => void decideSensitive(true)}>{t(lang, 'chat.sensitiveAllowOnce')}</button>
-          </div>
+          </>}>
+          <p>{t(lang, 'chat.sensitiveBody', { provider: sensitiveQueue[0].providerName })}</p>
+          <p className="sensitive-path"><code>{sensitiveQueue[0].relPath}</code></p>
         </Modal>
       )}
 
@@ -1853,18 +2114,22 @@ export default function Chat() {
       )}
 
       {compactPreview && (
-        <Modal title={t(lang, 'compact.title')} onClose={() => setCompactPreview(null)} wide>
-          <p>{t(lang, 'compact.body', { count: compactPreview.oldCount })}</p>
-          <pre className="log-box approval-scroll">{compactPreview.summary}</pre>
-          <div className="row-end">
+        <Modal title={t(lang, 'compact.title')} onClose={() => setCompactPreview(null)} wide
+          footer={<>
             <button className="btn" onClick={() => setCompactPreview(null)}>{t(lang, 'common.cancel')}</button>
             <button className="btn btn-accent" onClick={confirmCompact}>{t(lang, 'compact.confirm')}</button>
-          </div>
+          </>}>
+          <p>{t(lang, 'compact.body', { count: compactPreview.oldCount })}</p>
+          <pre className="log-box approval-scroll">{compactPreview.summary}</pre>
         </Modal>
       )}
 
       {drafts && (
-        <Modal title={t(lang, 'draft.title')} onClose={() => setDrafts(null)} wide>
+        <Modal title={t(lang, 'draft.title')} onClose={() => setDrafts(null)} wide
+          footer={<>
+            <button className="btn" onClick={() => setDrafts(null)}>{t(lang, 'common.cancel')}</button>
+            <button className="btn btn-accent" onClick={confirmDrafts}>{t(lang, 'draft.confirm')}</button>
+          </>}>
           <p className="hint">{t(lang, 'draft.hint')}</p>
           {drafts.map((d, i) => (
             <div key={i} className="row">
@@ -1872,10 +2137,6 @@ export default function Chat() {
               <input className="grow" aria-label={t(lang, 'draft.titleLabel')} value={d.title} onChange={(e) => setDrafts(drafts.map((x, j) => j === i ? { ...x, title: e.target.value } : x))} />
             </div>
           ))}
-          <div className="row-end">
-            <button className="btn" onClick={() => setDrafts(null)}>{t(lang, 'common.cancel')}</button>
-            <button className="btn btn-accent" onClick={confirmDrafts}>{t(lang, 'draft.confirm')}</button>
-          </div>
         </Modal>
       )}
     </div>

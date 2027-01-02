@@ -501,7 +501,11 @@ export default function Memory() {
         </Modal>
       )}
       {consolidatePreview && (
-        <Modal title={L.previewTitle} onClose={() => setConsolidatePreview(null)} wide>
+        <Modal title={L.previewTitle} onClose={() => setConsolidatePreview(null)} wide
+          footer={<>
+            <button className="btn" onClick={() => setConsolidatePreview(null)}>{L.cancel}</button>
+            <button className="btn btn-accent" onClick={confirmConsolidate}>{L.consolidateNow}</button>
+          </>}>
           <p>{L.previewText}</p>
           <h4>{L.duplicatesTitle(consolidatePreview.groups.reduce((n, g) => n + g.remove.length, 0))}</h4>
           {consolidatePreview.groups.map((g) => (
@@ -518,10 +522,6 @@ export default function Memory() {
           <h4>{L.promoteTitle(consolidatePreview.promote.length)}</h4>
           {consolidatePreview.promote.map((m) => <p key={m.id}>[{kindLabel(m.kind)}] {m.content}</p>)}
           {!consolidatePreview.promote.length && <p className="hint">{L.noPromote}</p>}
-          <div className="row-end">
-            <button className="btn" onClick={() => setConsolidatePreview(null)}>{L.cancel}</button>
-            <button className="btn btn-accent" onClick={confirmConsolidate}>{L.consolidateNow}</button>
-          </div>
         </Modal>
       )}
       <Field label={L.scoreLabel}>

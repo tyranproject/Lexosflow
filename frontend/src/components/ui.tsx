@@ -5,7 +5,13 @@ import { X } from 'lucide-react';
 /* Tumpukan modal terbuka: hanya modal teratas yang merespons Escape/Tab. */
 const modalStack: symbol[] = [];
 
-export function Modal(props: { title: string; onClose: () => void; children: React.ReactNode; wide?: boolean }) {
+export function Modal(props: {
+  title: string; onClose: () => void; children: React.ReactNode; wide?: boolean;
+  /** Kaki modal tetap (di luar .modal-body yang scroll): tombol
+   * Setuju/Tolak modal persetujuan selalu terlihat walau isi panjang
+   * atau jendela pendek. */
+  footer?: React.ReactNode;
+}) {
   const app = useContext(Ctx);
   const L = app?.state.settings.language === 'en' ? { close: 'Close' } : { close: 'Tutup' };
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -65,6 +71,9 @@ export function Modal(props: { title: string; onClose: () => void; children: Rea
           <button type="button" className="icon-btn" onClick={props.onClose} aria-label={L.close} title={L.close}><X size={16} /></button>
         </div>
         <div className="modal-body">{props.children}</div>
+        {props.footer != null && props.footer !== false && (
+          <div className="modal-foot">{props.footer}</div>
+        )}
       </div>
     </div>
   );

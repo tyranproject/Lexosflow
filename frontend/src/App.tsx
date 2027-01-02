@@ -712,12 +712,12 @@ export default function App() {
         {toast && <div className="toast" role="status" aria-live="polite">{toast}</div>}
 
         {approvals[0] && (
-          <Modal title={approvals[0].title} onClose={() => { approvals[0].resolve(false); setApprovals(approvals.slice(1)); }}>
-            <pre className="pre-wrap approval-detail approval-scroll">{approvals[0].detail}</pre>
-            <div className="row-end">
+          <Modal title={approvals[0].title} onClose={() => { approvals[0].resolve(false); setApprovals(approvals.slice(1)); }}
+            footer={<>
               <button className="btn btn-danger" onClick={() => { approvals[0].resolve(false); setApprovals(approvals.slice(1)); }}>{t(lang, 'approval.reject')}</button>
               <button className="btn btn-accent" onClick={() => { approvals[0].resolve(true); setApprovals(approvals.slice(1)); }}>{t(lang, 'approval.approve')}</button>
-            </div>
+            </>}>
+            <pre className="pre-wrap approval-detail approval-scroll">{approvals[0].detail}</pre>
           </Modal>
         )}
 

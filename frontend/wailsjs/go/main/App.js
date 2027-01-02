@@ -126,6 +126,10 @@ export function OpenReleasePage() {
   return window['go']['main']['App']['OpenReleasePage']();
 }
 
+export function PickAttachments(arg1) {
+  return window['go']['main']['App']['PickAttachments'](arg1);
+}
+
 export function PickBackgroundImage() {
   return window['go']['main']['App']['PickBackgroundImage']();
 }
@@ -136,6 +140,10 @@ export function PickFile() {
 
 export function PickFolder() {
   return window['go']['main']['App']['PickFolder']();
+}
+
+export function PickTasksImport() {
+  return window['go']['main']['App']['PickTasksImport']();
 }
 
 export function ProviderReady(arg1, arg2) {

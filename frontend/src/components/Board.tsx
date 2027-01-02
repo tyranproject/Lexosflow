@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Plus, Play, Square, Download, Upload, ArrowUp, ArrowDown, AlertTriangle, ShieldCheck, RotateCcw, Check, Archive, Trash2, Pencil } from 'lucide-react';
 import { useApp } from '../ctx';
 import { bridge, type ProcEvent } from '../bridge';
@@ -44,6 +44,21 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
   const currentProc = useRef<string | null>(null);
   const currentChat = useRef<boolean>(false);
   const importRef = useRef<HTMLInputElement>(null);
+  /** Impor task sedang berjalan: tombol Impor nonaktif + guard ref
+   * anti dobel-klik selama dialog native/parse/approve. */
+  const [importBusy, setImportBusy] = useState(false);
+  const importBusyRef = useRef(false);
+  // Batal dialog file pratinjau tidak senyap (event 'cancel' input file;
+  // React belum mengetik onCancel untuk input).
+  useEffect(() => {
+    const el = importRef.current;
+    if (!el) return;
+    const onCancel = () => notify(lang === 'en'
+      ? 'Task import cancelled; no tasks were added.'
+      : 'Impor task dibatalkan; tidak ada task yang ditambahkan.');
+    el.addEventListener('cancel', onCancel);
+    return () => el.removeEventListener('cancel', onCancel);
+  }, [lang, notify, project?.id]);
 
   if (!project || !per) return <Empty title={tr('Belum ada proyek aktif', 'No active project yet')}>{tr('Tambahkan proyek lewat pemilih proyek di bilah atas.', 'Add a project via the project picker in the top bar.')}</Empty>;
   const tasks = per.tasks;
@@ -239,9 +254,12 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
     const path = await bridge.saveTextFile(`lexosflow-tasks-${project.name}.json`, JSON.stringify(tasks, null, 2));
     if (path) notify(tr(`Task diekspor: ${path}`, `Tasks exported: ${path}`));
   };
-  const importTasks = async (file: File) => {
+  const setImporting = (v: boolean) => { importBusyRef.current = v; setImportBusy(v); };
+  /** Parse + normalisasi + approve + masuk Backlog dari teks JSON task.
+   * Dipakai jalur native Wails (pickTasksImport) dan pratinjau (input file). */
+  const importTasksFromText = async (text: string) => {
     try {
-      const parsed = JSON.parse(await file.text()) as unknown;
+      const parsed = JSON.parse(text) as unknown;
       if (!Array.isArray(parsed)) throw new Error(tr('format harus array task', 'format must be an array of tasks'));
       // Normalisasi per field: field asing dibuang, tipe salah jadi default,
       // entri tanpa judul string ditolak.
@@ -269,6 +287,53 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
       });
       notify(tr(`${normalized.length} task diimpor ke Backlog (nomor tiket baru)${rejected ? `; ${rejected} entri ditolak karena tidak valid` : ''}.`, `${normalized.length} tasks imported to Backlog (new ticket numbers)${rejected ? `; ${rejected} entries rejected as invalid` : ''}.`));
     } catch (e) { notify(tr(`Impor gagal: ${(e as Error).message}`, `Import failed: ${(e as Error).message}`)); }
+  };
+  /** Pratinjau browser: tolak berkas >10MB sebelum file.text() dibaca. */
+  const importTasks = async (file: File) => {
+    if (importBusyRef.current) return;
+    if (file.size > 10 * 1024 * 1024) {
+      notify(tr(`Impor ditolak: ${file.name} melebihi batas 10MB per berkas. Kecilkan berkasnya dulu, lalu coba lagi.`,
+        `Import rejected: ${file.name} exceeds the 10MB per-file limit. Shrink the file first, then try again.`));
+      return;
+    }
+    setImporting(true);
+    try {
+      await importTasksFromText(await file.text());
+    } catch (e) {
+      notify(tr(`Impor gagal: ${(e as Error).message}`, `Import failed: ${(e as Error).message}`));
+    } finally {
+      setImporting(false);
+    }
+  };
+  /**
+   * Wails: impor lewat dialog native backend (bridge.pickTasksImport) —
+   * hidden file input WebView tidak diklik. Pratinjau: fallback input
+   * file. Batal/gagal selalu notify, tidak senyap.
+   */
+  const startImport = async () => {
+    if (importBusyRef.current) return;
+    if (!bridge.isWails()) { importRef.current?.click(); return; }
+    setImporting(true);
+    notify(tr('Memproses impor task…', 'Processing task import…'));
+    try {
+      const r = await bridge.pickTasksImport();
+      if (r.cancelled) {
+        notify(tr('Impor task dibatalkan; tidak ada task yang ditambahkan.',
+          'Task import cancelled; no tasks were added.'));
+        return;
+      }
+      if (!r.text?.trim()) {
+        notify(tr('Impor gagal: berkas yang dipilih kosong atau tidak terbaca.',
+          'Import failed: the selected file is empty or unreadable.'));
+        return;
+      }
+      await importTasksFromText(r.text);
+    } catch (e) {
+      notify(tr(`Impor gagal: ${(e as Error).message}`,
+        `Import failed: ${(e as Error).message}`));
+    } finally {
+      setImporting(false);
+    }
   };
 
   const detailTask = tasks.find((t) => t.id === detail) ?? null;
@@ -339,8 +404,10 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
         <div className="row-wrap" role="group" aria-label={tr('Ekspor dan impor task', 'Export and import tasks')}
           style={{ margin: 0, padding: '4px 6px', border: '1px solid var(--border)', borderRadius: 10 }}>
           <button className="btn btn-small" onClick={() => void exportTasks()}><Download size={14} /> {tr('Ekspor', 'Export')}</button>
-          <button className="btn btn-small" onClick={() => importRef.current?.click()}><Upload size={14} /> {tr('Impor', 'Import')}</button>
-          <input ref={importRef} type="file" accept=".json" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) void importTasks(f); e.target.value = ''; }} />
+          <button className="btn btn-small" disabled={importBusy} aria-busy={importBusy}
+            onClick={() => void startImport()}><Upload size={14} /> {importBusy ? tr('Memproses…', 'Processing…') : tr('Impor', 'Import')}</button>
+          <input ref={importRef} type="file" accept=".json" hidden
+            onChange={(e) => { const f = e.target.files?.[0]; if (f) void importTasks(f); e.target.value = ''; }} />
         </div>
       </div>
       {vibeWarn && <div className="banner banner-warn"><ShieldCheck size={14} /> {tr(`Vibe Guard ${state.settings.vibeLevel}: task bercommand tetap melewati persetujuan${state.settings.vibeLevel === 'Strict' ? ' (Strict: jangan matikan approvals)' : ''}.`, `Vibe Guard ${state.settings.vibeLevel}: tasks with commands still pass approval${state.settings.vibeLevel === 'Strict' ? ' (Strict: do not turn off approvals)' : ''}.`)}</div>}
@@ -428,14 +495,14 @@ export default function Board({ mode }: { mode: 'board' | 'list' }) {
       )}
 
       {preflight && (
-        <Modal title={tr('Preflight: task tanpa acceptance criteria', 'Preflight: tasks without acceptance criteria')} onClose={() => preflight.resolve('batal')}>
-          <p>{tr('Task berikut belum punya acceptance criteria, jadi hasil sulit diverifikasi:', 'These tasks have no acceptance criteria yet, so results are hard to verify:')}</p>
-          <ul>{preflight.tasks.map((t) => <li key={t.id}>{t.ticket} — {t.title}</li>)}</ul>
-          <div className="row-end">
+        <Modal title={tr('Preflight: task tanpa acceptance criteria', 'Preflight: tasks without acceptance criteria')} onClose={() => preflight.resolve('batal')}
+          footer={<>
             <button className="btn" onClick={() => preflight.resolve('batal')}>{tr('Batal', 'Cancel')}</button>
             <button className="btn" onClick={() => preflight.resolve('edit')}>{tr('Ubah criteria dulu', 'Edit criteria first')}</button>
             <button className="btn btn-accent" onClick={() => preflight.resolve('lanjut')}>{tr('Lanjut jalan', 'Run anyway')}</button>
-          </div>
+          </>}>
+          <p>{tr('Task berikut belum punya acceptance criteria, jadi hasil sulit diverifikasi:', 'These tasks have no acceptance criteria yet, so results are hard to verify:')}</p>
+          <ul>{preflight.tasks.map((t) => <li key={t.id}>{t.ticket} — {t.title}</li>)}</ul>
         </Modal>
       )}
 

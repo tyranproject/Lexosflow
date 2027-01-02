@@ -63,11 +63,15 @@ export function MigrateLegacySecret(arg1:string):Promise<void>;
 
 export function OpenReleasePage():Promise<void>;
 
+export function PickAttachments(arg1:number):Promise<string>;
+
 export function PickBackgroundImage():Promise<string>;
 
 export function PickFile():Promise<string>;
 
 export function PickFolder():Promise<string>;
+
+export function PickTasksImport():Promise<string>;
 
 export function ProviderReady(arg1:string,arg2:string):Promise<boolean>;
 

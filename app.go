@@ -20,6 +20,7 @@ import (
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
 	"lexosflow/internal/analyze"
+	"lexosflow/internal/attach"
 	"lexosflow/internal/chat"
 	"lexosflow/internal/extract"
 	"lexosflow/internal/files"
@@ -31,7 +32,7 @@ import (
 )
 
 // Version adalah versi aplikasi Lexosflow.
-const Version = "2.7.2"
+const Version = "2.7.3"
 
 // App adalah binding Wails (window.go.main.App). Semua method bertukar JSON
 // string sesuai CONTRACT.md; kegagalan dikembalikan sebagai error.
@@ -57,6 +58,11 @@ type App struct {
 	sensitiveMu      sync.Mutex
 	sensitiveWaiters map[string]map[string]chan bool
 	writeWaiters     map[string]map[string]chan bool
+
+	// Anti dialog lampiran dobel: PickAttachments dan PickTasksImport
+	// berbagi satu trylock; panggilan kedua saat dialog pertama masih
+	// terbuka langsung ditolak [attach:busy], bukan menumpuk dialog.
+	attachMu sync.Mutex
 }
 
 // NewApp menyiapkan folder data, store, secret, proses, dan MCP.
@@ -357,6 +363,70 @@ func (a *App) PickBackgroundImage() (string, error) {
 		return "", err
 	}
 	return jsonString(result)
+}
+
+// PickAttachments membuka dialog multi-file native untuk lampiran chat,
+// memproses tiap file di Go (gambar divalidasi/di-downscale, dokumen
+// diekstrak teksnya; file buruk menjadi item error, tidak pernah
+// force close), dan mengembalikan JSON attach.Result
+// {cancelled, skipped, items}. maxFiles dibatasi 1..10 (<=0 berarti
+// 10); file melebihi batas tidak diproses dan dihitung di skipped.
+// Batal -> {cancelled:true, skipped:0, items:[]}.
+func (a *App) PickAttachments(maxFiles int) (string, error) {
+	if !a.attachMu.TryLock() {
+		return "", errors.New("[attach:busy] dialog lampiran lain masih terbuka; selesaikan dialog itu dulu")
+	}
+	defer a.attachMu.Unlock()
+	ctx, err := a.dialogCtx()
+	if err != nil {
+		return "", err
+	}
+	paths, err := wailsruntime.OpenMultipleFilesDialog(ctx, wailsruntime.OpenDialogOptions{
+		Title: "Pilih lampiran",
+		Filters: []wailsruntime.FileFilter{
+			{DisplayName: "Semua file (*.*)", Pattern: "*.*"},
+			{DisplayName: "Gambar (PNG, JPEG, WebP, GIF)", Pattern: "*.png;*.jpg;*.jpeg;*.webp;*.gif"},
+			{DisplayName: "Dokumen & teks (PDF, DOCX, XLSX, PPTX, TXT, MD, CSV, JSON)", Pattern: "*.pdf;*.docx;*.xlsx;*.pptx;*.txt;*.md;*.csv;*.json"},
+		},
+	})
+	if err != nil {
+		return "", fmt.Errorf("[attach:read] dialog file gagal: %w", err)
+	}
+	if len(paths) == 0 {
+		return jsonString(attach.Result{Cancelled: true, Items: []attach.Item{}})
+	}
+	return jsonString(attach.ProcessPaths(paths, maxFiles))
+}
+
+// PickTasksImport membuka dialog file native untuk impor tugas JSON,
+// membaca file secara terbatas (maks 10 MB) di Go, dan mengembalikan
+// JSON attach.TasksImportResult {cancelled, text}. Batal ->
+// {cancelled:true}. File terlalu besar/gagal dibaca -> error berkode
+// [attach:too_big] / [attach:read].
+func (a *App) PickTasksImport() (string, error) {
+	if !a.attachMu.TryLock() {
+		return "", errors.New("[attach:busy] dialog lampiran lain masih terbuka; selesaikan dialog itu dulu")
+	}
+	defer a.attachMu.Unlock()
+	ctx, err := a.dialogCtx()
+	if err != nil {
+		return "", err
+	}
+	path, err := wailsruntime.OpenFileDialog(ctx, wailsruntime.OpenDialogOptions{
+		Title:   "Impor tugas (JSON)",
+		Filters: []wailsruntime.FileFilter{{DisplayName: "JSON (*.json)", Pattern: "*.json"}},
+	})
+	if err != nil {
+		return "", fmt.Errorf("[attach:read] dialog file gagal: %w", err)
+	}
+	if path == "" {
+		return jsonString(attach.TasksImportResult{Cancelled: true})
+	}
+	text, err := attach.ReadTasksImportFile(path)
+	if err != nil {
+		return "", err
+	}
+	return jsonString(attach.TasksImportResult{Text: text})
 }
 
 func (a *App) CreateFolder(path string) error {

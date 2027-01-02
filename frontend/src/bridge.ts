@@ -38,6 +38,25 @@ export interface McpAudit { time: string; tool: string; detail: string; ok: bool
 export interface ExtractResult { ok: boolean; kind: string; text: string; message: string }
 /** Hasil PickBackgroundImage (dialog native Go). */
 export interface BgImagePickResult { cancelled: boolean; name?: string; dataUrl?: string; width?: number; height?: number; resized?: boolean }
+/** Satu berkas hasil PickAttachments (dialog native Go, anti force-close:
+ * berkas dibaca/divalidasi backend, frontend tidak membuka file input
+ * WebView untuk berkas besar/berbahaya). kind:
+ * - image: dataUri siap chip gambar (width/height/resized bila diperkecil)
+ * - text: text hasil ekstraksi siap chip konteks
+ * - unreadable: hanya nama/ukuran + note yang dilampirkan
+ * - error: ditolak, code untuk pesan dwibahasa di UI
+ *   (wrong_type|corrupt|too_big|dimensions|read|busy|preview). */
+export interface AttachmentPickItem {
+  name: string; size: number;
+  kind: 'image' | 'text' | 'unreadable' | 'error';
+  dataUri?: string; text?: string; note?: string; code?: string;
+  width?: number; height?: number; resized?: boolean;
+}
+/** Hasil PickAttachments: cancelled = pengguna membatalkan dialog;
+ * skipped = berkas terpilih yang dilewati karena melebihi maxFiles. */
+export interface AttachmentPickResult { cancelled: boolean; skipped: number; items: AttachmentPickItem[] }
+/** Hasil PickTasksImport (dialog native Go): text = isi berkas JSON task. */
+export interface TasksImportPickResult { cancelled: boolean; text?: string }
 
 type WailsApp = Record<string, (...args: unknown[]) => Promise<unknown>>;
 declare global {
@@ -239,7 +258,7 @@ export const bridge = {
 
   async appInfo(): Promise<AppInfo> {
     if (isWails()) return parse(await app().AppInfo(), {} as AppInfo);
-    return { version: '2.7.2-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
+    return { version: '2.7.3-pratinjau', os: 'browser', arch: '-', dataDir: '(pratinjau)', secretBackend: 'simulasi in-memory',
       shells: [{ id: 'bash', label: 'bash (simulasi)', available: true }, { id: 'powershell', label: 'PowerShell (simulasi)', available: true }, { id: 'cmd', label: 'CMD (simulasi)', available: false }] };
   },
   async getState(): Promise<string> {
@@ -262,6 +281,39 @@ export const bridge = {
   async pickBackgroundImage(): Promise<BgImagePickResult> {
     if (isWails()) return parse(await app().PickBackgroundImage(), { cancelled: true } as BgImagePickResult);
     throw new Error('[bgimage:preview] dialog gambar native hanya tersedia di aplikasi desktop');
+  },
+  /**
+   * Pilih lampiran chat lewat dialog native Go PickAttachments(maxFiles)
+   * (JSON string): backend yang membaca/memvalidasi berkas sehingga
+   * WebView tidak force-close oleh berkas besar/berdimensi raksasa.
+   * Pratinjau browser: throw [attach:preview] agar UI memakai fallback
+   * input file (dengan validasi header gambar di sisi UI).
+   */
+  async pickAttachments(maxFiles: number): Promise<AttachmentPickResult> {
+    if (isWails()) {
+      const r = parse(await app().PickAttachments(maxFiles),
+        { cancelled: true, skipped: 0, items: [] } as AttachmentPickResult);
+      // Normalisasi defensif: respons backend yang tak terduga tidak
+      // boleh membuat UI crash; bentuk kontrak tetap dipertahankan.
+      return {
+        cancelled: !!r?.cancelled,
+        skipped: typeof r?.skipped === 'number' && r.skipped > 0 ? Math.floor(r.skipped) : 0,
+        items: Array.isArray(r?.items) ? r.items : [],
+      };
+    }
+    throw new Error('[attach:preview] dialog lampiran native hanya tersedia di aplikasi desktop');
+  },
+  /**
+   * Pilih berkas impor task lewat dialog native Go PickTasksImport()
+   * (JSON string {cancelled, text}). Pratinjau browser: throw
+   * [attach:preview] agar UI memakai fallback input file.
+   */
+  async pickTasksImport(): Promise<TasksImportPickResult> {
+    if (isWails()) {
+      const r = parse(await app().PickTasksImport(), { cancelled: true } as TasksImportPickResult);
+      return { cancelled: !!r?.cancelled, text: typeof r?.text === 'string' ? r.text : undefined };
+    }
+    throw new Error('[attach:preview] dialog impor task native hanya tersedia di aplikasi desktop');
   },
   async createFolder(path: string): Promise<void> {
     if (isWails()) { await app().CreateFolder(path); return; }
@@ -600,7 +652,7 @@ export const bridge = {
     if (isWails()) return parse(await app().CheckUpdate(url), { ok: false, message: 'Tidak ada respons', updateAvailable: false });
     if (!url) return { ok: false, message: '[simulasi] URL update kosong — pemeriksaan nonaktif di pratinjau.', updateAvailable: false };
     await delay(300);
-    return { ok: true, latest: '2.7.2', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
+    return { ok: true, latest: '2.7.3', message: '[simulasi] Anda memakai versi terbaru.', updateAvailable: false };
   },
   async listModels(baseURL: string, providerId: string): Promise<{ ok: boolean; models: string[]; message: string }> {
     if (isWails()) return parse(await app().ListModels(baseURL, providerId), { ok: false, models: [] as string[], message: 'Tidak ada respons' });

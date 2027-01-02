@@ -121,6 +121,21 @@ func Extract(name, base64Content string) Result {
 			return Result{OK: false, Kind: kind, Message: "Isi file rusak: base64 tidak bisa dibaca."}
 		}
 	}
+	return ExtractData(name, data)
+}
+
+// ExtractData seperti Extract, tetapi menerima isi file mentah (tanpa
+// base64) untuk jalur dialog native yang membaca file langsung di Go.
+// Batas dan pesan sama dengan Extract.
+func ExtractData(name string, data []byte) Result {
+	if len(name) > 1024 {
+		return Result{OK: false, Kind: "unknown", Message: "Nama file terlalu panjang."}
+	}
+	ext := strings.ToLower(strings.TrimPrefix(filepath.Ext(strings.TrimSpace(name)), "."))
+	kind := kindOf(ext)
+	if len(data) == 0 {
+		return Result{OK: false, Kind: kind, Message: "Isi file kosong; tidak ada teks yang bisa dibaca."}
+	}
 	if len(data) > MaxFileBytes {
 		return Result{OK: false, Kind: kind, Message: fmt.Sprintf(
 			"File terlalu besar untuk dilampirkan (maks ~%d MB). Perkecil file atau lampirkan sebagian isinya.", MaxFileBytes>>20)}
